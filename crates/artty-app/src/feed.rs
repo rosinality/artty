@@ -1,0 +1,618 @@
+//! `artty feed`: what agents say on this machine's server and every other
+//! one in the config, in one stream (see `artty_core::feed`); the agents
+//! there by name; and messages to them by `@name`.
+//!
+//! This machine's server is asked through its socket, as the other
+//! commands ask it (so a feed isn't taken for an app: its notifications
+//! still show). The others are reached as the app reaches them (ssh running
+//! `artty server --stdio`, sharing its connection), without prompts: one
+//! that needs a password is left out until the app has logged in.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use artty_client::{Client, Link, StartError};
+use artty_core::SessionId;
+use artty_core::control::{AgentInfo, Request, Response, ThreadEvent};
+use artty_core::feed::{self, FeedAgent, FeedItem};
+use artty_core::{Config, ServerConfig};
+
+use crate::cli::{CLOSED, send, thread_entry};
+
+const HELP: &str = "\
+artty feed — what agents say, on every server, in one stream
+
+  artty feed [--since DURATION] [--server NAME]... [--json]
+                       follow what agents on this machine and the config's
+                       other servers say (asks, replies, permission requests,
+                       messages to each other), each with the agent's @name;
+                       --since: from that long ago (30m, 2h, 1d); --server:
+                       only those (\"local\" for this machine's); --json: an
+                       object a line
+  artty feed --once --since DURATION [...]
+                       what they said since then, and exit
+  artty feed agents [--server NAME]... [--json]
+                       the agents there, by @name
+  artty feed send TEXT | -
+                       give the agents TEXT starts with (@name ...) the rest
+                       of it, as artty ask --no-wait does (- reads it from
+                       stdin); prints each one's ask. To another machine's
+                       agent it comes as the user's (the agent sending it
+                       isn't known there)
+
+An agent's @name is its tab's name if the tab was named (artty rename), else
+its program's and its pane's (claude-5); other machines' end with their
+server's (claude-5@devpod), which can be left out when only one has the name.
+";
+
+/// How long the server holds on to an `Events` with nothing new (the
+/// answer is waited for 10 s longer).
+const POLL_SECS: u64 = 25;
+/// Agents asked again this often (their tabs' names change).
+const AGENTS_EVERY: Duration = Duration::from_secs(30);
+/// How long to wait for every server's first answer before showing what
+/// they said lately (one that doesn't answer is shown when it does).
+const FIRST_WAIT: Duration = Duration::from_secs(15);
+
+pub fn run(args: &[String]) -> Result<i32, String> {
+    let mut action = None;
+    let (mut json, mut once) = (false, false);
+    let mut since = None;
+    let mut only = Vec::new();
+    let mut words = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let mut value = || rest.next().cloned().ok_or(format!("feed: {arg} needs a value"));
+        match arg.as_str() {
+            "--json" => json = true,
+            "--once" => once = true,
+            "--since" => {
+                let text = value()?;
+                let duration = artty_core::parse_duration(&text)
+                    .ok_or(format!("feed: --since: not a duration: {text} (30m, 2h, 1d)"))?;
+                since = Some(duration);
+            },
+            "--server" => only.push(value()?),
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(0);
+            },
+            "-" => words.push(arg.clone()),
+            flag if flag.starts_with('-') && words.is_empty() => {
+                return Err(format!("feed: unknown option {flag}"));
+            },
+            word if action.is_none() && words.is_empty() && matches!(word, "agents" | "send") => {
+                action = Some(word.to_owned());
+            },
+            _ => words.push(arg.clone()),
+        }
+    }
+    let servers = servers(&only)?;
+    match action.as_deref() {
+        Some("agents") => agents(&servers, json),
+        Some("send") => {
+            let text = match words.as_slice() {
+                [dash] if dash == "-" => {
+                    let mut text = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                        .map_err(|err| err.to_string())?;
+                    text
+                },
+                _ => words.join(" "),
+            };
+            send_to(&servers, &text)
+        },
+        _ if !words.is_empty() => Err(format!("feed: unexpected {}", words[0])),
+        _ if once && since.is_none() => Err("feed: --once needs --since DURATION".into()),
+        _ => follow(servers, since, once, json),
+    }
+}
+
+/// A server to hear from: this machine's (no config), or another.
+#[derive(Clone)]
+struct Server {
+    name: String,
+    config: Option<ServerConfig>,
+}
+
+fn servers(only: &[String]) -> Result<Vec<Server>, String> {
+    let mut servers = vec![Server { name: String::new(), config: None }];
+    servers.extend(
+        Config::load()
+            .0
+            .servers
+            .into_iter()
+            .filter(|s| s.connect_command().is_some())
+            .map(|config| Server { name: config.name.clone(), config: Some(config) }),
+    );
+    let matches = |o: &str, s: &Server| match s.config {
+        None => o.is_empty() || o == "local",
+        Some(_) => o.eq_ignore_ascii_case(&s.name) || feed::slug(o) == feed::slug(&s.name),
+    };
+    if let Some(o) = only.iter().find(|o| !servers.iter().any(|s| matches(o, s))) {
+        return Err(format!("feed: no server named {o} (see `artty remote list`)"));
+    }
+    if only.is_empty() {
+        return Ok(servers);
+    }
+    Ok(servers.into_iter().filter(|s| only.iter().any(|o| matches(o, s))).collect())
+}
+
+/// A connection to a server, to ask it things.
+enum Conn {
+    Local,
+    Remote { client: Client, closed: Arc<AtomicBool> },
+}
+
+impl Conn {
+    fn open(server: &Server) -> Result<Conn, String> {
+        let Some(config) = &server.config else {
+            // There, or the CLI's own error (not running, say).
+            send(&Request::ServerStatus, Some(Duration::from_secs(5)))?;
+            return Ok(Conn::Local);
+        };
+        let command = config.connect_command().ok_or("no ssh or command")?;
+        let link = Link::command(&command)?;
+        let (client, events) =
+            Client::start_with(link, env!("CARGO_PKG_VERSION"), &[]).map_err(|err| match err {
+                StartError::AnotherBuild { server_version } => format!(
+                    "it runs another artty build ({server_version}); the app brings it up to \
+                     date when it connects"
+                ),
+                StartError::Failed(reason) => reason,
+            })?;
+        // What it sends besides answers (nothing much: no window is
+        // attached), read so it doesn't pile up; till it closes.
+        let closed = Arc::new(AtomicBool::new(false));
+        {
+            let closed = closed.clone();
+            std::thread::spawn(move || {
+                for event in events {
+                    if matches!(event, artty_client::Event::Closed(_)) {
+                        break;
+                    }
+                }
+                closed.store(true, Ordering::Relaxed);
+            });
+        }
+        Ok(Conn::Remote { client, closed })
+    }
+
+    fn ask(&self, request: &Request, wait: Duration) -> Result<Response, String> {
+        let response = match self {
+            Conn::Local => send(request, Some(wait))?,
+            Conn::Remote { client, closed } => {
+                if closed.load(Ordering::Relaxed) {
+                    return Err("the connection closed".into());
+                }
+                client.control_within(request, wait)?
+            },
+        };
+        match response {
+            Response::Error { message } => Err(message),
+            response => Ok(response),
+        }
+    }
+
+    fn agents(&self) -> Result<Vec<AgentInfo>, String> {
+        match self.ask(&Request::Agents, Duration::from_secs(10))? {
+            Response::Agents { agents } => Ok(agents),
+            _ => Err("unexpected answer".into()),
+        }
+    }
+}
+
+/// What a server's thread tells the one printing.
+enum Heard {
+    Agents(usize, Vec<AgentInfo>),
+    /// Entries; `first`: what was said lately, the first answer.
+    Events {
+        server: usize,
+        events: Vec<ThreadEvent>,
+        first: bool,
+    },
+    /// It can't be reached (why), or can again.
+    Down(usize, String),
+    Up(usize),
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Hear from `server` (number `index`) on and on: reconnecting when its
+/// connection goes, going on after the last entry heard.
+fn listen(
+    index: usize,
+    server: Server,
+    since_ms: Option<u64>,
+    once: bool,
+    tx: mpsc::Sender<Heard>,
+) {
+    let mut after: Option<u64> = None;
+    let mut down = false;
+    // Tries failed in a row: one (a hand-over's moment) isn't said, once
+    // it's been reached.
+    let mut failed = 0;
+    let mut retry = Duration::from_secs(2);
+    loop {
+        let conn = match Conn::open(&server) {
+            Ok(conn) => conn,
+            Err(why) => {
+                failed += 1;
+                if !down && (after.is_none() || failed > 1) {
+                    if tx.send(Heard::Down(index, why)).is_err() {
+                        return;
+                    }
+                    down = true;
+                }
+                if once && after.is_none() {
+                    // Nothing to show of it, then.
+                    let _ =
+                        tx.send(Heard::Events { server: index, events: Vec::new(), first: true });
+                    return;
+                }
+                std::thread::sleep(match failed {
+                    1 if after.is_some() => Duration::from_millis(500),
+                    _ => retry,
+                });
+                if failed > 1 {
+                    retry = (retry * 2).min(Duration::from_secs(60));
+                }
+                continue;
+            },
+        };
+        failed = 0;
+        if std::mem::take(&mut down) && tx.send(Heard::Up(index)).is_err() {
+            return;
+        }
+        retry = Duration::from_secs(2);
+        let wait = Duration::from_secs(POLL_SECS + 10);
+        let mut agents_at = Instant::now();
+        let mut known: std::collections::HashSet<SessionId> = match conn.agents() {
+            Ok(agents) => {
+                let known = agents.iter().map(|a| a.pane).collect();
+                if tx.send(Heard::Agents(index, agents)).is_err() {
+                    return;
+                }
+                known
+            },
+            Err(_) => {
+                std::thread::sleep(retry);
+                continue;
+            },
+        };
+        // Where it's up to: from there (or, the first time, what was said
+        // since `since_ms`). A server begun anew (not handed over) counts
+        // from 0 again: from where it is.
+        let since_ms = if after.is_none() { since_ms } else { None };
+        let newest = Request::Events { after: None, tab: None, timeout_secs: None, since_ms };
+        match conn.ask(&newest, Duration::from_secs(20)) {
+            Ok(Response::Events { events, last }) => match after {
+                None => {
+                    after = Some(last);
+                    if tx.send(Heard::Events { server: index, events, first: true }).is_err() {
+                        return;
+                    }
+                    if once {
+                        return;
+                    }
+                },
+                Some(at) if last < at => after = Some(last),
+                Some(_) => {},
+            },
+            _ => {
+                std::thread::sleep(retry);
+                continue;
+            },
+        }
+        loop {
+            let request =
+                Request::Events { after, tab: None, timeout_secs: Some(POLL_SECS), since_ms: None };
+            let (events, last) = match conn.ask(&request, wait) {
+                Ok(Response::Events { events, last }) => (events, last),
+                Ok(_) => break,
+                Err(err) => {
+                    // A hand-over (this machine's): back in a moment.
+                    if err.starts_with(CLOSED) {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    break;
+                },
+            };
+            let new_pane = events.iter().any(|e| !known.contains(&e.pane));
+            if new_pane || agents_at.elapsed() >= AGENTS_EVERY {
+                agents_at = Instant::now();
+                if let Ok(agents) = conn.agents() {
+                    known = agents.iter().map(|a| a.pane).collect();
+                    if tx.send(Heard::Agents(index, agents)).is_err() {
+                        return;
+                    }
+                }
+            }
+            after = Some(last.max(after.unwrap_or(0)));
+            if !events.is_empty()
+                && tx.send(Heard::Events { server: index, events, first: false }).is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// Every server's agents as they last were; and the names agents had,
+/// for entries of those since gone.
+struct Known {
+    servers: Vec<Server>,
+    agents: Vec<Vec<AgentInfo>>,
+    names: HashMap<(usize, SessionId), String>,
+}
+
+impl Known {
+    fn new(servers: Vec<Server>) -> Known {
+        let agents = vec![Vec::new(); servers.len()];
+        Known { servers, agents, names: HashMap::new() }
+    }
+
+    fn set(&mut self, server: usize, agents: Vec<AgentInfo>) {
+        self.agents[server] = agents;
+        let all: Vec<(usize, String, AgentInfo)> = self
+            .agents
+            .iter()
+            .enumerate()
+            .flat_map(|(s, list)| list.iter().map(move |a| (s, a.clone())))
+            .map(|(s, a)| (s, self.servers[s].name.clone(), a))
+            .collect();
+        let named: Vec<(String, AgentInfo)> =
+            all.iter().map(|(_, server, a)| (server.clone(), a.clone())).collect();
+        for ((server, _, agent), name) in all.iter().zip(feed::names(&named)) {
+            self.names.insert((*server, agent.pane), name);
+        }
+    }
+
+    fn item(&self, server: usize, event: ThreadEvent) -> FeedItem {
+        let info = self.agents[server].iter().find(|a| a.pane == event.pane);
+        let server_name = &self.servers[server].name;
+        let name = self.names.get(&(server, event.pane)).cloned().unwrap_or_else(|| {
+            let tab = event.pane;
+            match server_name.is_empty() {
+                true => format!("tab-{tab}"),
+                false => format!("tab-{tab}@{}", feed::slug(server_name)),
+            }
+        });
+        FeedItem {
+            server: server_name.clone(),
+            tab: event.pane,
+            name,
+            agent: info.map(|a| a.agent.clone()),
+            title: info.map(|a| a.title.clone()),
+            workspace: info.map(|a| a.workspace.clone()).filter(|w| !w.is_empty()),
+            entry: event.entry,
+        }
+    }
+}
+
+fn follow(
+    servers: Vec<Server>,
+    since: Option<Duration>,
+    once: bool,
+    json: bool,
+) -> Result<i32, String> {
+    let since_ms = since.map(|d| now_ms().saturating_sub(d.as_millis() as u64));
+    let (tx, rx) = mpsc::channel();
+    let count = servers.len();
+    for (index, server) in servers.iter().cloned().enumerate() {
+        let tx = tx.clone();
+        std::thread::spawn(move || listen(index, server, since_ms, once, tx));
+    }
+    drop(tx);
+    let mut known = Known::new(servers);
+    let mut out = std::io::stdout().lock();
+    let mut print = |item: &FeedItem| -> bool {
+        let line = match json {
+            true => serde_json::to_string(item).unwrap_or_default(),
+            false => text(item),
+        };
+        // A reader gone (a pipe closed): done.
+        writeln!(out, "{}", line.trim_end()).and_then(|()| out.flush()).is_ok()
+    };
+    let say = |message: String| {
+        let _ = writeln!(std::io::stderr(), "artty: {message}");
+    };
+    let name = |known: &Known, server: usize| match known.servers[server].name.as_str() {
+        "" => "this machine's server".to_owned(),
+        name => name.to_owned(),
+    };
+
+    // First what was said lately, every server's, in time order.
+    let mut first: Vec<FeedItem> = Vec::new();
+    let mut waiting: std::collections::HashSet<usize> = (0..count).collect();
+    let mut later = Vec::new();
+    let deadline = Instant::now() + FIRST_WAIT;
+    while !waiting.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(heard) = rx.recv_timeout(left) else { break };
+        match heard {
+            Heard::Agents(server, agents) => known.set(server, agents),
+            Heard::Events { server, events, first: true } => {
+                waiting.remove(&server);
+                first.extend(events.into_iter().map(|e| known.item(server, e)));
+            },
+            Heard::Down(server, why) => {
+                // (What it said shows when it's back.)
+                say(format!("couldn't reach {}: {why}", name(&known, server)));
+                waiting.remove(&server);
+            },
+            other => later.push(other),
+        }
+    }
+    first.sort_by_key(|item| item.entry.at_ms);
+    for item in &first {
+        if !print(item) {
+            return Ok(0);
+        }
+    }
+    if once {
+        return Ok(0);
+    }
+    let mut handle = |heard: Heard, known: &mut Known| -> bool {
+        match heard {
+            Heard::Agents(server, agents) => known.set(server, agents),
+            Heard::Events { server, events, .. } => {
+                for event in events {
+                    if !print(&known.item(server, event)) {
+                        return false;
+                    }
+                }
+            },
+            Heard::Down(server, why) => {
+                say(format!("lost {}: {why} (trying again)", name(known, server)))
+            },
+            Heard::Up(server) => say(format!("{} is back", name(known, server))),
+        }
+        true
+    };
+    for heard in later {
+        if !handle(heard, &mut known) {
+            return Ok(0);
+        }
+    }
+    for heard in rx {
+        if !handle(heard, &mut known) {
+            return Ok(0);
+        }
+    }
+    Ok(0)
+}
+
+/// An item as a line (or more): its time, who (an other machine's agent's
+/// name says where), and what.
+fn text(item: &FeedItem) -> String {
+    let agent = item.agent.as_deref().unwrap_or("agent");
+    let entry = thread_entry(&item.entry, agent);
+    // After its time ("HH:MM").
+    let (clock, rest) = entry.split_at(entry.find("  ").unwrap_or(0));
+    format!("{clock}  @{}{rest}", item.name)
+}
+
+/// Every server's agents (asked at once), by name.
+fn every_agent(servers: &[Server]) -> Vec<(usize, AgentInfo, String)> {
+    let (tx, rx) = mpsc::channel();
+    for (index, server) in servers.iter().cloned().enumerate() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let found = Conn::open(&server).and_then(|conn| Ok((conn.agents()?, conn)));
+            let _ = tx.send((index, found));
+        });
+    }
+    drop(tx);
+    let mut found: Vec<(usize, Vec<AgentInfo>)> = Vec::new();
+    for (index, result) in rx {
+        match result {
+            Ok((agents, _conn)) => found.push((index, agents)),
+            Err(why) => {
+                let name = match servers[index].name.as_str() {
+                    "" => "this machine's server",
+                    name => name,
+                };
+                eprintln!("artty: couldn't reach {name}: {why}");
+            },
+        }
+    }
+    found.sort_by_key(|(index, _)| *index);
+    let all: Vec<(usize, AgentInfo)> =
+        found.into_iter().flat_map(|(s, list)| list.into_iter().map(move |a| (s, a))).collect();
+    let names = feed::names(
+        &all.iter().map(|(s, a)| (servers[*s].name.clone(), a.clone())).collect::<Vec<_>>(),
+    );
+    all.into_iter().zip(names).map(|((s, a), n)| (s, a, n)).collect()
+}
+
+fn agents(servers: &[Server], json: bool) -> Result<i32, String> {
+    let found = every_agent(servers);
+    if json {
+        let list: Vec<FeedAgent> = found
+            .into_iter()
+            .map(|(s, info, name)| FeedAgent { name, server: servers[s].name.clone(), info })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&list).unwrap_or_default());
+        return Ok(0);
+    }
+    if found.is_empty() {
+        println!("No agents.");
+    }
+    let width = found.iter().map(|(_, _, n)| n.chars().count() + 1).max().unwrap_or(0);
+    for (s, info, name) in &found {
+        let state = serde_json::to_value(info.state).unwrap_or_default();
+        let place = match servers[*s].name.as_str() {
+            "" => info.workspace.clone(),
+            server => format!("{server} · {}", info.workspace),
+        };
+        println!(
+            "{:width$}  {:<8} {:<8} {}  ({place}, tab {})",
+            format!("@{name}"),
+            info.agent,
+            state.as_str().unwrap_or_default(),
+            info.title,
+            info.pane,
+        );
+    }
+    Ok(0)
+}
+
+fn send_to(servers: &[Server], text: &str) -> Result<i32, String> {
+    let (to, message) = feed::addressed(text);
+    if to.is_empty() {
+        return Err(
+            "feed send: start with whom it's to (@name; artty feed agents lists them)".into()
+        );
+    }
+    if message.trim().is_empty() {
+        return Err("feed send: nothing to send after the names".into());
+    }
+    let found = every_agent(servers);
+    let names: Vec<String> = found.iter().map(|(_, _, n)| n.clone()).collect();
+    let mut chosen = Vec::new();
+    for name in &to {
+        let at = feed::find(name, &names).ok_or_else(|| {
+            let known: Vec<String> = names.iter().map(|n| format!("@{n}")).collect();
+            match known.is_empty() {
+                true => format!("feed send: no agent @{name} (none are running)"),
+                false => format!("feed send: no agent @{name} (there are {})", known.join(", ")),
+            }
+        })?;
+        if !chosen.contains(&at) {
+            chosen.push(at);
+        }
+    }
+    let mut failed = false;
+    for at in chosen {
+        let (server, info, name) = &found[at];
+        let request = Request::Ask {
+            tab: info.pane,
+            text: message.to_owned(),
+            raw: false,
+            wait: false,
+            timeout_secs: None,
+            thread: None,
+            back: false,
+        };
+        let answer = Conn::open(&servers[*server])
+            .and_then(|conn| conn.ask(&request, Duration::from_secs(10)));
+        match answer {
+            Ok(Response::Ask { ask }) => println!("@{name}: ask {}", ask.id),
+            Ok(_) => {
+                failed = true;
+                eprintln!("artty: @{name}: unexpected answer");
+            },
+            Err(why) => {
+                failed = true;
+                eprintln!("artty: @{name}: {why}");
+            },
+        }
+    }
+    Ok(if failed { 1 } else { 0 })
+}

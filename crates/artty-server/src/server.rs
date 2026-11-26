@@ -2446,10 +2446,20 @@ impl Server {
                     false => self.ask_waiters.push(waiting),
                 }
             },
-            Request::Events { after, tab, timeout_secs } => {
+            Request::Events { after, tab, timeout_secs, since_ms } => {
                 let Some(after) = after else {
                     let last = self.threads.newest();
-                    let response = Response::Events { events: Vec::new(), last };
+                    let events = match since_ms {
+                        Some(since) => self
+                            .threads
+                            .since(0, tab)
+                            .into_iter()
+                            .filter(|(_, entry)| entry.at_ms >= since)
+                            .map(|(pane, entry)| artty_core::control::ThreadEvent { pane, entry })
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    let response = Response::Events { events, last };
                     return Self::answer(&self.clients, waiter, response);
                 };
                 let waiting = EventWaiter { after, tab, waiter, deadline: deadline(timeout_secs) };
@@ -3509,6 +3519,10 @@ impl Server {
                                 .or(self.copied_from.get(&id))
                                 .copied()
                                 .filter(|p| self.panes.contains_key(p)),
+                            named: self
+                                .place_of(id)
+                                .and_then(|(w, t)| self.workspaces.get(&w)?.tabs.get(t))
+                                .and_then(|tab| tab.title.clone()),
                         })
                     })
                     .collect();

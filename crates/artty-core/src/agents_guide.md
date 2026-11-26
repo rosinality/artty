@@ -35,6 +35,13 @@ own pane's id is in `$ARTTY_SESSION_ID`.
   they come (asks, replies, permission requests, files changed), a JSON
   object a line with its `pane` and `seq`; `artty events --after SEQ` prints
   those after one, and exits.
+- `artty feed --once --since 1h [--json]` is the same for every server the
+  user's artty knows (this machine's and other machines'), each entry with
+  its agent's `@name` and server; `artty feed agents` lists the agents by
+  name, and `artty feed send "@name message"` gives one (or several: each
+  `@name` the message starts with) a message, as `artty ask --no-wait`
+  does, on whichever server it's on. To an agent on another machine it
+  comes as the user's: say who you are in it.
 - `artty thread --tab N --lines 20` shows agent N's last 20 thread entries:
   what it was asked (and by whom), what it answered, its permission
   requests, the files it changed. `artty thread --search TEXT` searches

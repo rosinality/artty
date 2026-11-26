@@ -52,6 +52,7 @@ pub const COMMANDS: &[&str] = &[
     "guide",
     "wait",
     "events",
+    "feed",
     "shell-integration",
 ];
 
@@ -109,6 +110,10 @@ artty, your own pane is found automatically:
                                          requests, files changed), a JSON object
                                          a line with its pane and seq
   artty events --after SEQ [--tab N]     ... those after SEQ, and exit
+  artty feed [--since DURATION] [--json] what agents on this machine and the
+                                         other servers say, in one stream, by
+                                         @name; artty feed send \"@name TEXT\"
+                                         asks them (artty feed --help)
   artty ask --bring-back ID              give an answered ask's answer to the
                                          agent whose thread it was written from
   artty approvals [--tab N] [--json]     agents' permission requests (pending
@@ -315,6 +320,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         (Some("remote"), _, _) => return remote(&args[1..]),
         (Some("acp"), _, _) => return crate::acp_host::run(&args[1..]),
         (Some("attach"), _, _) => return attach(&args[1..]),
+        (Some("feed"), _, _) => return crate::feed::run(&args[1..]),
         (Some("server"), Some("--stdio"), _) => {
             let exe = std::env::current_exe().map_err(|err| err.to_string())?;
             return artty_server::stdio_relay(&exe)
@@ -1396,7 +1402,7 @@ fn sender(from: &artty_core::control::AskFrom, ask: &str) -> String {
 
 /// A thread's entry for reading: its time, a mark, and what it says (later
 /// lines indented under the first).
-fn thread_entry(entry: &ThreadEntry, agent: &str) -> String {
+pub(crate) fn thread_entry(entry: &ThreadEntry, agent: &str) -> String {
     let (mark, head, text) = match &entry.item {
         ThreadItem::Prompt { text, ask: Some(id), from: Some(from), .. } => {
             ("›", sender(from, &format!("ask {id}")), text.clone())
@@ -1704,7 +1710,7 @@ fn keep_waiting(
     }
 }
 
-const CLOSED: &str = "the server closed the connection";
+pub(crate) const CLOSED: &str = "the server closed the connection";
 
 /// `artty wait`: each ask, its answer (or how far it got); exit 0 once
 /// what was waited for came (the first over, or `all`), else 3.
@@ -1745,7 +1751,10 @@ fn events(
     let mut after = match (after, follow) {
         (Some(after), _) => after,
         (None, true) => {
-            match send(&Request::Events { after: None, tab, timeout_secs: None }, None)? {
+            match send(
+                &Request::Events { after: None, tab, timeout_secs: None, since_ms: None },
+                None,
+            )? {
                 Response::Events { last, .. } => last,
                 Response::Error { message } => return Err(message),
                 _ => 0,
@@ -1756,7 +1765,8 @@ fn events(
     let mut names: std::collections::HashMap<SessionId, String> = Default::default();
     loop {
         let wait = if follow { Some(30) } else { Some(0) };
-        let request = Request::Events { after: Some(after), tab, timeout_secs: wait };
+        let request =
+            Request::Events { after: Some(after), tab, timeout_secs: wait, since_ms: None };
         let response = match send(&request, Some(Duration::from_secs(40))) {
             Err(err) if follow && err.starts_with(CLOSED) => {
                 // A hand-over: back in a moment, with the entries kept.

@@ -443,6 +443,10 @@ pub enum Request {
         tab: Option<SessionId>,
         #[serde(default)]
         timeout_secs: Option<u64>,
+        /// Without `after`: those since this time (Unix ms) too, to begin
+        /// with what was said lately.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<u64>,
     },
 }
 
@@ -534,6 +538,10 @@ pub struct AgentInfo {
     /// copy of), while that's open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<SessionId>,
+    /// The name given its tab (`artty rename`, the app's Rename Tab), not
+    /// the title its program sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<String>,
 }
 
 /// The agent an ask came from: run in one of artty's panes. As it was when

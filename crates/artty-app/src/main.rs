@@ -21,6 +21,7 @@ mod cli;
 mod echo;
 #[cfg(target_os = "macos")]
 mod edits;
+mod feed;
 #[cfg(target_os = "macos")]
 mod forward;
 #[cfg(target_os = "macos")]

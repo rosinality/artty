@@ -379,12 +379,17 @@ impl Client {
     /// A control request (what the `artty` command sends), answered as the
     /// command's are; waits a while for the answer.
     pub fn control(&self, request: &Request) -> Result<Response, String> {
+        self.control_within(request, Duration::from_secs(10))
+    }
+
+    /// [`Client::control`], waiting up to `wait` (for one the server holds
+    /// on to, as `Events` does till something comes).
+    pub fn control_within(&self, request: &Request, wait: Duration) -> Result<Response, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.controls.lock().unwrap().insert(id, tx);
         let request = serde_json::to_string(request).map_err(|err| err.to_string());
         let sent = request.and_then(|request| self.send(&ClientMessage::Control { id, request }));
-        let wait = Duration::from_secs(10);
         let answer = sent.and_then(|()| rx.recv_timeout(wait).map_err(|_| "no answer".to_owned()));
         self.controls.lock().unwrap().remove(&id);
         answer
