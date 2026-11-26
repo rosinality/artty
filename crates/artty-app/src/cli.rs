@@ -1466,7 +1466,7 @@ pub(crate) fn thread_entry(entry: &ThreadEntry, agent: &str) -> String {
 }
 
 /// A Unix time in milliseconds as local "HH:MM".
-fn clock(ms: u64) -> String {
+pub(crate) fn clock(ms: u64) -> String {
     let secs = (ms / 1000) as libc::time_t;
     // SAFETY: `tm` is written by localtime_r before it's read.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

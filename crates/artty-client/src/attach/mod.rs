@@ -6,9 +6,9 @@
 //! focus, zoom, copy mode and leaving; the mouse to focus, select and
 //! scroll. Leaving (detaching) leaves everything running.
 
-mod input;
-mod screen;
-mod term;
+pub mod input;
+pub mod screen;
+pub mod term;
 
 use std::collections::HashMap;
 use std::sync::mpsc;

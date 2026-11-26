@@ -175,3 +175,134 @@ fn a_server_out_of_reach_is_said_and_left_out() {
     let out = first.artty(&["feed", "--server", "Nowhere"]);
     assert!(stderr(&out).contains("no server named Nowhere"), "{}", stderr(&out));
 }
+
+/// `artty feed` in a terminal of its own (artty's, on a PTY here).
+struct Tui(artty_core::Session);
+
+impl Tui {
+    fn start(scratch: &Scratch) -> Tui {
+        use std::sync::Arc;
+        let mut arguments = Vec::new();
+        for name in ["ARTTY_SOCKET", "ARTTY_SESSION_ID"] {
+            arguments.extend(["-u".to_owned(), name.to_owned()]);
+        }
+        arguments.extend([ARTTY.to_owned(), "feed".to_owned()]);
+        let options = artty_core::SessionOptions {
+            command: Some(("env".to_owned(), arguments)),
+            working_directory: Some(scratch.dir.clone()),
+            env: env(&scratch.dir).into_iter().collect(),
+            ..Default::default()
+        };
+        let size =
+            artty_core::TerminalSize { columns: 90, lines: 24, cell_width: 8, cell_height: 16 };
+        let theme = Arc::new(artty_core::Theme::default());
+        Tui(artty_core::Session::spawn(1, options, size, theme, Arc::new(|_, _| {})).unwrap())
+    }
+
+    fn screen(&self) -> String {
+        self.0.screen_text()
+    }
+
+    fn until(&self, what: &str, want: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let screen = self.screen();
+            if want(&screen) {
+                return screen;
+            }
+            assert!(Instant::now() < deadline, "not in time: {what}; the screen:\n{screen}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn type_text(&self, text: &str) {
+        self.0.write(text.as_bytes().to_vec());
+    }
+
+    /// The line written on (the one before the last).
+    fn written(&self) -> String {
+        let screen = self.screen();
+        let lines: Vec<&str> = screen.lines().collect();
+        lines.get(22).unwrap_or(&"").trim_end().to_owned()
+    }
+}
+
+#[test]
+fn written_to_in_a_terminal() {
+    let scratch = Scratch::new();
+    let pane = scratch.agent("0.2");
+    asked(&scratch, &pane, "before it opened");
+    let name = format!("fake-{pane}");
+
+    let tui = Tui::start(&scratch);
+    // What was said lately, under its agent's name.
+    tui.until("the agent's reply", |s| {
+        s.contains("artty feed  1 agent")
+            && s.contains(&format!("@{name}"))
+            && s.contains("echo: before it opened")
+    });
+
+    // A name completed.
+    tui.type_text("@fa");
+    tui.until("the name offered", |s| {
+        s.lines().filter(|l| l.contains(&format!("@{name}"))).count() >= 2
+    });
+    tui.type_text("\t");
+    tui.until("the name written", |_| tui.written() == format!("› @{name}"));
+    tui.type_text("from the feed\r");
+    let screen = tui.until("the agent's answer", |s| s.contains("echo: from the feed"));
+    assert!(screen.contains("› you"), "{screen}");
+    assert_eq!(tui.written(), "›");
+
+    tui.until("it said as sent", |s| s.contains("sent (given once"));
+    // A message picked, and answered.
+    tui.type_text("\x1b[A");
+    tui.until("the keys for it", |s| s.contains("r or Tab: answer"));
+    tui.type_text("r");
+    tui.until("its agent's name written", |_| tui.written() == format!("› @{name}"));
+
+    // Not to anyone: said so, not sent.
+    tui.type_text("\x15no one\r");
+    tui.until("whom it's to asked for", |s| s.contains("Start with whom it's to"));
+
+    tui.type_text("\x03");
+    tui.until("it to quit", |s| !s.contains("artty feed  1 agent"));
+}
+
+#[test]
+fn written_to_from_one_of_its_tabs_as_the_user() {
+    let scratch = Scratch::new();
+    let agent = scratch.agent("0.2");
+    let name = format!("fake-{agent}");
+    let out = scratch.artty(&["new", "--background", "--", ARTTY, "feed"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let feed = stdout(&out);
+    let screen = || stdout(&scratch.artty(&["read", "--tab", &feed, "--screen"]));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !screen().contains("artty feed  1 agent") {
+        assert!(Instant::now() < deadline, "the feed didn't show: {}", screen());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = scratch.artty(&["send", "--tab", &feed, &format!("@{name} from a tab")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    while !screen().contains("echo: from a tab") {
+        assert!(Instant::now() < deadline, "no answer: {}", screen());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Named as the feed's tab by the server (as a program there is), but
+    // shown as the user's, once: not again for the feed tab's own card.
+    let thread: Value =
+        serde_json::from_str(&stdout(&scratch.artty(&["thread", "--tab", &agent, "--json"])))
+            .unwrap();
+    let prompt = thread
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["item"]["Prompt"]["text"] == "from a tab")
+        .expect("the message");
+    assert_eq!(prompt["item"]["Prompt"]["from"]["pane"].to_string(), feed, "{prompt}");
+    let shown = screen();
+    assert!(shown.contains("› you"), "{shown}");
+    assert!(!shown.contains("› from"), "{shown}");
+    assert_eq!(shown.matches("from a tab").count(), 2, "{shown}");
+}

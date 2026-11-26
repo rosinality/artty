@@ -22,16 +22,23 @@ use artty_core::{Config, ServerConfig};
 
 use crate::cli::{CLOSED, send, thread_entry};
 
+mod tui;
+
 const HELP: &str = "\
 artty feed — what agents say, on every server, in one stream
 
-  artty feed [--since DURATION] [--server NAME]... [--json]
-                       follow what agents on this machine and the config's
-                       other servers say (asks, replies, permission requests,
-                       messages to each other), each with the agent's @name;
+  artty feed [--since DURATION] [--server NAME]... [--plain | --json]
+                       what agents on this machine and the config's other
+                       servers say (asks, replies, permission requests,
+                       messages to each other), each with the agent's @name.
+                       In a terminal: newest at the bottom, the last day's
+                       to begin with, and a line to write to them on
+                       (@name, Tab completes it; Enter sends; with nothing
+                       written, ↑ picks a message: Enter shows it all, r
+                       answers, o opens its tab). Else, or --plain: a line
+                       each as they come; --json: an object a line.
                        --since: from that long ago (30m, 2h, 1d); --server:
-                       only those (\"local\" for this machine's); --json: an
-                       object a line
+                       only those (\"local\" for this machine's)
   artty feed --once --since DURATION [...]
                        what they said since then, and exit
   artty feed agents [--server NAME]... [--json]
@@ -59,7 +66,7 @@ const FIRST_WAIT: Duration = Duration::from_secs(15);
 
 pub fn run(args: &[String]) -> Result<i32, String> {
     let mut action = None;
-    let (mut json, mut once) = (false, false);
+    let (mut json, mut once, mut plain) = (false, false, false);
     let mut since = None;
     let mut only = Vec::new();
     let mut words = Vec::new();
@@ -69,6 +76,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         match arg.as_str() {
             "--json" => json = true,
             "--once" => once = true,
+            "--plain" => plain = true,
             "--since" => {
                 let text = value()?;
                 let duration = artty_core::parse_duration(&text)
@@ -107,6 +115,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         },
         _ if !words.is_empty() => Err(format!("feed: unexpected {}", words[0])),
         _ if once && since.is_none() => Err("feed: --once needs --since DURATION".into()),
+        _ if !json && !once && !plain && tui::interactive() => {
+            tui::run(servers, since.unwrap_or(tui::SINCE))
+        },
         _ => follow(servers, since, once, json),
     }
 }
@@ -155,7 +166,10 @@ impl Conn {
             return Ok(Conn::Local);
         };
         let command = config.connect_command().ok_or("no ssh or command")?;
-        let link = Link::command(&command)?;
+        Self::client(Link::command(&command)?)
+    }
+
+    fn client(link: Link) -> Result<Conn, String> {
         let (client, events) =
             Client::start_with(link, env!("CARGO_PKG_VERSION"), &[]).map_err(|err| match err {
                 StartError::AnotherBuild { server_version } => format!(
@@ -591,23 +605,9 @@ fn send_to(servers: &[Server], text: &str) -> Result<i32, String> {
     let mut failed = false;
     for at in chosen {
         let (server, info, name) = &found[at];
-        let request = Request::Ask {
-            tab: info.pane,
-            text: message.to_owned(),
-            raw: false,
-            wait: false,
-            timeout_secs: None,
-            thread: None,
-            back: false,
-        };
-        let answer = Conn::open(&servers[*server])
-            .and_then(|conn| conn.ask(&request, Duration::from_secs(10)));
+        let answer = deliver(&servers[*server], info.pane, message);
         match answer {
-            Ok(Response::Ask { ask }) => println!("@{name}: ask {}", ask.id),
-            Ok(_) => {
-                failed = true;
-                eprintln!("artty: @{name}: unexpected answer");
-            },
+            Ok(ask) => println!("@{name}: ask {ask}"),
             Err(why) => {
                 failed = true;
                 eprintln!("artty: @{name}: {why}");
@@ -615,4 +615,23 @@ fn send_to(servers: &[Server], text: &str) -> Result<i32, String> {
         }
     }
     Ok(if failed { 1 } else { 0 })
+}
+
+/// Give the agent in `pane` there `message`, as `artty ask --no-wait`
+/// does: the ask's id. (Run in one of this machine's panes, the server
+/// names that pane as the sender; elsewhere, it's the user's.)
+fn deliver(server: &Server, pane: SessionId, message: &str) -> Result<u64, String> {
+    let request = Request::Ask {
+        tab: pane,
+        text: message.to_owned(),
+        raw: false,
+        wait: false,
+        timeout_secs: None,
+        thread: None,
+        back: false,
+    };
+    match Conn::open(server)?.ask(&request, Duration::from_secs(10))? {
+        Response::Ask { ask } => Ok(ask.id),
+        _ => Err("unexpected answer".into()),
+    }
 }
