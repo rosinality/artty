@@ -3,8 +3,10 @@
 //! on its card (Allow, an "always" option the agent offered, Deny); an agent
 //! waiting, or a reply, opens its pane; a reply can also be put away.
 //! Opening a pane marks its replies read (the server does, once it's seen).
+//! What sources (monitors, scripts) posted that needs the user is a card a
+//! source, put away once read (`artty feed` has it all).
 
-use artty_core::protocol::{QueueItem, QueueKind};
+use artty_core::protocol::{QueueItem, QueueKind, SourceCard};
 
 use super::*;
 
@@ -15,6 +17,13 @@ const SHOWN: usize = 4;
 const WAITING: u32 = 0xe0af68ff;
 const REPLY: u32 = 0x9ece6aff;
 const DENY: u32 = 0xf7768eff;
+const SOURCE: u32 = 0x7aa2f7ff;
+
+/// A card: an agent's, or a source's (on its server).
+enum Card {
+    Item(QueueItem),
+    Source(ServerId, SourceCard),
+}
 
 /// Which item a card is: its server, kind and id.
 type Key = (ServerId, QueueKind, u64);
@@ -51,10 +60,20 @@ impl WindowView {
     /// The section, or nothing when nothing needs the user.
     pub(super) fn needs_you(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let items = app_state::queue(cx);
-        if items.is_empty() {
+        let sources = app_state::source_cards(cx);
+        if items.is_empty() && sources.is_empty() {
             return None;
         }
-        let count = items.len();
+        // Agents' needs first, then sources', then replies.
+        let (replies, needs): (Vec<QueueItem>, Vec<QueueItem>) =
+            items.into_iter().partition(|i| i.kind == QueueKind::Reply);
+        let cards: Vec<Card> = needs
+            .into_iter()
+            .map(Card::Item)
+            .chain(sources.into_iter().map(|(server, card)| Card::Source(server, card)))
+            .chain(replies.into_iter().map(Card::Item))
+            .collect();
+        let count = cards.len();
         let shown = if self.queue_all { count } else { count.min(SHOWN) };
         let heading = div()
             .flex()
@@ -74,10 +93,15 @@ impl WindowView {
                     .text_color(ui(0x1a1b26ff))
                     .child(count.to_string()),
             );
-        let cards: Vec<gpui::AnyElement> = items
+        let cards: Vec<gpui::AnyElement> = cards
             .iter()
             .take(shown)
-            .map(|item| self.queue_card(item, cx).into_any_element())
+            .map(|card| match card {
+                Card::Item(item) => self.queue_card(item, cx).into_any_element(),
+                Card::Source(server, card) => {
+                    self.source_card(*server, card, cx).into_any_element()
+                },
+            })
             .collect();
         let more = (count > SHOWN).then(|| {
             let label = if self.queue_all {
@@ -213,6 +237,65 @@ impl WindowView {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_queue_pane(pane, cx)))
             },
         }
+    }
+
+    /// A source's card: its name (and server, another machine's), what it
+    /// said last, how many; × puts it away.
+    fn source_card(
+        &self,
+        server: ServerId,
+        card: &SourceCard,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = card.id;
+        let group: SharedString = format!("source-{server}-{id}").into();
+        let name = match server {
+            ids::LOCAL => format!("@{}", card.source),
+            _ => format!("@{} · {}", card.source, app_state::server_name(server, cx)),
+        };
+        let what = match card.count {
+            1 => format!("posted · {}", ago(card.since_ms)),
+            n => format!("{n} posts · {}", ago(card.since_ms)),
+        };
+        let top = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_size(px(11.))
+            .text_color(ui(0xffffff80))
+            .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+            .child(div().flex_none().child(what))
+            .child(
+                div()
+                    .id(SharedString::from(format!("{group}-dismiss")))
+                    .flex_none()
+                    .opacity(0.)
+                    .group_hover(group.clone(), |s| s.opacity(1.))
+                    .px(px(3.))
+                    .rounded(px(3.))
+                    .hover(|d| d.bg(ui(0xffffff18)).text_color(ui(0xffffffee)))
+                    .child("×")
+                    .tooltip(|_, cx| cx.new(|_| Tooltip("Mark read".into())).into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.queue_request(server, Request::QueueDismiss { id }, cx);
+                    })),
+            );
+        div()
+            .id(group.clone())
+            .group(group)
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .mx_1()
+            .px(px(7.))
+            .py(px(6.))
+            .rounded(px(7.))
+            .bg(ui(0xffffff0c))
+            .border_l_2()
+            .border_color(ui(SOURCE))
+            .child(top)
+            .child(div().text_size(px(12.)).text_color(ui(0xffffffd0)).child(line(&card.text, 220)))
     }
 
     /// Allow, Always…, Deny and Open; with Always… chosen, the agent's options.

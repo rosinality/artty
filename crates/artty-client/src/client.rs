@@ -61,6 +61,8 @@ pub enum Event {
     },
     /// What needs the user from the server's agents changed: all of it.
     Queue(QueueUpdate),
+    /// What sources posted that needs the user changed: all of it.
+    Sources(artty_core::protocol::SourcesUpdate),
     Bell {
         pane: PaneId,
     },
@@ -261,6 +263,9 @@ impl Client {
                                         line,
                                     })) => Event::Status { window, line },
                                     Some(ServerExtension::Queue(update)) => Event::Queue(update),
+                                    Some(ServerExtension::Sources(update)) => {
+                                        Event::Sources(update)
+                                    },
                                     None => continue,
                                 }
                             },
@@ -874,7 +879,7 @@ mod tests {
         });
         let (client, events) = Client::start(Link::socket(ours).unwrap(), "test").unwrap();
         let (asked, _out) = server.join().unwrap();
-        assert_eq!(asked, ["status", "queue"]);
+        assert_eq!(asked, ["status", "queue", "sources"]);
         assert!(client.supports("later.thing") && !client.supports("other"));
         let wait = Duration::from_secs(5);
         assert!(matches!(events.recv_timeout(wait), Ok(Event::Status { window: 1, .. })));

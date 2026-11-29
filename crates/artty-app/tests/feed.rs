@@ -367,10 +367,29 @@ fn a_source_posts_to_the_feed() {
     let new = first.control(r#"{"cmd":"events","since_ms":0,"posts":true}"#);
     assert!(new.contains("node-12"), "{new}");
 
-    // Kept through a restart.
+    // On its source's card in what needs the user (one a source).
+    let out = first.artty(&["feed", "post", "--source", "gpu", "--needs-you", "node-4 too"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let card = |scratch: &Scratch| -> Option<Value> {
+        let out = scratch.artty(&["queue", "--json"]);
+        let queue: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        queue.as_array().unwrap().iter().find(|i| i["kind"] == "Source").cloned()
+    };
+    let shown = card(&first).expect("a card");
+    assert_eq!((shown["source"].as_str(), shown["count"].as_u64()), (Some("gpu"), Some(2)));
+    assert_eq!(shown["text"], "node-4 too");
+
+    // Kept through a restart; then put away.
     first.restart();
     let found = feed_now(&first);
     assert!(posts(&found).iter().any(|p| p["name"] == "gpu"), "{found:?}");
+    let shown = card(&first).expect("the card, still");
+    let id = shown["id"].to_string();
+    let out = first.artty(&["queue", "--dismiss", &id]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(card(&first).is_none());
+    // (The posts stay in the feed.)
+    assert_eq!(posts(&feed_now(&first)).len(), 3);
 }
 
 #[test]

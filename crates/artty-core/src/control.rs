@@ -931,6 +931,9 @@ pub enum Response {
     },
     Queue {
         items: Vec<crate::protocol::QueueItem>,
+        /// Sources' cards (no pane's).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<crate::protocol::SourceCard>,
     },
     Thread {
         pane: SessionId,

@@ -1157,6 +1157,8 @@ pub mod extension {
     pub const STATUS: &str = "status";
     /// Server → app: [`super::QueueUpdate`].
     pub const QUEUE: &str = "queue";
+    /// Server → app: [`super::SourcesUpdate`].
+    pub const SOURCES: &str = "sources";
     /// App → server: [`super::Peek`].
     pub const PEEK: &str = "peek";
     /// Server → app, the connection itself: what the server sends after
@@ -1325,18 +1327,20 @@ impl Peek {
 pub enum ServerExtension {
     Status(StatusUpdate),
     Queue(QueueUpdate),
+    Sources(SourcesUpdate),
 }
 
 impl ServerExtension {
     /// Every kind there is a variant for: what an app handling them all
     /// lists in its [`Hello`], and what a server sends.
-    pub const KINDS: &[&str] = &[extension::STATUS, extension::QUEUE];
+    pub const KINDS: &[&str] = &[extension::STATUS, extension::QUEUE, extension::SOURCES];
 
     /// `None` for a kind this build doesn't know, or can't read: skipped.
     pub fn decode(kind: &str, data: &[u8]) -> Option<Self> {
         let decoded = match kind {
             extension::STATUS => postcard::from_bytes(data).map(Self::Status),
             extension::QUEUE => postcard::from_bytes(data).map(Self::Queue),
+            extension::SOURCES => postcard::from_bytes(data).map(Self::Sources),
             _ => {
                 log::debug!("skipped an extension of unknown kind {kind:?}");
                 return None;
@@ -1349,6 +1353,7 @@ impl ServerExtension {
         match self {
             Self::Status(_) => extension::STATUS,
             Self::Queue(_) => extension::QUEUE,
+            Self::Sources(_) => extension::SOURCES,
         }
     }
 
@@ -1357,6 +1362,7 @@ impl ServerExtension {
         let data = match self {
             Self::Status(update) => postcard::to_stdvec(update),
             Self::Queue(update) => postcard::to_stdvec(update),
+            Self::Sources(update) => postcard::to_stdvec(update),
         };
         ServerMessage::Extension { kind: self.kind().to_owned(), data: data.unwrap_or_default() }
     }
@@ -1405,6 +1411,29 @@ pub enum QueueKind {
     Waiting,
     /// An agent finished a turn; unread.
     Reply,
+}
+
+/// [`extension::SOURCES`]: what sources (monitors, scripts: no agent's,
+/// no pane's) posted that needs the user, one card a source, whole each
+/// time it changes. Answered with `QueueDismiss` (`id`: that source's and
+/// those before it). Frozen, with [`SourceCard`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourcesUpdate {
+    pub cards: Vec<SourceCard>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourceCard {
+    /// The newest post's `seq`.
+    pub id: u64,
+    /// The source's name (`gpu`).
+    pub source: String,
+    /// The newest post's text (its start, if long).
+    pub text: String,
+    /// Its posts that need the user, the newest among them.
+    pub count: u32,
+    /// The newest's time, in milliseconds since the Unix epoch.
+    pub since_ms: u64,
 }
 
 /// [`extension::STATUS`]: the window's status line changed (see
@@ -1818,6 +1847,18 @@ mod tests {
         assert_eq!(queue_kind, "queue");
         assert_eq!(queue_data, &FROZEN_QUEUE);
         assert_eq!(ServerExtension::decode(queue_kind, queue_data), Some(queue));
+        let sources = ServerExtension::Sources(SourcesUpdate {
+            cards: vec![SourceCard {
+                id: 9,
+                source: "g".into(),
+                text: "x".into(),
+                count: 2,
+                since_ms: 300,
+            }],
+        });
+        let ServerMessage::Extension { kind, data } = &sources.message() else { panic!() };
+        assert_eq!((kind.as_str(), data.as_slice()), ("sources", &FROZEN_SOURCES[..]));
+        assert_eq!(ServerExtension::decode(kind, data), Some(sources));
         // The envelopes, each way (core: changed only in a breaking release).
         assert_eq!(bytes(&message), FROZEN_ENVELOPE);
         let client = ClientMessage::Extension { kind: "k".into(), data: vec![7] };
@@ -1841,6 +1882,7 @@ mod tests {
     /// 4,5,6 on the right.
     /// `queue`: one reply (kind 2), id 9, pane 3, agent "c", title "t",
     /// workspace "w", text "x", context "p", options ["o"], 300 ms.
+    const FROZEN_SOURCES: [u8; 9] = [1, 9, 1, 103, 1, 120, 2, 172, 2];
     const FROZEN_QUEUE: [u8; 20] =
         [1, 2, 9, 3, 1, 1, 99, 1, 116, 1, 119, 1, 120, 1, 112, 1, 1, 111, 172, 2];
     const FROZEN_STATUS: [u8; 22] =

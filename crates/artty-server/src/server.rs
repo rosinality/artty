@@ -200,6 +200,7 @@ struct Client {
     pid: Option<i32>,
     /// The queue as last sent (apps taking the `queue` extension).
     queue_sent: Option<QueueUpdate>,
+    sources_sent: Option<artty_core::protocol::SourcesUpdate>,
     /// Last screen sent per visible pane, for sending only changes.
     sent: HashMap<PaneId, (Frame, Instant)>,
     dirty: HashSet<PaneId>,
@@ -1681,6 +1682,7 @@ impl Server {
                         tx,
                         pid,
                         queue_sent: None,
+                        sources_sent: None,
                         sent: HashMap::new(),
                         dirty: HashSet::new(),
                         panes_sent: Vec::new(),
@@ -3583,7 +3585,9 @@ impl Server {
                 self.pump_asks(Instant::now());
                 Response::Ask { ask: self.asks.info(ask).ok_or("the ask is gone")? }
             },
-            Request::Queue => Response::Queue { items: self.queue_items() },
+            Request::Queue => {
+                Response::Queue { items: self.queue_items(), sources: self.posts.cards() }
+            },
             Request::Agents => {
                 let mut agents: Vec<AgentInfo> = self
                     .panes
@@ -3706,9 +3710,10 @@ impl Server {
                 }
             },
             Request::QueueDismiss { id } => {
-                if !self.replies.dismiss(id) {
-                    return Err(format!("no unread reply {id}"));
+                if !self.replies.dismiss(id) && !self.posts.dismiss(id) {
+                    return Err(format!("no unread reply or source's card {id}"));
                 }
+                self.keep(Instant::now());
                 Response::Ok
             },
             Request::Approvals { tab } => {
@@ -4490,6 +4495,11 @@ impl Server {
             .values()
             .any(|c| c.takes(extension::QUEUE))
             .then(|| QueueUpdate { items: self.queue_items() });
+        let sources = self
+            .clients
+            .values()
+            .any(|c| c.takes(extension::SOURCES))
+            .then(|| artty_core::protocol::SourcesUpdate { cards: self.posts.cards() });
         let client_ids: Vec<ClientId> = self.clients.keys().copied().collect();
         for client_id in client_ids {
             let windows: Vec<(WindowId, WindowLayout, Vec<PaneId>)> = self
@@ -4604,6 +4614,13 @@ impl Server {
             {
                 client.queue_sent = Some(queue.clone());
                 messages.push(ServerExtension::Queue(queue.clone()).message());
+            }
+            if client.takes(extension::SOURCES)
+                && let Some(sources) = &sources
+                && client.sources_sent.as_ref() != Some(sources)
+            {
+                client.sources_sent = Some(sources.clone());
+                messages.push(ServerExtension::Sources(sources.clone()).message());
             }
             for message in messages {
                 let _ = client.tx.send(message);

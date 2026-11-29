@@ -214,6 +214,8 @@ pub struct Shared {
     /// What needs the user, each server's as it last sent it (pane ids
     /// tagged; see [`queue`]).
     queues: HashMap<ServerId, Vec<artty_core::protocol::QueueItem>>,
+    /// Each server's sources' cards (what they posted that needs the user).
+    sources: HashMap<ServerId, Vec<artty_core::protocol::SourceCard>>,
     /// The extension kinds each server sends and reads (its `Extensions`),
     /// and how many times it's said so (once a connection).
     kinds: HashMap<ServerId, (Vec<String>, u64)>,
@@ -343,6 +345,7 @@ pub fn init(spec: PaneSpec, cx: &mut App) {
         panes: HashMap::new(),
         statuses: HashMap::new(),
         queues: HashMap::new(),
+        sources: HashMap::new(),
         kinds: HashMap::new(),
         flashes: HashMap::new(),
         echoes: HashMap::new(),
@@ -747,6 +750,10 @@ fn handle(server: ServerId, message: ServerMessage, cx: &mut App) {
                 cx.global_mut::<Shared>().queues.insert(server, update.items);
                 cx.refresh_windows();
             },
+            Some(ServerExtension::Sources(update)) => {
+                cx.global_mut::<Shared>().sources.insert(server, update.cards);
+                cx.refresh_windows();
+            },
             None => {},
         },
         // What the server sends and reads: the app sends it only those.
@@ -1047,6 +1054,23 @@ pub fn queue(cx: &App) -> Vec<artty_core::protocol::QueueItem> {
         (rank(item.kind), if item.kind == QueueKind::Reply { -since } else { since })
     });
     items
+}
+
+/// Sources' cards from every server connected now, newest first, with
+/// their servers.
+pub fn source_cards(cx: &App) -> Vec<(ServerId, artty_core::protocol::SourceCard)> {
+    let shared = cx.global::<Shared>();
+    let connected = |server: &ServerId| {
+        shared.connections.get(*server as usize).is_some_and(|c| c.status == Status::Connected)
+    };
+    let mut cards: Vec<_> = shared
+        .sources
+        .iter()
+        .filter(|(server, _)| connected(server))
+        .flat_map(|(&server, cards)| cards.iter().map(move |c| (server, c.clone())))
+        .collect();
+    cards.sort_by_key(|(_, c)| std::cmp::Reverse(c.since_ms));
+    cards
 }
 
 /// Bring the view of the server's `window` forward.

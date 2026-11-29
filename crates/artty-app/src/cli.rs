@@ -129,7 +129,8 @@ artty, your own pane is found automatically:
                                          option (as the agent offered them)
   artty queue [--json]                   what needs you: permission requests,
                                          agents waiting, unread replies
-  artty queue --dismiss ID               mark a reply read
+  artty queue --dismiss ID               mark a reply read, or put a source's
+                                         card away
   artty agents [--json]                  panes running agents: what each is
                                          doing, its pending permission requests
                                          and unread replies
@@ -809,7 +810,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         },
         "queue" => match flags.get("dismiss") {
             Some(id) => Request::QueueDismiss {
-                id: id.parse().map_err(|_| "--dismiss: not a number (a reply's id)")?,
+                id: id.parse().map_err(|_| "--dismiss: not a number (a reply's or card's id)")?,
             },
             None => Request::Queue,
         },
@@ -1054,11 +1055,24 @@ fn print_response(response: Response, json: bool) -> Result<i32, String> {
             }
             Ok(0)
         },
-        Response::Queue { items } if json => {
-            println!("{}", serde_json::to_string_pretty(&items).unwrap_or_default());
+        Response::Queue { items, sources } if json => {
+            // Sources' cards among them, as kind "Source".
+            let mut all: Vec<Value> =
+                items.iter().filter_map(|i| serde_json::to_value(i).ok()).collect();
+            for card in &sources {
+                let Ok(mut card) = serde_json::to_value(card) else { continue };
+                card["kind"] = "Source".into();
+                all.push(card);
+            }
+            println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
             Ok(0)
         },
-        Response::Queue { items } => {
+        Response::Queue { items, sources } => {
+            for card in &sources {
+                let text = card.text.lines().next().unwrap_or_default();
+                let source = format!("@{}", card.source);
+                println!("{:>14}  {source:<8} {:<10} {text}", card.id, "posted");
+            }
             for item in &items {
                 let kind = match item.kind {
                     QueueKind::Approval => "permission",

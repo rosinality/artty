@@ -5,12 +5,14 @@
 //! Kept, the newest so many, beside threads' entries (their `seq`s from the
 //! same sequence, so the feed reads both by one cursor), and on disk with
 //! the server's other records. One from a pane that needs the user is in
-//! the queue (as that pane waiting) until the pane's seen.
+//! the queue (as that pane waiting) until the pane's seen; a source's (no
+//! pane's), on its source's card (`sources`) until that's put away.
 
 use std::collections::VecDeque;
 
 use artty_core::control::{AskFrom, Post};
 use artty_core::layout::PaneId;
+use artty_core::protocol::SourceCard;
 
 /// Posts kept, at most (the oldest go first).
 const MOST: usize = 500;
@@ -23,7 +25,7 @@ const NAME: usize = 40;
 pub struct Posts {
     /// Oldest first.
     list: VecDeque<Post>,
-    /// Posts from panes that still need the user, by `seq`.
+    /// Posts that still need the user, by `seq`.
     open: Vec<u64>,
     /// Changed since last kept.
     changed: bool,
@@ -92,7 +94,7 @@ impl Posts {
             text,
             needs_you,
         };
-        if needs_you && post.pane.is_some() {
+        if needs_you {
             self.open.push(post.seq);
         }
         self.list.push_back(post.clone());
@@ -125,7 +127,44 @@ impl Posts {
 
     /// Posts from panes that need the user, oldest first.
     pub fn open(&self) -> impl Iterator<Item = &Post> {
-        self.list.iter().filter(|p| self.open.contains(&p.seq))
+        self.list.iter().filter(|p| p.pane.is_some() && self.open.contains(&p.seq))
+    }
+
+    /// Sources' posts (no pane's) that need the user: a card a source,
+    /// the newest post's, oldest first.
+    pub fn cards(&self) -> Vec<SourceCard> {
+        let mut cards: Vec<SourceCard> = Vec::new();
+        for post in self.list.iter().filter(|p| p.pane.is_none() && self.open.contains(&p.seq)) {
+            let Some(source) = &post.source else { continue };
+            let count = match cards.iter().position(|c| c.source == *source) {
+                Some(at) => cards.remove(at).count + 1,
+                None => 1,
+            };
+            cards.push(SourceCard {
+                id: post.seq,
+                source: source.clone(),
+                text: crate::queue::start_of(&post.text, 1000),
+                count,
+                since_ms: post.at_ms,
+            });
+        }
+        cards
+    }
+
+    /// The card whose newest post is `id` put away: that source's posts up
+    /// to it don't need the user now. Whether there was one.
+    pub fn dismiss(&mut self, id: u64) -> bool {
+        let Some(post) = self.list.iter().find(|p| p.seq == id && p.pane.is_none()) else {
+            return false;
+        };
+        let source = post.source.clone();
+        let before = self.open.len();
+        let list = &self.list;
+        self.open.retain(|&seq| {
+            seq > id || !list.iter().any(|p| p.seq == seq && p.pane.is_none() && p.source == source)
+        });
+        self.changed |= self.open.len() != before;
+        self.open.len() != before
     }
 
     /// The pane was seen (or closed): its posts don't need the user now.
@@ -162,7 +201,9 @@ impl Posts {
         for (key, mut post) in saved.posts {
             crate::queue::seen_id(post.seq);
             post.pane = key.and_then(&pane_of);
-            if post.pane.is_some() && saved.open.contains(&post.seq) {
+            // A pane's, if it came back; a source's (no pane's then) too.
+            let back = post.pane.is_some() || (key.is_none() && post.source.is_some());
+            if back && saved.open.contains(&post.seq) {
                 self.open.push(post.seq);
             }
             self.list.push_back(post);
@@ -213,9 +254,31 @@ mod tests {
     }
 
     #[test]
+    fn a_sources_posts_on_one_card_till_put_away() {
+        let mut posts = Posts::default();
+        let one = posts.add(Some("gpu".into()), None, "node-3 down".into(), true);
+        posts.add(Some("gpu".into()), None, "fine".into(), false);
+        posts.add(Some("ci".into()), None, "main failed".into(), true);
+        let two = posts.add(Some("gpu".into()), None, "node-4 down".into(), true);
+        let cards = posts.cards();
+        let shown: Vec<(&str, &str, u32)> =
+            cards.iter().map(|c| (c.source.as_str(), c.text.as_str(), c.count)).collect();
+        assert_eq!(shown, [("ci", "main failed", 1), ("gpu", "node-4 down", 2)]);
+        assert_eq!(cards[1].id, two.seq);
+        // Not by an older post's id (one shown no longer).
+        assert!(!posts.dismiss(one.seq + 10_000));
+        assert!(posts.dismiss(two.seq));
+        assert_eq!(posts.cards().len(), 1);
+        assert!(!posts.dismiss(two.seq), "put away already");
+        // A pane's isn't a card: the pane's in the queue instead.
+        posts.add(None, from(7), "look".into(), true);
+        assert_eq!(posts.cards().len(), 1);
+    }
+
+    #[test]
     fn kept_and_taken_back() {
         let mut posts = Posts::default();
-        posts.add(Some("gpu".into()), None, "queue empty".into(), false);
+        let gpu = posts.add(Some("gpu".into()), None, "queue empty".into(), true);
         let mine = posts.add(None, from(7), "look".into(), true);
         posts.add(None, from(9), "gone".into(), true);
         let saved = posts.saved(|pane| Some(pane * 100)).unwrap();
@@ -228,5 +291,6 @@ mod tests {
         assert_eq!(list[1].pane, Some(12));
         assert_eq!((list[2].pane, list[2].tab.as_deref()), (None, Some("trainer")));
         assert_eq!(again.open().map(|p| p.seq).collect::<Vec<_>>(), [mine.seq]);
+        assert_eq!(again.cards().iter().map(|c| c.id).collect::<Vec<_>>(), [gpu.seq]);
     }
 }
