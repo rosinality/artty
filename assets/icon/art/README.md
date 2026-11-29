@@ -15,8 +15,10 @@ The paintings:
 - `orchid/`: the icon in use. Crossing orchid (난초) leaves with one bloom.
   It is the most painterly, but its thin leaves fade at the smallest icon
   sizes.
-- `prompt/`: a calligraphic chevron and cursor stroke, `>_`. It reads best at
-  small sizes.
+- `prompt/`: a chevron and cursor stroke, `>_`, in formal calligraphy (해서):
+  rounded, controlled strokes in deep black. It reads best at small sizes. (It
+  was repainted from a rougher dry-brush version, using the orchid as the
+  reference for smoother brushwork.)
 
 The paintings are kept without the seal. `../add_seal.py` stamps the vermilion
 seal 아띠 at build time. 아띠 sounds like "artty", and it is an old Korean word
