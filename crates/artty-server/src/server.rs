@@ -54,6 +54,8 @@ const CLIENT_SILENCE: Duration = Duration::from_secs(60);
 const TOUCH_INTERVAL: Duration = Duration::from_secs(3600);
 /// A server with no sessions and no app exits after this long.
 const IDLE_EXIT: Duration = Duration::from_secs(20);
+/// How often a route whose agent isn't there is tried again.
+const ROUTE_RETRY: Duration = Duration::from_secs(5);
 /// How much CPU and memory history each pane keeps, one sample a second.
 const HISTORY: usize = 60;
 /// Background commands running at least this long notify when they finish.
@@ -380,6 +382,8 @@ pub(crate) struct Server {
     copied_from: HashMap<PaneId, PaneId>,
     /// Commands' finishing handed to agents (`artty when`), and the next's id.
     whens: Vec<crate::when::When>,
+    routes: Vec<crate::routes::Route>,
+    last_kept_routes: Option<String>,
     next_when: u64,
     last_kept_whens: Option<String>,
     /// The worktrees tabs were opened in (`artty new --worktree`), removed
@@ -681,6 +685,8 @@ impl Server {
             parents: HashMap::new(),
             copied_from: HashMap::new(),
             whens: Vec::new(),
+            routes: Vec::new(),
+            last_kept_routes: None,
             next_when: 1,
             last_kept_whens: None,
             rewinds: Vec::new(),
@@ -1567,6 +1573,7 @@ impl Server {
         // (What watched it goes; one handled by its agent is kept: said
         // when it fires.)
         self.whens.retain(|w| w.pane != pane);
+        self.routes.retain(|r| r.to != pane);
         if let Some(tree) = self.worktrees.remove(&pane) {
             crate::worktrees::remove(tree);
         }
@@ -2484,6 +2491,12 @@ impl Server {
                     self.listen_waiters.push(waiting);
                 }
             },
+            Request::Route { sources, to, needs_you, note } => {
+                let by =
+                    self.pane_of_peer(peer).and_then(|p| self.panes.get(&p)).map(|p| p.title());
+                let response = self.add_route(sources, to, needs_you, note, by);
+                Self::answer(&self.clients, waiter, response.unwrap_or_else(Response::error));
+            },
             Request::SourceSend { source, text } => {
                 let response = self.source_send(&source, &text, peer);
                 Self::answer(&self.clients, waiter, response.unwrap_or_else(Response::error));
@@ -2795,6 +2808,127 @@ impl Server {
         self.keep(Instant::now());
     }
 
+    /// A new route (set from the tab titled `by`, if one of artty's).
+    fn add_route(
+        &mut self,
+        sources: Vec<String>,
+        to: PaneId,
+        needs_you: bool,
+        note: Option<String>,
+        by: Option<String>,
+    ) -> Result<Response, String> {
+        if !self.panes.contains_key(&to) {
+            return Err(format!("no pane {to}"));
+        }
+        let sources =
+            sources.iter().map(|s| crate::posts::source_name(s)).collect::<Result<Vec<_>, _>>()?;
+        let route = crate::routes::Route {
+            id: crate::queue::next_id(),
+            sources,
+            needs_you,
+            to,
+            note: note.filter(|n| !n.trim().is_empty()),
+            pending: Vec::new(),
+            ask: None,
+            in_flight: Vec::new(),
+            stalled: None,
+            retry_at: None,
+            by,
+        };
+        let info = route.info();
+        self.routes.push(route);
+        self.keep(Instant::now());
+        Ok(Response::Routes { routes: vec![info] })
+    }
+
+    /// Hand routes' waiting posts to their agents: a batch each, once the
+    /// last is over (till then they wait, to go together: a turn a batch).
+    /// A batch not taken (its ask failed) goes again; an agent not there
+    /// holds its route up (said once, tried again every so often).
+    fn pump_routes(&mut self) {
+        use artty_core::control::AskState;
+        let now = Instant::now();
+        let mut changed = false;
+        for at in 0..self.routes.len() {
+            let route = &self.routes[at];
+            let last = route.ask.and_then(|ask| self.asks.info(ask)).map(|ask| ask.state);
+            if last.is_some_and(|state| !state.finished()) {
+                // Waiting for an agent there (none running): said, once.
+                let agent = self.panes.get(&route.to).is_some_and(|p| {
+                    matches!(p.status, Status::Agent { .. }) || p.process.foreground.is_none()
+                });
+                let why = (last == Some(AskState::Queued) && !agent)
+                    .then(|| format!("no agent is running in tab {}: waiting for one", route.to));
+                if route.stalled != why {
+                    let (to, count) = (route.to, route.in_flight.len() + route.pending.len());
+                    self.routes[at].stalled = why.clone();
+                    if let Some(why) = why {
+                        let body = format!("{count} post(s) waiting: {why}");
+                        self.notify_user(to, Some("artty feed route"), &body);
+                    }
+                }
+                continue;
+            }
+            if route.ask.is_some() {
+                // Over (or forgotten, an hour on): not taken, back in line.
+                let route = &mut self.routes[at];
+                let back = std::mem::take(&mut route.in_flight);
+                if matches!(last, Some(AskState::Failed | AskState::Cancelled)) {
+                    route.pending.splice(0..0, back);
+                }
+                route.ask = None;
+                changed = true;
+            }
+            let route = &self.routes[at];
+            if route.pending.is_empty() || route.retry_at.is_some_and(|at| now < at) {
+                continue;
+            }
+            let posts: Vec<artty_core::control::Post> = self
+                .posts
+                .since(0)
+                .into_iter()
+                .filter(|p| route.pending.contains(&p.seq))
+                .collect();
+            if posts.is_empty() {
+                // (No longer kept, all of them.)
+                self.routes[at].pending.clear();
+                changed = true;
+                continue;
+            }
+            let (text, left) = crate::routes::message(route, &posts, crate::routes::clock);
+            let (to, id) = (route.to, route.id);
+            let handed: Vec<u64> = posts[..posts.len() - left].iter().map(|p| p.seq).collect();
+            match self.add_ask(to, text, false, None) {
+                Ok(ask) => {
+                    let route = &mut self.routes[at];
+                    // (Those no longer kept: gone too.)
+                    route
+                        .pending
+                        .retain(|seq| !handed.contains(seq) && posts.iter().any(|p| p.seq == *seq));
+                    route.ask = Some(ask);
+                    route.in_flight = handed;
+                    route.stalled = None;
+                    route.retry_at = None;
+                    changed = true;
+                },
+                Err(err) => {
+                    let route = &mut self.routes[at];
+                    route.retry_at = Some(now + ROUTE_RETRY);
+                    if route.stalled.as_ref() != Some(&err) {
+                        log::warn!("route {id} (pane {to}): {err}");
+                        route.stalled = Some(err.clone());
+                        let body = format!("{} post(s) waiting for it: {err}", route.pending.len());
+                        self.notify_user(to, Some("artty feed route"), &body);
+                    }
+                },
+            }
+        }
+        if changed {
+            self.pump_asks(now);
+            self.keep(now);
+        }
+    }
+
     /// The agent in `pane`, as an ask names it.
     fn ask_from(&self, pane: PaneId) -> Option<artty_core::control::AskFrom> {
         let p = self.panes.get(&pane)?;
@@ -2917,6 +3051,10 @@ impl Server {
         }
         let from = pane.and_then(|pane| self.ask_from(pane));
         let post = self.posts.add(source.clone(), from, text, needs_you);
+        for route in self.routes.iter_mut().filter(|r| r.takes(&post)) {
+            route.wait_for(post.seq);
+        }
+        self.pump_routes();
         if needs_you {
             let first = post.text.lines().next().unwrap_or_default().to_owned();
             match (pane, &source) {
@@ -3692,6 +3830,7 @@ impl Server {
             | Request::Events { .. }
             | Request::Post { .. }
             | Request::Listen { .. }
+            | Request::Route { .. }
             | Request::SourceSend { .. }
             | Request::Decide { .. }
             | Request::ThreadClear { .. }
@@ -3798,6 +3937,18 @@ impl Server {
                 self.whens.push(when);
                 self.keep(Instant::now());
                 Response::Whens { whens: vec![info] }
+            },
+            Request::Routes => {
+                Response::Routes { routes: self.routes.iter().map(|r| r.info()).collect() }
+            },
+            Request::RouteCancel { id } => {
+                let before = self.routes.len();
+                self.routes.retain(|r| r.id != id);
+                if self.routes.len() == before {
+                    return Err(format!("no route {id}"));
+                }
+                self.keep(Instant::now());
+                Response::Ok
             },
             Request::Whens { tab } => Response::Whens {
                 whens: self
@@ -4312,6 +4463,10 @@ impl Server {
         self.follow_rewinds();
         self.follow_events(now);
         self.follow_listens(now);
+        // (A batch over: the posts that came meanwhile, on.)
+        if self.routes.iter().any(|r| !r.pending.is_empty() || r.ask.is_some()) {
+            self.pump_routes();
+        }
         self.clear_seen();
         self.push_updates(now);
         if now.duration_since(self.last_save) >= SAVE_INTERVAL {
@@ -4980,6 +5135,16 @@ impl Server {
             self.threads.store().set_record("whens", &json);
             self.last_kept_whens = Some(json);
         }
+        let keys: Vec<u64> = self.routes.iter().map(|r| r.to).collect();
+        let keys: Vec<u64> = keys.into_iter().map(|pane| self.threads.key(pane)).collect();
+        let routes: Vec<crate::routes::Kept> =
+            self.routes.iter().zip(keys).map(|(r, key)| r.kept(key)).collect();
+        if let Ok(json) = serde_json::to_string(&routes)
+            && self.last_kept_routes.as_ref() != Some(&json)
+        {
+            self.threads.store().set_record("routes", &json);
+            self.last_kept_routes = Some(json);
+        }
     }
 
     /// Threads' permission requests brought up to date (answered since).
@@ -5055,6 +5220,30 @@ impl Server {
                     every: kept.every,
                     handler,
                     note: kept.note,
+                });
+            }
+        }
+        let kept: Vec<crate::routes::Kept> = self
+            .threads
+            .store()
+            .record("routes")
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        for kept in kept {
+            crate::queue::seen_id(kept.id);
+            if let Some(to) = self.threads.pane_of(kept.to) {
+                self.routes.push(crate::routes::Route {
+                    id: kept.id,
+                    sources: kept.sources,
+                    needs_you: kept.needs_you,
+                    to,
+                    note: kept.note,
+                    pending: kept.pending,
+                    ask: None,
+                    in_flight: Vec::new(),
+                    stalled: None,
+                    retry_at: None,
+                    by: kept.by,
                 });
             }
         }

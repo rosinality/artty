@@ -1037,7 +1037,8 @@ fn print_response(response: Response, json: bool) -> Result<i32, String> {
             println!("{id}");
             Ok(0)
         },
-        response @ (Response::Heard { .. } | Response::Sources { .. }) => {
+        response
+        @ (Response::Heard { .. } | Response::Sources { .. } | Response::Routes { .. }) => {
             println!("{}", serde_json::to_string_pretty(&response).unwrap_or_default());
             Ok(0)
         },

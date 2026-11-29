@@ -110,7 +110,9 @@ impl Replies {
     /// A turn ended with `text`; nothing kept for an empty one.
     pub fn replied(&mut self, pane: PaneId, agent: Option<String>, text: &str) {
         let prompt = self.prompts.remove(&pane).unwrap_or_default();
-        if text.trim().is_empty() {
+        // (An answer to sources' posts handed on: the agent says what
+        // needs the user itself, with posts.)
+        if text.trim().is_empty() || prompt.starts_with(crate::routes::HEAD) {
             return;
         }
         self.next = crate::queue::next_id();

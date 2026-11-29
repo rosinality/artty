@@ -59,6 +59,16 @@ artty feed — what agents say, on every server, in one stream
                        you: from a tab, that tab's, till it's looked at).
                        While a program listens for NAME, only it posts as
                        NAME: with --token (or ARTTY_FEED_TOKEN), its token
+  artty feed route [--source NAME]... [--needs-you] [--note TEXT] --to AGENT
+                       hand those sources' posts (none named: every
+                       source's; --needs-you: only those that need the user)
+                       to the agent AGENT (@name, or a tab's number) on this
+                       machine, as they come: once it's between turns, those
+                       that came meanwhile in one message, said to be their
+                       senders' words, not the user's. --note: told it with
+                       each (what to do with them). Prints the route's id
+  artty feed routes [--json]
+                       the routes set; artty feed route --cancel ID ends one
   artty feed listen --source NAME
                        listen for messages to @NAME (feed send \"@NAME ...\",
                        or written in the feed): a JSON object a line, first
@@ -97,7 +107,8 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let mut action = None;
     let (mut json, mut once, mut plain) = (false, false, false);
     let mut since = None;
-    let (mut source, mut needs_you) = (None, false);
+    let (mut sources, mut needs_you) = (Vec::new(), false);
+    let (mut to, mut note, mut cancel) = (None, None, None);
     let mut token = std::env::var("ARTTY_FEED_TOKEN").ok().filter(|t| !t.is_empty());
     let mut only = Vec::new();
     let mut words = Vec::new();
@@ -121,7 +132,10 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 since = Some(duration);
             },
             "--server" => only.push(value()?),
-            "--source" => source = Some(value()?),
+            "--source" => sources.push(value()?),
+            "--to" => to = Some(value()?),
+            "--note" => note = Some(value()?),
+            "--cancel" => cancel = Some(value()?),
             "--needs-you" => needs_you = true,
             "--token" => token = Some(value()?),
             "-h" | "--help" => {
@@ -135,17 +149,40 @@ pub fn run(args: &[String]) -> Result<i32, String> {
             },
             word if action.is_none()
                 && words.is_empty()
-                && matches!(word, "agents" | "send" | "post" | "listen") =>
+                && matches!(word, "agents" | "send" | "post" | "listen" | "route" | "routes") =>
             {
                 action = Some(word.to_owned());
             },
             _ => words.push(arg.clone()),
         }
     }
-    let posting = matches!(action.as_deref(), Some("post" | "listen"));
-    if !posting && (source.is_some() || needs_you) {
+    let posting = matches!(action.as_deref(), Some("post" | "listen" | "route"));
+    if !posting && (!sources.is_empty() || needs_you) {
         return Err("feed: --source and --needs-you are for feed post".into());
     }
+    if action.as_deref() != Some("route") && (to.is_some() || note.is_some() || cancel.is_some()) {
+        return Err("feed: --to, --note and --cancel are for feed route".into());
+    }
+    if matches!(action.as_deref(), Some("route" | "routes")) {
+        if !words.is_empty() || !only.is_empty() {
+            return Err("feed route: on this machine's server (set it up there)".into());
+        }
+        return match (action.as_deref(), cancel) {
+            (_, Some(id)) => {
+                let id = id.parse().map_err(|_| format!("--cancel: not a route's id: {id}"))?;
+                match send(&Request::RouteCancel { id }, Some(Duration::from_secs(10)))? {
+                    Response::Error { message } => Err(message),
+                    _ => Ok(0),
+                }
+            },
+            (Some("routes"), None) => routes(json),
+            _ => route(sources, needs_you, to, note, json),
+        };
+    }
+    if sources.len() > 1 {
+        return Err("feed: one --source (more for feed route)".into());
+    }
+    let source = sources.pop();
     if action.as_deref() == Some("listen") {
         let Some(source) = source else {
             return Err("feed listen: for which source? (--source NAME)".into());
@@ -710,6 +747,87 @@ fn post(
         Response::Error { message } => Err(message),
         _ => Err("feed post: unexpected answer (is the server an older build?)".into()),
     }
+}
+
+/// `artty feed route`: `sources`' posts handed to the agent `to` (`@name`
+/// or a tab's number) on this machine's server.
+fn route(
+    sources: Vec<String>,
+    needs_you: bool,
+    to: Option<String>,
+    note: Option<String>,
+    json: bool,
+) -> Result<i32, String> {
+    let to = to.ok_or("feed route: to which agent? (--to @name or a tab's number)")?;
+    let pane = match to.parse::<SessionId>() {
+        Ok(pane) => pane,
+        Err(_) => {
+            let agents = match send(&Request::Agents, Some(Duration::from_secs(10)))? {
+                Response::Agents { agents } => agents,
+                Response::Error { message } => return Err(message),
+                _ => return Err("feed route: unexpected answer".into()),
+            };
+            let named: Vec<(String, AgentInfo)> =
+                agents.iter().map(|a| (String::new(), a.clone())).collect();
+            let names = feed::names(&named);
+            let at = feed::find(&to, &names).ok_or_else(|| {
+                let known: Vec<String> = names.iter().map(|n| format!("@{n}")).collect();
+                format!("feed route: no agent {to} here (there are {})", known.join(", "))
+            })?;
+            agents[at].pane
+        },
+    };
+    let request = Request::Route { sources, to: pane, needs_you, note };
+    match send(&request, Some(Duration::from_secs(10)))? {
+        Response::Routes { routes } if json => {
+            println!("{}", serde_json::to_string_pretty(&routes).unwrap_or_default());
+            Ok(0)
+        },
+        Response::Routes { routes } => {
+            for route in routes {
+                println!("{}", route.id);
+            }
+            Ok(0)
+        },
+        Response::Error { message } => Err(message),
+        _ => Err("feed route: unexpected answer (is the server an older build?)".into()),
+    }
+}
+
+/// `artty feed routes`: the routes set on this machine's server.
+fn routes(json: bool) -> Result<i32, String> {
+    let routes = match send(&Request::Routes, Some(Duration::from_secs(10)))? {
+        Response::Routes { routes } => routes,
+        Response::Error { message } => return Err(message),
+        _ => return Err("feed routes: unexpected answer (is the server an older build?)".into()),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&routes).unwrap_or_default());
+        return Ok(0);
+    }
+    if routes.is_empty() {
+        println!("No routes.");
+    }
+    for route in routes {
+        let from = match route.sources.as_slice() {
+            [] => "every source".to_owned(),
+            sources => sources.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(" "),
+        };
+        let only = if route.needs_you { " (needing you)" } else { "" };
+        let waiting = match route.pending {
+            0 => String::new(),
+            n => format!(", {n} waiting"),
+        };
+        let by = route.by.map(|tab| format!(" (set in {tab})")).unwrap_or_default();
+        println!("{:>14}  {from}{only} → tab {}{waiting}{by}", route.id, route.to);
+        if let Some(why) = route.stalled {
+            println!("{:>14}  held up: {why}", "");
+        }
+        if let Some(note) = route.note {
+            println!("{:>14}  {note}", "");
+        }
+    }
+    Ok(0)
 }
 
 /// `artty feed listen`: messages to `source` as they come, a JSON line

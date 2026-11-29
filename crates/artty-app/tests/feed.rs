@@ -589,3 +589,136 @@ fn a_source_listened_for_is_written_to() {
     assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
     assert_eq!(again.next("what was sent meanwhile")["text"], "while it was away");
 }
+
+/// The prompts an agent was given, from its thread.
+fn prompts(scratch: &Scratch, pane: &str) -> Vec<String> {
+    let out = scratch.artty(&["thread", "--tab", pane, "--json"]);
+    let thread: Value = serde_json::from_str(&stdout(&out)).unwrap_or(Value::Null);
+    thread
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|e| e["item"]["Prompt"]["text"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn sources_posts_routed_to_an_agent_a_batch_a_turn() {
+    let mut scratch = Scratch::new();
+    // A turn takes 3 s: posts meanwhile wait, together.
+    let agent = scratch.agent("3");
+    // (Started, its hooks reporting, before it's routed to.)
+    asked(&scratch, &agent, "ready");
+    let name = format!("@fake-{agent}");
+    let out = scratch.artty(&[
+        "feed",
+        "route",
+        "--source",
+        "gmail",
+        "--source",
+        "slack",
+        "--note",
+        "Drafts only.",
+        "--to",
+        &name,
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).parse::<u64>().is_ok(), "{}", stdout(&out));
+    let out = scratch.artty(&["feed", "routes"]);
+    assert!(stdout(&out).contains("@gmail @slack → tab"), "{}", stdout(&out));
+
+    let post = |source: &str, text: &str| {
+        let out = scratch.artty(&["feed", "post", "--source", source, text]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+    post("gmail", "Alice: Thursday?");
+    post("gpu", "not routed");
+    // (The first being taken: the rest wait for its turn.)
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !prompts(&scratch, &agent).iter().any(|p| p.contains("Alice: Thursday?")) {
+        assert!(Instant::now() < deadline, "not handed on: {:?}", prompts(&scratch, &agent));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    post("slack", "Bob: build broke");
+    post("gmail", "Carol: invoice");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let routed = loop {
+        let routed: Vec<String> = prompts(&scratch, &agent)
+            .into_iter()
+            .filter(|p| p.contains("artty feed route"))
+            .collect();
+        if routed.len() >= 2 {
+            break routed;
+        }
+        assert!(Instant::now() < deadline, "the second batch: {routed:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(routed.len(), 2, "{routed:?}");
+    assert!(routed[0].contains("a post from @gmail, @slack"), "{}", routed[0]);
+    assert!(routed[0].contains("not the user's") && routed[0].contains("Drafts only."));
+    assert!(routed[1].contains("2 posts") && routed[1].contains("Bob: build broke"));
+    assert!(routed[1].contains("Carol: invoice"), "{}", routed[1]);
+    assert!(!routed.iter().any(|p| p.contains("not routed")));
+
+    // Kept through a restart; then ended.
+    scratch.restart();
+    let out = scratch.artty(&["feed", "routes", "--json"]);
+    let routes: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(routes.as_array().map(Vec::len), Some(1), "{routes}");
+    let id = routes[0]["id"].to_string();
+    let out = scratch.artty(&["feed", "route", "--cancel", &id]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&scratch.artty(&["feed", "routes"])).contains("No routes."));
+}
+
+#[test]
+fn a_route_held_up_till_its_agent_is_there() {
+    use common::AGENT;
+    let scratch = Scratch::new();
+    let out = scratch.artty(&["new", "--background"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let tab = stdout(&out);
+    let out = scratch.artty(&["feed", "route", "--source", "gpu", "--to", &tab]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = scratch.artty(&["feed", "post", "--source", "gpu", "node-3 down"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // No agent there: said, and kept.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let shown = stdout(&scratch.artty(&["feed", "routes"]));
+        if shown.contains("held up: no agent is running") {
+            assert!(shown.contains("1 waiting"), "{shown}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "not held up: {shown}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // An agent started there: handed on, and its answer isn't a card for
+    // the user (it says what needs them with posts).
+    let start = format!("python3 {AGENT:?} {ARTTY:?} 0.2");
+    let out = scratch.artty(&["send", "--tab", &tab, &start]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !prompts(&scratch, &tab).iter().any(|p| p.contains("> node-3 down")) {
+        assert!(Instant::now() < deadline, "not handed on: {:?}", prompts(&scratch, &tab));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let out = scratch.artty(&["thread", "--tab", &tab, "--json"]);
+        if stdout(&out).contains("echo: [artty feed route") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no answer: {}", stdout(&out));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let queue = stdout(&scratch.artty(&["queue", "--json"]));
+    assert!(!queue.contains("\"Reply\""), "{queue}");
+    let shown = stdout(&scratch.artty(&["feed", "routes"]));
+    assert!(!shown.contains("held up") && !shown.contains("waiting"), "{shown}");
+}

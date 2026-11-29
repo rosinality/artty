@@ -489,6 +489,21 @@ pub enum Request {
     /// The sources there are: those that posted lately, and those
     /// listened for.
     Sources,
+    /// Hand `sources`' posts (none: every source's; `needs_you`: only
+    /// those) to the agent in `to` as they come, a batch a turn.
+    Route {
+        #[serde(default)]
+        sources: Vec<String>,
+        to: SessionId,
+        #[serde(default)]
+        needs_you: bool,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    Routes,
+    RouteCancel {
+        id: u64,
+    },
 }
 
 /// A command's finishing handed to an agent (`artty when`).
@@ -584,6 +599,27 @@ pub struct SourceMessage {
     /// (sending mail as them) should have the user approve what it sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<AskFrom>,
+}
+
+/// A route (`Request::Route`), as `Routes` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteInfo {
+    pub id: u64,
+    /// None: every source's.
+    pub sources: Vec<String>,
+    pub needs_you: bool,
+    /// The agent's pane.
+    pub to: SessionId,
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Posts waiting to be handed on (the agent busy).
+    pub pending: usize,
+    /// Why it's held up (its agent not there), if it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<String>,
+    /// The tab it was set from, if one of artty's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// A source, as `Sources` lists it.
@@ -1035,6 +1071,9 @@ pub enum Response {
     },
     Sources {
         sources: Vec<SourceInfo>,
+    },
+    Routes {
+        routes: Vec<RouteInfo>,
     },
 }
 

@@ -14,6 +14,7 @@ mod inbox;
 mod listeners;
 mod posts;
 mod queue;
+mod routes;
 mod server;
 mod sessions;
 mod status;
