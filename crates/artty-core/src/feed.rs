@@ -8,6 +8,11 @@
 //! server's, after `@` (`claude-5@devpod`), whatever else is in view: a
 //! name stays the same agent's however the feed is filtered and whoever
 //! comes and goes. This machine's have none.
+//!
+//! Posts (`artty feed post`) come in among the entries: a source's (a
+//! monitor's, a mail watcher's) named by it, the same way (`gpu`,
+//! `gpu@devpod`), or an agent's own, by its name. A source isn't an agent:
+//! `@name` finds agents only (one named like a source is the agent).
 
 use serde::{Deserialize, Serialize};
 
@@ -20,8 +25,11 @@ pub struct FeedItem {
     /// The server's name (as in the config's `[[servers]]`); empty for
     /// this machine's.
     pub server: String,
-    pub tab: SessionId,
-    /// Its agent's name, to address it by (`@name`).
+    /// The tab it's from: none, a source's post's (or one whose tab is
+    /// gone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<SessionId>,
+    /// Its agent's name, to address it by (`@name`); or its source's.
     pub name: String,
     /// `claude`, `codex`, ... (if it's still there to ask).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +49,15 @@ pub struct FeedAgent {
     pub server: String,
     #[serde(flatten)]
     pub info: AgentInfo,
+}
+
+/// A source's name, as its posts are shown (`server`: empty for this
+/// machine's).
+pub fn source_name(source: &str, server: &str) -> String {
+    match server.is_empty() {
+        true => slug(source),
+        false => format!("{}@{}", slug(source), slug(server)),
+    }
 }
 
 /// Every agent's name, in `agents`' order (each with its server's name,
@@ -165,6 +182,12 @@ mod tests {
                 "학습@big-box",
             ]
         );
+    }
+
+    #[test]
+    fn sources_named() {
+        assert_eq!(source_name("GPU.queue", ""), "gpu-queue");
+        assert_eq!(source_name("gmail", "Big Box"), "gmail@big-box");
     }
 
     #[test]

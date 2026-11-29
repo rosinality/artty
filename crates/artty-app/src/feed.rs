@@ -16,7 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use artty_client::{Client, Link, StartError};
 use artty_core::SessionId;
-use artty_core::control::{AgentInfo, Request, Response, ThreadEvent};
+use artty_core::control::{
+    AgentInfo, Post, Request, Response, ThreadEntry, ThreadEvent, ThreadItem,
+};
 use artty_core::feed::{self, FeedAgent, FeedItem};
 use artty_core::{Config, ServerConfig};
 
@@ -49,10 +51,18 @@ artty feed — what agents say, on every server, in one stream
                        stdin); prints each one's ask. To another machine's
                        agent it comes as the user's (the agent sending it
                        isn't known there)
+  artty feed post [--source NAME] [--needs-you] [--] TEXT | -
+                       put TEXT in the feed (this machine's server's), from
+                       NAME (a monitor, a script: gpu, ci), else from the
+                       agent in this tab. --needs-you: the user should see
+                       to it (a notification; from a tab, that tab in the
+                       app's Needs you till it's looked at)
 
 An agent's @name is its tab's name if the tab was named (artty rename), else
 its program's and its pane's (claude-5); other machines' end with their
 server's (claude-5@devpod), which can be left out when only one has the name.
+A source's posts show by its name the same way (gpu, gpu@devpod); a source
+isn't an agent, to send to.
 ";
 
 /// How long the server holds on to an `Events` with nothing new (the
@@ -68,10 +78,17 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let mut action = None;
     let (mut json, mut once, mut plain) = (false, false, false);
     let mut since = None;
+    let (mut source, mut needs_you) = (None, false);
     let mut only = Vec::new();
     let mut words = Vec::new();
     let mut rest = args.iter();
+    // After `--`: words, even ones starting with `-` (a post's text).
+    let mut words_only = false;
     while let Some(arg) = rest.next() {
+        if words_only {
+            words.push(arg.clone());
+            continue;
+        }
         let mut value = || rest.next().cloned().ok_or(format!("feed: {arg} needs a value"));
         match arg.as_str() {
             "--json" => json = true,
@@ -84,35 +101,50 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 since = Some(duration);
             },
             "--server" => only.push(value()?),
+            "--source" => source = Some(value()?),
+            "--needs-you" => needs_you = true,
             "-h" | "--help" => {
                 print!("{HELP}");
                 return Ok(0);
             },
             "-" => words.push(arg.clone()),
+            "--" => words_only = true,
             flag if flag.starts_with('-') && words.is_empty() => {
                 return Err(format!("feed: unknown option {flag}"));
             },
-            word if action.is_none() && words.is_empty() && matches!(word, "agents" | "send") => {
+            word if action.is_none()
+                && words.is_empty()
+                && matches!(word, "agents" | "send" | "post") =>
+            {
                 action = Some(word.to_owned());
             },
             _ => words.push(arg.clone()),
         }
     }
+    if action.as_deref() != Some("post") && (source.is_some() || needs_you) {
+        return Err("feed: --source and --needs-you are for feed post".into());
+    }
+    let text = || -> Result<String, String> {
+        match words.as_slice() {
+            [dash] if dash == "-" => {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                    .map_err(|err| err.to_string())?;
+                Ok(text)
+            },
+            _ => Ok(words.join(" ")),
+        }
+    };
+    if action.as_deref() == Some("post") {
+        if !only.is_empty() {
+            return Err("feed post: to this machine's server only (post there, on it)".into());
+        }
+        return post(source, &text()?, needs_you);
+    }
     let servers = servers(&only)?;
     match action.as_deref() {
         Some("agents") => agents(&servers, json),
-        Some("send") => {
-            let text = match words.as_slice() {
-                [dash] if dash == "-" => {
-                    let mut text = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-                        .map_err(|err| err.to_string())?;
-                    text
-                },
-                _ => words.join(" "),
-            };
-            send_to(&servers, &text)
-        },
+        Some("send") => send_to(&servers, &text()?),
         _ if !words.is_empty() => Err(format!("feed: unexpected {}", words[0])),
         _ if once && since.is_none() => Err("feed: --once needs --since DURATION".into()),
         _ if !json && !once && !plain && tui::interactive() => {
@@ -226,6 +258,7 @@ enum Heard {
     Events {
         server: usize,
         events: Vec<ThreadEvent>,
+        posts: Vec<Post>,
         first: bool,
     },
     /// It can't be reached (why), or can again.
@@ -265,8 +298,13 @@ fn listen(
                 }
                 if once && after.is_none() {
                     // Nothing to show of it, then.
-                    let _ =
-                        tx.send(Heard::Events { server: index, events: Vec::new(), first: true });
+                    let nothing = Heard::Events {
+                        server: index,
+                        events: Vec::new(),
+                        posts: Vec::new(),
+                        first: true,
+                    };
+                    let _ = tx.send(nothing);
                     return;
                 }
                 std::thread::sleep(match failed {
@@ -303,12 +341,14 @@ fn listen(
         // since `since_ms`). A server begun anew (not handed over) counts
         // from 0 again: from where it is.
         let since_ms = if after.is_none() { since_ms } else { None };
-        let newest = Request::Events { after: None, tab: None, timeout_secs: None, since_ms };
+        let newest =
+            Request::Events { after: None, tab: None, timeout_secs: None, since_ms, posts: true };
         match conn.ask(&newest, Duration::from_secs(20)) {
-            Ok(Response::Events { events, last }) => match after {
+            Ok(Response::Events { events, last, posts }) => match after {
                 None => {
                     after = Some(last);
-                    if tx.send(Heard::Events { server: index, events, first: true }).is_err() {
+                    let heard = Heard::Events { server: index, events, posts, first: true };
+                    if tx.send(heard).is_err() {
                         return;
                     }
                     if once {
@@ -324,10 +364,15 @@ fn listen(
             },
         }
         loop {
-            let request =
-                Request::Events { after, tab: None, timeout_secs: Some(POLL_SECS), since_ms: None };
-            let (events, last) = match conn.ask(&request, wait) {
-                Ok(Response::Events { events, last }) => (events, last),
+            let request = Request::Events {
+                after,
+                tab: None,
+                timeout_secs: Some(POLL_SECS),
+                since_ms: None,
+                posts: true,
+            };
+            let (events, last, posts) = match conn.ask(&request, wait) {
+                Ok(Response::Events { events, last, posts }) => (events, last, posts),
                 Ok(_) => break,
                 Err(err) => {
                     // A hand-over (this machine's): back in a moment.
@@ -337,7 +382,8 @@ fn listen(
                     break;
                 },
             };
-            let new_pane = events.iter().any(|e| !known.contains(&e.pane));
+            let new_pane = events.iter().map(|e| e.pane).chain(posts.iter().filter_map(|p| p.pane));
+            let new_pane = new_pane.into_iter().any(|pane| !known.contains(&pane));
             if new_pane || agents_at.elapsed() >= AGENTS_EVERY {
                 agents_at = Instant::now();
                 if let Ok(agents) = conn.agents() {
@@ -348,8 +394,8 @@ fn listen(
                 }
             }
             after = Some(last.max(after.unwrap_or(0)));
-            if !events.is_empty()
-                && tx.send(Heard::Events { server: index, events, first: false }).is_err()
+            if (!events.is_empty() || !posts.is_empty())
+                && tx.send(Heard::Events { server: index, events, posts, first: false }).is_err()
             {
                 return;
             }
@@ -399,13 +445,62 @@ impl Known {
         });
         FeedItem {
             server: server_name.clone(),
-            tab: event.pane,
+            tab: Some(event.pane),
             name,
             agent: info.map(|a| a.agent.clone()),
             title: info.map(|a| a.title.clone()),
             workspace: info.map(|a| a.workspace.clone()).filter(|w| !w.is_empty()),
             entry: event.entry,
         }
+    }
+
+    /// A post as an item: a source's by its name, an agent's by its.
+    fn post(&self, server: usize, post: Post) -> FeedItem {
+        let server_name = &self.servers[server].name;
+        let info = post.pane.and_then(|pane| self.agents[server].iter().find(|a| a.pane == pane));
+        let name = match &post.source {
+            Some(source) => feed::source_name(source, server_name),
+            None => post
+                .pane
+                .and_then(|pane| self.names.get(&(server, pane)).cloned())
+                .unwrap_or_else(|| {
+                    let tab = post.tab.as_deref().map(feed::slug).unwrap_or_default();
+                    let tab = if tab.is_empty() { "agent".to_owned() } else { tab };
+                    match server_name.is_empty() {
+                        true => tab,
+                        false => format!("{tab}@{}", feed::slug(server_name)),
+                    }
+                }),
+        };
+        FeedItem {
+            server: server_name.clone(),
+            tab: post.pane,
+            name,
+            agent: info.map(|a| a.agent.clone()).or(post.agent),
+            title: info.map(|a| a.title.clone()).or(post.tab),
+            workspace: info.map(|a| a.workspace.clone()).filter(|w| !w.is_empty()),
+            entry: ThreadEntry {
+                seq: post.seq,
+                at_ms: post.at_ms,
+                item: ThreadItem::Posted {
+                    source: post.source,
+                    text: post.text,
+                    needs_you: post.needs_you,
+                },
+                rewound: false,
+            },
+        }
+    }
+
+    /// What a server said, as items, in time order.
+    fn items(&self, server: usize, events: Vec<ThreadEvent>, posts: Vec<Post>) -> Vec<FeedItem> {
+        let mut items: Vec<FeedItem> = events.into_iter().map(|e| self.item(server, e)).collect();
+        if posts.is_empty() {
+            return items;
+        }
+        items.extend(posts.into_iter().map(|p| self.post(server, p)));
+        items.sort_by_key(|i| i.entry.seq);
+        items
     }
 }
 
@@ -451,9 +546,9 @@ fn follow(
         let Ok(heard) = rx.recv_timeout(left) else { break };
         match heard {
             Heard::Agents(server, agents) => known.set(server, agents),
-            Heard::Events { server, events, first: true } => {
+            Heard::Events { server, events, posts, first: true } => {
                 waiting.remove(&server);
-                first.extend(events.into_iter().map(|e| known.item(server, e)));
+                first.extend(known.items(server, events, posts));
             },
             Heard::Down(server, why) => {
                 // (What it said shows when it's back.)
@@ -475,9 +570,9 @@ fn follow(
     let mut handle = |heard: Heard, known: &mut Known| -> bool {
         match heard {
             Heard::Agents(server, agents) => known.set(server, agents),
-            Heard::Events { server, events, .. } => {
-                for event in events {
-                    if !print(&known.item(server, event)) {
+            Heard::Events { server, events, posts, .. } => {
+                for item in known.items(server, events, posts) {
+                    if !print(&item) {
                         return false;
                     }
                 }
@@ -509,7 +604,26 @@ fn text(item: &FeedItem) -> String {
     let entry = thread_entry(&item.entry, agent);
     // After its time ("HH:MM").
     let (clock, rest) = entry.split_at(entry.find("  ").unwrap_or(0));
-    format!("{clock}  @{}{rest}", item.name)
+    // A source's post from an agent's tab: which.
+    let via = match (&item.entry.item, &item.title) {
+        (ThreadItem::Posted { source: Some(_), .. }, Some(title)) => format!(" (via {title})"),
+        _ => String::new(),
+    };
+    format!("{clock}  @{}{via}{rest}", item.name)
+}
+
+/// Post `text` to this machine's server's feed: from `source`, else the
+/// agent in this tab.
+fn post(source: Option<String>, text: &str, needs_you: bool) -> Result<i32, String> {
+    if text.trim().is_empty() {
+        return Err("feed post: what to post? (TEXT, or - to read it from stdin)".into());
+    }
+    let request = Request::Post { source, text: text.to_owned(), needs_you };
+    match send(&request, Some(Duration::from_secs(10)))? {
+        Response::Posted { .. } => Ok(0),
+        Response::Error { message } => Err(message),
+        _ => Err("feed post: unexpected answer (is the server an older build?)".into()),
+    }
 }
 
 /// Every server's agents (asked at once), by name.

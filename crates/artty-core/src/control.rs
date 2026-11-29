@@ -447,6 +447,21 @@ pub enum Request {
         /// with what was said lately.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since_ms: Option<u64>,
+        /// Posts too (`Post`; not with `tab`). Asked for, so a reader from
+        /// before them never gets any.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        posts: bool,
+    },
+    /// A message for the feed (`artty feed post`): from `source` (a monitor,
+    /// a mail watcher: `gpu`, `gmail`), else from the agent in the pane it's
+    /// posted from. `needs_you`: the user should see to it (a notification,
+    /// and, from a pane, that pane in the app's "Needs you").
+    Post {
+        #[serde(default)]
+        source: Option<String>,
+        text: String,
+        #[serde(default)]
+        needs_you: bool,
     },
 }
 
@@ -505,6 +520,29 @@ pub struct ThreadEvent {
     pub pane: SessionId,
     #[serde(flatten)]
     pub entry: ThreadEntry,
+}
+
+/// A message posted to the feed (`Request::Post`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Post {
+    /// From the sequence thread entries' are from.
+    pub seq: u64,
+    /// When, in milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    /// Its source's name; none: its pane's agent's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The pane it was posted from, if one of artty's (and still there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<SessionId>,
+    /// That pane's tab's title, and its agent (`claude`, ...), then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_you: bool,
 }
 
 /// A pane's agent, as `Agents` lists it.
@@ -647,6 +685,15 @@ pub enum ThreadItem {
     /// message: a background task's notification (`<task-notification>`),
     /// a command's output. Its tag, what it says in short, and all of it.
     Notice { tag: String, summary: String, text: String },
+    /// A post (`Post`), as the feed shows it among the entries: never kept
+    /// in a thread (readers from before posts couldn't read it).
+    Posted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        needs_you: bool,
+    },
 }
 
 /// Someone's answer to a permission request.
@@ -906,10 +953,16 @@ pub enum Response {
         messages: Vec<Said>,
     },
     /// Thread entries, oldest first; `last`: where they're up to (the next
-    /// `Events` goes on from there).
+    /// `Events` goes on from there). `posts`: posts since then too, if asked
+    /// for (their `seq`s are in the same order as entries').
     Events {
         events: Vec<ThreadEvent>,
         last: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        posts: Vec<Post>,
+    },
+    Posted {
+        post: Post,
     },
 }
 

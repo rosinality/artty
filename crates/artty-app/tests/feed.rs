@@ -306,3 +306,153 @@ fn written_to_from_one_of_its_tabs_as_the_user() {
     assert!(!shown.contains("› from"), "{shown}");
     assert_eq!(shown.matches("from a tab").count(), 2, "{shown}");
 }
+
+/// The items `artty feed --once` shows (since 10m), as JSON.
+fn feed_now(scratch: &Scratch) -> Vec<Value> {
+    let out = scratch.artty(&["feed", "--once", "--since", "10m", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    items(&stdout(&out))
+}
+
+fn posts(items: &[Value]) -> Vec<&Value> {
+    items.iter().filter(|i| i["item"].get("Posted").is_some()).collect()
+}
+
+#[test]
+fn a_source_posts_to_the_feed() {
+    let (mut first, second) = two();
+    let out = first.artty(&[
+        "feed",
+        "post",
+        "--source",
+        "gpu",
+        "--needs-you",
+        "node-12: 3 jobs pending 2h\n\x1b[2Jcleared?",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = second.artty(&["feed", "post", "--source", "gpu", "queue empty"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Outside a tab, whose it is must be said.
+    let out = first.artty(&["feed", "post", "no one's"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--source NAME"), "{}", stderr(&out));
+    let out = first.artty(&["feed", "post", "--source", "two words", "x"]);
+    assert!(stderr(&out).contains("letters, digits"), "{}", stderr(&out));
+
+    let found = feed_now(&first);
+    let posted = posts(&found);
+    assert_eq!(posted.len(), 2, "{found:?}");
+    let gpu = posted.iter().find(|p| p["name"] == "gpu").expect("this machine's");
+    assert_eq!(gpu["item"]["Posted"]["source"], "gpu");
+    assert_eq!(gpu["item"]["Posted"]["needs_you"], true);
+    // Terminal controls taken out.
+    assert_eq!(gpu["item"]["Posted"]["text"], "node-12: 3 jobs pending 2h\n�[2Jcleared?");
+    assert!(gpu.get("tab").is_none(), "{gpu}");
+    let there = posted.iter().find(|p| p["name"] == "gpu@second").expect("the other's");
+    assert_eq!(there["server"], "Second");
+
+    // A source isn't an agent to send to.
+    let out = first.artty(&["feed", "send", "@gpu", "hello"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no agent @gpu"), "{}", stderr(&out));
+
+    // As a line.
+    let out = first.artty(&["feed", "--once", "--since", "10m", "--server", "local"]);
+    assert!(stdout(&out).contains("@gpu  ! needs you"), "{}", stdout(&out));
+
+    // A reader from before posts (not asking for them) gets none.
+    let old = first.control(r#"{"cmd":"events","since_ms":0}"#);
+    assert!(!old.contains("Posted") && !old.contains("node-12"), "{old}");
+    let new = first.control(r#"{"cmd":"events","since_ms":0,"posts":true}"#);
+    assert!(new.contains("node-12"), "{new}");
+
+    // Kept through a restart.
+    first.restart();
+    let found = feed_now(&first);
+    assert!(posts(&found).iter().any(|p| p["name"] == "gpu"), "{found:?}");
+}
+
+#[test]
+fn an_agents_tab_posts_and_needs_the_user() {
+    let scratch = Scratch::new();
+    // Twice (the second's text starting with a dash, after `--`).
+    let script = format!(
+        "{ARTTY:?} feed post --needs-you 'look at the loss' && \
+         {ARTTY:?} feed post --needs-you -- '-0.3 since' && sleep 120"
+    );
+    let out = scratch.artty(&["new", "--background", "--", "sh", "-c", &script]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let tab = stdout(&out);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let post = loop {
+        let found = feed_now(&scratch);
+        if let [post, _] = posts(&found)[..] {
+            break post.clone();
+        }
+        assert!(Instant::now() < deadline, "no post: {found:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // From its tab (named for it: no agent there), which it can be opened by.
+    assert_eq!(post["tab"].to_string(), tab, "{post}");
+    assert!(post["item"]["Posted"].get("source").is_none(), "{post}");
+    assert_eq!(post["item"]["Posted"]["text"], "look at the loss");
+    // In the queue as its tab waiting (one card, the newest post's), till
+    // it's looked at; through a hand-over too.
+    let card = |scratch: &Scratch| {
+        let out = scratch.artty(&["queue", "--json"]);
+        let queue: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        let cards: Vec<Value> = queue
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["pane"] == tab.parse::<u64>().unwrap())
+            .cloned()
+            .collect();
+        assert_eq!(cards.len(), 1, "{queue}");
+        cards[0].clone()
+    };
+    let waiting = card(&scratch);
+    assert_eq!(waiting["kind"], "Waiting");
+    assert_eq!(waiting["id"].to_string(), tab);
+    assert_eq!(waiting["text"], "-0.3 since");
+    scratch.hand_over();
+    assert_eq!(card(&scratch)["text"], "-0.3 since");
+
+    // A source posted from a tab says so.
+    let script = format!("{ARTTY:?} feed post --source gmail 'mail'; sleep 120");
+    let out = scratch.artty(&["new", "--background", "--", "sh", "-c", &script]);
+    let other = stdout(&out);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = feed_now(&scratch);
+        if let Some(post) = posts(&found).iter().find(|p| p["name"] == "gmail") {
+            assert_eq!(post["tab"].to_string(), other, "{post}");
+            assert!(post["title"].is_string(), "{post}");
+            let out = scratch.artty(&["feed", "--once", "--since", "10m"]);
+            assert!(stdout(&out).contains("@gmail (via "), "{}", stdout(&out));
+            break;
+        }
+        assert!(Instant::now() < deadline, "no post: {found:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_sources_post_in_a_terminal() {
+    let scratch = Scratch::new();
+    let tui = Tui::start(&scratch);
+    tui.until("the feed", |s| s.contains("artty feed"));
+    let out = scratch.artty(&["feed", "post", "--source", "gpu", "--needs-you", "node-12 down"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    tui.until("the post", |s| {
+        s.contains("@gpu") && s.contains("needs you") && s.contains("node-12 down")
+    });
+    tui.type_text("\x1b[A");
+    tui.until("the keys for it", |s| s.contains("r or Tab: answer"));
+    tui.type_text("r");
+    tui.until("it said a source can't be answered", |s| s.contains("is a source, not an agent"));
+    tui.type_text("\x0f");
+    tui.until("it said it has no tab", |s| s.contains("it has no tab"));
+    tui.type_text("\x03");
+}

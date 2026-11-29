@@ -114,6 +114,9 @@ artty, your own pane is found automatically:
                                          other servers say, in one stream, by
                                          @name; artty feed send \"@name TEXT\"
                                          asks them (artty feed --help)
+  artty feed post [--source NAME] [--needs-you] TEXT
+                                         put TEXT in the feed: a monitor's or
+                                         script's (NAME), or this tab's agent's
   artty ask --bring-back ID              give an answered ask's answer to the
                                          agent whose thread it was written from
   artty approvals [--tab N] [--json]     agents' permission requests (pending
@@ -1025,6 +1028,10 @@ fn print_response(response: Response, json: bool) -> Result<i32, String> {
             }
             Ok(0)
         },
+        Response::Posted { post } => {
+            println!("{}", post.seq);
+            Ok(0)
+        },
         Response::Started { id, ask } => {
             println!("{id}");
             eprintln!(
@@ -1454,6 +1461,10 @@ pub(crate) fn thread_entry(entry: &ThreadEntry, agent: &str) -> String {
         ThreadItem::Waiting { message } => ("!", "waiting".to_owned(), message.clone()),
         ThreadItem::Session { event } => ("·", format!("session {event}"), String::new()),
         ThreadItem::Interrupted { reason } => ("✕", "interrupted".to_owned(), reason.clone()),
+        ThreadItem::Posted { text, needs_you, .. } => {
+            let what = if *needs_you { "needs you" } else { "posted" };
+            (if *needs_you { "!" } else { "◆" }, what.to_owned(), text.clone())
+        },
     };
     let mut lines = text.lines();
     let first = lines.next().map(|l| format!(": {l}")).unwrap_or_default();
@@ -1752,7 +1763,13 @@ fn events(
         (Some(after), _) => after,
         (None, true) => {
             match send(
-                &Request::Events { after: None, tab, timeout_secs: None, since_ms: None },
+                &Request::Events {
+                    after: None,
+                    tab,
+                    timeout_secs: None,
+                    since_ms: None,
+                    posts: false,
+                },
                 None,
             )? {
                 Response::Events { last, .. } => last,
@@ -1765,8 +1782,13 @@ fn events(
     let mut names: std::collections::HashMap<SessionId, String> = Default::default();
     loop {
         let wait = if follow { Some(30) } else { Some(0) };
-        let request =
-            Request::Events { after: Some(after), tab, timeout_secs: wait, since_ms: None };
+        let request = Request::Events {
+            after: Some(after),
+            tab,
+            timeout_secs: wait,
+            since_ms: None,
+            posts: false,
+        };
         let response = match send(&request, Some(Duration::from_secs(40))) {
             Err(err) if follow && err.starts_with(CLOSED) => {
                 // A hand-over: back in a moment, with the entries kept.
@@ -1776,7 +1798,7 @@ fn events(
             other => other?,
         };
         let (found, last) = match response {
-            Response::Events { events, last } => (events, last),
+            Response::Events { events, last, .. } => (events, last),
             Response::Error { message } => return Err(message),
             _ => return Err("unexpected answer".into()),
         };

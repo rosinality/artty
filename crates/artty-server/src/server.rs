@@ -314,6 +314,8 @@ type KeptPrompts = std::sync::mpsc::Receiver<Option<HashSet<String>>>;
 struct EventWaiter {
     after: u64,
     tab: Option<PaneId>,
+    /// Posts too.
+    posts: bool,
     waiter: Waiter,
     deadline: Option<Instant>,
 }
@@ -347,6 +349,7 @@ pub(crate) struct Server {
     approval_waiters: HashMap<crate::approvals::Conn, Waiter>,
     /// Agents' replies not yet read, for the queue.
     replies: crate::queue::Replies,
+    posts: crate::posts::Posts,
     /// Since when each pane's agent has waited (Unix ms), for the queue.
     waiting_since: HashMap<PaneId, u64>,
     /// Each agent's thread.
@@ -657,6 +660,7 @@ impl Server {
             approvals: crate::approvals::Approvals::new(),
             approval_waiters: HashMap::new(),
             replies: crate::queue::Replies::new(),
+            posts: crate::posts::Posts::default(),
             waiting_since: HashMap::new(),
             threads: crate::threads::Threads::new(crate::store::Store::open()),
             edits: crate::edits::Edits::default(),
@@ -1541,6 +1545,7 @@ impl Server {
         }
         self.asks.fail_pane(pane, message, Instant::now());
         self.replies.pane_closed(pane);
+        self.posts.pane_closed(pane);
         self.threads.pane_closed(pane);
         self.edits.pane_closed(pane);
         self.parents.remove(&pane);
@@ -2413,6 +2418,10 @@ impl Server {
                 }
                 self.pump_asks(Instant::now());
             },
+            Request::Post { source, text, needs_you } => {
+                let response = self.post(source, &text, needs_you, peer);
+                Self::answer(&self.clients, waiter, response.unwrap_or_else(Response::error));
+            },
             Request::AskResult { id, wait, timeout_secs } => match self.asks.info(id) {
                 None => Self::answer(
                     &self.clients,
@@ -2446,24 +2455,34 @@ impl Server {
                     false => self.ask_waiters.push(waiting),
                 }
             },
-            Request::Events { after, tab, timeout_secs, since_ms } => {
+            Request::Events { after, tab, timeout_secs, since_ms, posts } => {
+                let posts = posts && tab.is_none();
                 let Some(after) = after else {
-                    let last = self.threads.newest();
-                    let events = match since_ms {
-                        Some(since) => self
-                            .threads
-                            .since(0, tab)
-                            .into_iter()
-                            .filter(|(_, entry)| entry.at_ms >= since)
-                            .map(|(pane, entry)| artty_core::control::ThreadEvent { pane, entry })
-                            .collect(),
-                        None => Vec::new(),
+                    let mut last = self.threads.newest();
+                    if posts {
+                        last = last.max(self.posts.newest());
+                    }
+                    let (events, posts) = match since_ms {
+                        Some(since) => (
+                            self.threads
+                                .since(0, tab)
+                                .into_iter()
+                                .filter(|(_, entry)| entry.at_ms >= since)
+                                .map(|(pane, entry)| artty_core::control::ThreadEvent {
+                                    pane,
+                                    entry,
+                                })
+                                .collect(),
+                            if posts { self.posts.since_ms(since) } else { Vec::new() },
+                        ),
+                        None => (Vec::new(), Vec::new()),
                     };
-                    let response = Response::Events { events, last };
+                    let response = Response::Events { events, last, posts };
                     return Self::answer(&self.clients, waiter, response);
                 };
-                let waiting = EventWaiter { after, tab, waiter, deadline: deadline(timeout_secs) };
-                if timeout_secs == Some(0) || !self.threads.since(after, tab).is_empty() {
+                let waiting =
+                    EventWaiter { after, tab, posts, waiter, deadline: deadline(timeout_secs) };
+                if timeout_secs == Some(0) || self.events_after(&waiting) {
                     self.answer_events(waiting);
                 } else {
                     self.event_waiters.push(waiting);
@@ -2804,6 +2823,68 @@ impl Server {
         Ok(ask)
     }
 
+    /// A post (`artty feed post`): from `source`, or the agent in the pane
+    /// it's from (which it's from is kept either way, so a source posted
+    /// as from an agent's pane says so).
+    fn post(
+        &mut self,
+        source: Option<String>,
+        text: &str,
+        needs_you: bool,
+        peer: Option<Peer>,
+    ) -> Result<Response, String> {
+        let source = source.as_deref().map(crate::posts::source_name).transpose()?;
+        let text = crate::posts::clean(text);
+        if text.trim().is_empty() {
+            return Err("feed post: nothing to post".into());
+        }
+        let pane = self.pane_of_peer(peer);
+        if source.is_none() && pane.is_none() {
+            return Err(
+                "feed post: from outside artty's panes, say whose it is (--source NAME)".into()
+            );
+        }
+        let from = pane.and_then(|pane| self.ask_from(pane));
+        let post = self.posts.add(source.clone(), from, text, needs_you);
+        if needs_you {
+            let first = post.text.lines().next().unwrap_or_default().to_owned();
+            match (pane, &source) {
+                (Some(pane), _) => {
+                    if let Some(state) = self.panes.get_mut(&pane) {
+                        state.alert(Some(first.clone()));
+                    }
+                    self.notify_user(pane, source.as_deref(), &first);
+                },
+                (None, Some(source)) => self.notify_anyone(source, &first),
+                (None, None) => unreachable!("refused above"),
+            }
+        }
+        self.keep(Instant::now());
+        self.follow_events(Instant::now());
+        Ok(Response::Posted { post })
+    }
+
+    /// Tell the user something that's no pane's (a source's post).
+    fn notify_anyone(&self, title: &str, body: &str) {
+        if !self.config.notifications {
+            return;
+        }
+        if self.clients.is_empty() {
+            return osascript_notify(title, body);
+        }
+        for client in self.told_of(Instant::now()) {
+            self.send(
+                client,
+                ServerMessage::Notify {
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                    window: None,
+                    pane: None,
+                },
+            );
+        }
+    }
+
     /// The pane `peer` runs in (a program started in it, or under one).
     fn pane_of_peer(&self, peer: Option<Peer>) -> Option<PaneId> {
         let pid = peer?.pid?;
@@ -3015,12 +3096,26 @@ impl Server {
     /// at its deadline).
     fn answer_events(&self, waiter: EventWaiter) {
         let found = self.threads.since(waiter.after, waiter.tab);
-        let last = found.last().map_or(waiter.after.max(self.threads.newest()), |(_, e)| e.seq);
+        let posts = match waiter.posts {
+            true => self.posts.since(waiter.after),
+            false => Vec::new(),
+        };
+        let mut last = found.last().map_or(waiter.after.max(self.threads.newest()), |(_, e)| e.seq);
+        if let Some(post) = posts.last() {
+            last = last.max(post.seq);
+        }
         let events = found
             .into_iter()
             .map(|(pane, entry)| artty_core::control::ThreadEvent { pane, entry })
             .collect();
-        Self::answer(&self.clients, waiter.waiter, Response::Events { events, last });
+        Self::answer(&self.clients, waiter.waiter, Response::Events { events, last, posts });
+    }
+
+    /// There's something after where `waiter` is up to.
+    fn events_after(&self, waiter: &EventWaiter) -> bool {
+        (self.threads.newest() > waiter.after
+            && !self.threads.since(waiter.after, waiter.tab).is_empty())
+            || (waiter.posts && self.posts.newest() > waiter.after)
     }
 
     /// Answer those waiting for thread entries, once there are some (or
@@ -3029,12 +3124,11 @@ impl Server {
         if self.event_waiters.is_empty() {
             return;
         }
-        let newest = self.threads.newest();
-        let ready = |w: &mut EventWaiter| {
-            w.deadline.is_some_and(|d| d <= now)
-                || (newest > w.after && !self.threads.since(w.after, w.tab).is_empty())
-        };
-        let ready: Vec<EventWaiter> = self.event_waiters.extract_if(.., ready).collect();
+        let ready: Vec<EventWaiter> = std::mem::take(&mut self.event_waiters);
+        let (ready, waiting): (Vec<EventWaiter>, Vec<EventWaiter>) = ready
+            .into_iter()
+            .partition(|w| w.deadline.is_some_and(|d| d <= now) || self.events_after(w));
+        self.event_waiters = waiting;
         for waiter in ready {
             self.answer_events(waiter);
         }
@@ -3479,6 +3573,7 @@ impl Server {
             | Request::Approve { .. }
             | Request::AskWait { .. }
             | Request::Events { .. }
+            | Request::Post { .. }
             | Request::Decide { .. }
             | Request::ThreadClear { .. }
             | Request::Sessions { .. }
@@ -4288,6 +4383,7 @@ impl Server {
             self.clients.values().any(|c| c.last_used.is_some_and(|at| now - at < IN_USE));
         for &pane in seen.iter().filter(|_| someone) {
             self.replies.read_pane(pane);
+            self.posts.read_pane(pane);
         }
         for pane in seen {
             if let Some(pane) = self.panes.get_mut(&pane) {
@@ -4556,7 +4652,7 @@ impl Server {
                 since_ms,
             });
         }
-        for pane in waiting {
+        for &pane in &waiting {
             let since_ms = self.waiting_since[&pane];
             let state = &self.panes[&pane];
             let (title, workspace) = place(pane);
@@ -4571,6 +4667,33 @@ impl Server {
                 context: String::new(),
                 options: Vec::new(),
                 since_ms,
+            });
+        }
+        // Posts from panes that need the user: as those panes waiting (one
+        // card each, the newest post's; not again for one waiting anyway).
+        let mut posted: Vec<&artty_core::control::Post> = Vec::new();
+        for post in self.posts.open() {
+            let Some(pane) = post.pane else { continue };
+            if waiting.contains(&pane) || !self.panes.contains_key(&pane) {
+                continue;
+            }
+            posted.retain(|p| p.pane != Some(pane));
+            posted.push(post);
+        }
+        for post in posted {
+            let Some(pane) = post.pane else { continue };
+            let (title, workspace) = place(pane);
+            items.push(QueueItem {
+                kind: QueueKind::Waiting,
+                id: pane,
+                pane,
+                agent: post.agent.clone(),
+                title,
+                workspace,
+                text: start_of(&post.text, 4000),
+                context: post.source.clone().unwrap_or_default(),
+                options: Vec::new(),
+                since_ms: post.at_ms,
             });
         }
         for reply in self.replies.unread() {
@@ -4640,6 +4763,12 @@ impl Server {
         if self.last_kept_replies.as_ref() != Some(&json) {
             self.threads.store().set_record("replies", &json);
             self.last_kept_replies = Some(json);
+        }
+        let threads = &mut self.threads;
+        if let Some(posts) = self.posts.saved(|pane| Some(threads.key(pane)))
+            && let Ok(json) = serde_json::to_string(&posts)
+        {
+            self.threads.store().set_record("posts", &json);
         }
         // Which agent started which, by their threads' keys (panes' ids
         // change in a restart).
@@ -4727,6 +4856,13 @@ impl Server {
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
         self.replies.restore(replies, |key| self.threads.pane_of(key));
+        let posts: crate::posts::SavedPosts = self
+            .threads
+            .store()
+            .record("posts")
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        self.posts.restore(posts, |key| self.threads.pane_of(key));
         let parents: Vec<(u64, u64, bool)> = self
             .threads
             .store()

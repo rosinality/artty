@@ -1959,6 +1959,11 @@ impl WindowView {
             ThreadItem::Interrupted { reason } => {
                 note(format!("stopped · {reason}"), DENY).into_any_element()
             },
+            // (Posts aren't kept in threads.)
+            ThreadItem::Posted { text, needs_you, .. } => {
+                let edge = if *needs_you { WAITING } else { 0xffffff70 };
+                note(format!("{text} · {time}"), edge).into_any_element()
+            },
         };
         // An entry just searched for stands out a moment.
         let found = agents.flash.is_some_and(|(s, at)| s == seq && at.elapsed() < FLASH_FOUND);

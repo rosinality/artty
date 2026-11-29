@@ -186,14 +186,13 @@ impl View {
     fn heard(&mut self, heard: Heard) {
         match heard {
             Heard::Agents(server, agents) => self.known.set(server, agents),
-            Heard::Events { server, events, .. } => {
-                for event in events {
-                    // This tab's own (a card for each message sent from
-                    // here): not shown again.
-                    if self.servers[server].config.is_none() && Some(event.pane) == self.own {
-                        continue;
-                    }
-                    let item = self.known.item(server, event);
+            Heard::Events { server, mut events, posts, .. } => {
+                // This tab's own (a card for each message sent from here):
+                // not shown again.
+                if self.servers[server].config.is_none() {
+                    events.retain(|event| Some(event.pane) != self.own);
+                }
+                for item in self.known.items(server, events, posts) {
                     self.add(server, item);
                 }
                 if self.items.len() > KEEP {
@@ -449,7 +448,14 @@ impl View {
                 Some(at) if !chosen.contains(&at) => chosen.push(at),
                 Some(_) => {},
                 None => {
-                    self.said = format!("No agent @{name}");
+                    let source = self.items.iter().any(|(_, i)| {
+                        source_of(i).is_some()
+                            && feed::find(name, std::slice::from_ref(&i.name)).is_some()
+                    });
+                    self.said = match source {
+                        true => format!("@{name} is a source, not an agent: it can't be answered"),
+                        false => format!("No agent @{name}"),
+                    };
                     return;
                 },
             }
@@ -482,7 +488,12 @@ impl View {
     /// Write to the picked message's agent.
     fn answer(&mut self, key: Key) {
         let Some(at) = self.index_of(key) else { return };
-        let name = self.items[at].1.name.clone();
+        let item = &self.items[at].1;
+        let name = item.name.clone();
+        if source_of(item).is_some() {
+            self.said = format!("@{name} is a source, not an agent: it can't be answered");
+            return;
+        }
         self.input = format!("@{name} ");
         self.cursor = self.input.len();
         self.selected = None;
@@ -491,7 +502,14 @@ impl View {
     fn open_tab(&mut self, key: Key) {
         let Some(at) = self.index_of(key) else { return };
         let (server, item) = &self.items[at];
-        let (server, tab, name) = (self.servers[*server].clone(), item.tab, item.name.clone());
+        let (server, name) = (self.servers[*server].clone(), item.name.clone());
+        let Some(tab) = item.tab else {
+            self.said = match source_of(item) {
+                Some(_) => format!("@{name} is a source: it has no tab"),
+                None => format!("@{name}'s tab is gone"),
+            };
+            return;
+        };
         self.said = format!("Opening @{name}'s tab…");
         let ui = self.ui.clone();
         std::thread::spawn(move || {
@@ -759,6 +777,14 @@ fn input_line(input: &str, cursor: usize, width: usize) -> (String, usize) {
     (line, 2 + used)
 }
 
+/// The source a post is from (none: an agent's, or not a post).
+fn source_of(item: &FeedItem) -> Option<&str> {
+    match &item.entry.item {
+        ThreadItem::Posted { source, .. } => source.as_deref(),
+        _ => None,
+    }
+}
+
 /// A message's lines: its time, its agent's name and what it is; then what
 /// it says, wrapped, cut short unless `open`.
 fn message(item: &FeedItem, width: usize, open: bool, mine: bool) -> Vec<String> {
@@ -798,6 +824,19 @@ fn message(item: &FeedItem, width: usize, open: bool, mine: bool) -> Vec<String>
             OTHER_LINES,
         ),
         ThreadItem::Session { event } => ("·", format!("session {event}"), None, String::new(), 0),
+        ThreadItem::Posted { source, text, needs_you } => {
+            // A source's, from an agent's tab: which.
+            let via = match (source, &item.title) {
+                (Some(_), Some(title)) => format!("via {title}"),
+                _ => String::new(),
+            };
+            let (mark, what, tint) = match needs_you {
+                true if via.is_empty() => ("!", "needs you".to_owned(), Some(33)),
+                true => ("!", format!("needs you · {via}"), Some(33)),
+                false => ("◆", via, None),
+            };
+            (mark, what, tint, text.clone(), REPLY_LINES)
+        },
     };
     let quiet = matches!(
         item.entry.item,

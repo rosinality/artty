@@ -393,6 +393,7 @@ fn searchable(item: &ThreadItem) -> Option<(&'static str, String)> {
         ThreadItem::Overlap { file, .. } => ("overlap", file.clone()),
         ThreadItem::Interrupted { reason } => ("stopped", reason.clone()),
         ThreadItem::Notice { text, .. } => ("notified", text.clone()),
+        ThreadItem::Posted { text, .. } => ("posted", text.clone()),
         ThreadItem::Session { .. } => return None,
     })
 }
