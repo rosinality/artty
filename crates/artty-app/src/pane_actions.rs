@@ -173,7 +173,9 @@ impl WindowView {
         .detach();
     }
 
-    /// Type paths into a pane, quoted for a shell.
+    /// Paths into a pane, quoted for a shell, as a paste (bracketed if the
+    /// program asked): as other terminals drop files, and how Claude Code
+    /// tells a dropped image from typing, to attach it.
     fn type_paths(&mut self, pane: PaneId, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
         let mut text = paths
             .iter()
@@ -181,8 +183,8 @@ impl WindowView {
             .collect::<Vec<_>>()
             .join(" ");
         text.push(' ');
-        self.echo(pane, text.as_bytes(), cx);
-        self.send(ClientMessage::Input { pane, bytes: text.into_bytes() }, cx);
+        let bracketed = self.mode(pane, cx).contains(TermMode::BRACKETED_PASTE);
+        self.paste_now(pane, &text, bracketed, cx);
     }
 
     /// Open a link from a pane: on this Mac; a file on another machine is
