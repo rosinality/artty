@@ -18,7 +18,8 @@ The paintings:
 - `prompt/`: a chevron and cursor stroke, `>_`, in formal calligraphy (해서):
   rounded, controlled strokes in deep black. It reads best at small sizes. (It
   was repainted from a rougher dry-brush version, using the orchid as the
-  reference for smoother brushwork.)
+  reference for smoother brushwork.) It is shrunk to 80 % of the canvas, for a
+  wider margin, with `../shrink.py IN OUT 0.8`.
 
 The paintings are kept without the seal. `../add_seal.py` stamps the vermilion
 seal 아띠 at build time. 아띠 sounds like "artty", and it is an old Korean word
