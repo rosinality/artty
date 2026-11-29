@@ -12,14 +12,16 @@ reference for brush and paper style, so the two apps' icons look related.
 
 The paintings:
 
-- `prompt/`: the icon in use. A calligraphic chevron and cursor stroke, `>_`.
-- `orchid/`: crossing orchid (난초) leaves with one bloom. It is more
-  painterly, but its thin leaves fade at the smallest icon sizes.
+- `orchid/`: the icon in use. Crossing orchid (난초) leaves with one bloom.
+  It is the most painterly, but its thin leaves fade at the smallest icon
+  sizes.
+- `prompt/`: a calligraphic chevron and cursor stroke, `>_`. It reads best at
+  small sizes.
 
 The paintings are kept without the seal. `../add_seal.py` stamps the vermilion
 seal 아띠 at build time. 아띠 sounds like "artty", and it is an old Korean word
 for a friend.
 
-`scripts/make-icon.sh` builds the icon from `prompt/`. Use
-`scripts/make-icon.sh --art orchid` for the orchid, and `--no-seal` to leave
+`scripts/make-icon.sh` builds the icon from `orchid/`. Use
+`scripts/make-icon.sh --art prompt` for the prompt, and `--no-seal` to leave
 the seal off.
