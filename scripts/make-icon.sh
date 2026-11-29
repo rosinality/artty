@@ -12,8 +12,8 @@
 #                                  tinted) and assets/artty.icns, the
 #                                  fallback for macOS < 26
 #
-#   scripts/make-icon.sh                 the orchid, with the seal
-#   scripts/make-icon.sh --art prompt    another painting in assets/icon/art
+#   scripts/make-icon.sh                 the brush prompt, with the seal
+#   scripts/make-icon.sh --art orchid    another painting in assets/icon/art
 #   scripts/make-icon.sh --no-seal       without the seal
 #
 # Needs Xcode 26 (actool), rsvg-convert (brew install librsvg) and uv.
@@ -21,7 +21,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ICON="$(pwd -P)/assets/icon"  # absolute: actool resolves relative paths oddly
 SEAL_TEXT="아띠"
-SEAL=1 ART=orchid
+SEAL=1 ART=prompt
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-seal) SEAL=0 ;;
