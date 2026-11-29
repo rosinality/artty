@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use artty_core::control::{
     AgentInfo, AgentState, AskState, Decision, PaneProcesses, ProcessRow, ReadSource, Request,
-    Response, SESSION_ENV, SOCKET_ENV, ServerInfo, ServerUsage, SplitDirection, TabInfo,
-    ThreadItem, WorkspaceInfo,
+    Response, SESSION_ENV, SOCKET_ENV, ServerInfo, ServerUsage, SourceInfo, SplitDirection,
+    TabInfo, ThreadItem, WorkspaceInfo,
 };
 use artty_core::layout::{Axis, Node, PaneId};
 use artty_core::pane::{Pane, Status};
@@ -312,6 +312,15 @@ impl AskWaiter {
 type KeptPrompts = std::sync::mpsc::Receiver<Option<HashSet<String>>>;
 
 /// Someone waiting for thread entries after `after` (`artty events`).
+/// A source's listener waiting for messages to it.
+struct ListenWaiter {
+    source: String,
+    token: String,
+    after: u64,
+    waiter: Waiter,
+    deadline: Option<Instant>,
+}
+
 struct EventWaiter {
     after: u64,
     tab: Option<PaneId>,
@@ -345,6 +354,8 @@ pub(crate) struct Server {
     asks: crate::asks::Asks,
     ask_waiters: Vec<AskWaiter>,
     event_waiters: Vec<EventWaiter>,
+    listen_waiters: Vec<ListenWaiter>,
+    listeners: crate::listeners::Listeners,
     /// Agents' permission requests, and their hooks waiting for answers.
     approvals: crate::approvals::Approvals,
     approval_waiters: HashMap<crate::approvals::Conn, Waiter>,
@@ -658,6 +669,8 @@ impl Server {
             asks: crate::asks::Asks::new(),
             ask_waiters: Vec::new(),
             event_waiters: Vec::new(),
+            listen_waiters: Vec::new(),
+            listeners: crate::listeners::Listeners::default(),
             approvals: crate::approvals::Approvals::new(),
             approval_waiters: HashMap::new(),
             replies: crate::queue::Replies::new(),
@@ -1743,6 +1756,8 @@ impl Server {
                     .retain(|w| !matches!(w.waiter, Waiter::App(client, _) if client == id));
                 self.event_waiters
                     .retain(|w| !matches!(w.waiter, Waiter::App(client, _) if client == id));
+                self.listen_waiters
+                    .retain(|w| !matches!(w.waiter, Waiter::App(client, _) if client == id));
             },
         }
     }
@@ -2420,8 +2435,57 @@ impl Server {
                 }
                 self.pump_asks(Instant::now());
             },
-            Request::Post { source, text, needs_you } => {
-                let response = self.post(source, &text, needs_you, peer);
+            Request::Post { source, text, needs_you, token } => {
+                let response = self.post(source, &text, needs_you, token.as_deref(), peer);
+                Self::answer(&self.clients, waiter, response.unwrap_or_else(Response::error));
+            },
+            Request::Listen { source, token, after, timeout_secs } => {
+                let now = Instant::now();
+                let source = match crate::posts::source_name(&source) {
+                    Ok(source) => source,
+                    Err(why) => return Self::answer(&self.clients, waiter, Response::error(why)),
+                };
+                let waiting = self.listen_waiters.iter().any(|w| w.source == source);
+                let by = self.pane_of_peer(peer).and_then(|pane| self.ask_from(pane));
+                let listened = self.listeners.listen(&source, token.as_deref(), by, now, waiting);
+                let given = match listened {
+                    Ok(given) => given,
+                    Err(why) => return Self::answer(&self.clients, waiter, Response::error(why)),
+                };
+                // Just taken, or nowhere to go on from: from what the last
+                // listener had (what it didn't comes next). Asking after a
+                // message says it had it.
+                if let Some(after) = after.filter(|_| token.is_some()) {
+                    self.listeners.given(&source, after);
+                }
+                let Some(after) = after.filter(|_| token.is_some()) else {
+                    let last = self.listeners.delivered(&source);
+                    let heard = Response::Heard { token: given, messages: Vec::new(), last };
+                    return Self::answer(&self.clients, waiter, heard);
+                };
+                let waiting = ListenWaiter {
+                    source,
+                    token: given,
+                    after,
+                    waiter,
+                    // (A few seconds at most: one gone while it waits
+                    // isn't seen till then.)
+                    deadline: Some(
+                        now + timeout_secs
+                            .map_or(crate::listeners::POLL, Duration::from_secs)
+                            .min(crate::listeners::POLL),
+                    ),
+                };
+                if timeout_secs == Some(0)
+                    || !self.listeners.since(&waiting.source, after).is_empty()
+                {
+                    self.answer_listen(waiting);
+                } else {
+                    self.listen_waiters.push(waiting);
+                }
+            },
+            Request::SourceSend { source, text } => {
+                let response = self.source_send(&source, &text, peer);
                 Self::answer(&self.clients, waiter, response.unwrap_or_else(Response::error));
             },
             Request::AskResult { id, wait, timeout_secs } => match self.asks.info(id) {
@@ -2833,9 +2897,14 @@ impl Server {
         source: Option<String>,
         text: &str,
         needs_you: bool,
+        token: Option<&str>,
         peer: Option<Peer>,
     ) -> Result<Response, String> {
         let source = source.as_deref().map(crate::posts::source_name).transpose()?;
+        if let Some(source) = &source {
+            let waiting = self.listen_waiters.iter().any(|w| w.source == *source);
+            self.listeners.may_post(source, token, Instant::now(), waiting)?;
+        }
         let text = crate::posts::clean(text);
         if text.trim().is_empty() {
             return Err("feed post: nothing to post".into());
@@ -2864,6 +2933,52 @@ impl Server {
         self.keep(Instant::now());
         self.follow_events(Instant::now());
         Ok(Response::Posted { post })
+    }
+
+    /// A message to the program listening for `source`, from the pane it's
+    /// sent from (if one of artty's), else the user.
+    fn source_send(
+        &mut self,
+        source: &str,
+        text: &str,
+        peer: Option<Peer>,
+    ) -> Result<Response, String> {
+        let source = crate::posts::source_name(source)?;
+        let text = crate::posts::clean(text);
+        if text.trim().is_empty() {
+            return Err("nothing to send".into());
+        }
+        let from = self.pane_of_peer(peer).and_then(|pane| self.ask_from(pane));
+        let now = Instant::now();
+        let waiting = self.listen_waiters.iter().any(|w| w.source == source);
+        let id = self.listeners.send(&source, text, from, now, waiting)?;
+        self.follow_listens(now);
+        Ok(Response::SourceSent { id })
+    }
+
+    fn answer_listen(&mut self, waiter: ListenWaiter) {
+        let messages = self.listeners.since(&waiter.source, waiter.after);
+        let last = messages.last().map_or(waiter.after, |m| m.id);
+        let heard = Response::Heard { token: waiter.token, messages, last };
+        Self::answer(&self.clients, waiter.waiter, heard);
+    }
+
+    /// Answer listeners with messages for them (or that waited long
+    /// enough).
+    fn follow_listens(&mut self, now: Instant) {
+        if self.listen_waiters.is_empty() {
+            return;
+        }
+        let all = std::mem::take(&mut self.listen_waiters);
+        let (ready, waiting): (Vec<ListenWaiter>, Vec<ListenWaiter>) =
+            all.into_iter().partition(|w| {
+                w.deadline.is_some_and(|d| d <= now)
+                    || !self.listeners.since(&w.source, w.after).is_empty()
+            });
+        self.listen_waiters = waiting;
+        for waiter in ready {
+            self.answer_listen(waiter);
+        }
     }
 
     /// Tell the user something that's no pane's (a source's post).
@@ -3576,6 +3691,8 @@ impl Server {
             | Request::AskWait { .. }
             | Request::Events { .. }
             | Request::Post { .. }
+            | Request::Listen { .. }
+            | Request::SourceSend { .. }
             | Request::Decide { .. }
             | Request::ThreadClear { .. }
             | Request::Sessions { .. }
@@ -3584,6 +3701,34 @@ impl Server {
                 let ask = self.forward(id)?;
                 self.pump_asks(Instant::now());
                 Response::Ask { ask: self.asks.info(ask).ok_or("the ask is gone")? }
+            },
+            Request::Sources => {
+                let now = Instant::now();
+                let waiting = |s: &str| self.listen_waiters.iter().any(|w| w.source == s);
+                let listening = self.listeners.listening(now, waiting);
+                let by = |name: &str| listening.iter().find(|(n, _)| n == name).map(|(_, by)| by);
+                let mut sources: Vec<SourceInfo> = self
+                    .posts
+                    .sources()
+                    .into_iter()
+                    .map(|(name, last)| SourceInfo {
+                        listening: by(&name).is_some(),
+                        via: by(&name).cloned().flatten().map(|f| f.title),
+                        name,
+                        last_ms: Some(last),
+                    })
+                    .collect();
+                for (name, by) in &listening {
+                    if !sources.iter().any(|s| s.name == *name) {
+                        sources.push(SourceInfo {
+                            name: name.clone(),
+                            listening: true,
+                            last_ms: None,
+                            via: by.as_ref().map(|f| f.title.clone()),
+                        });
+                    }
+                }
+                Response::Sources { sources }
             },
             Request::Queue => {
                 Response::Queue { items: self.queue_items(), sources: self.posts.cards() }
@@ -4139,6 +4284,7 @@ impl Server {
         let asks = self.asks.next_due(now).into_iter();
         let waiters = self.ask_waiters.iter().filter_map(|w| w.deadline);
         let waiters = waiters.chain(self.event_waiters.iter().filter_map(|w| w.deadline));
+        let waiters = waiters.chain(self.listen_waiters.iter().filter_map(|w| w.deadline));
         if let Some(due) = asks.chain(waiters).min() {
             deadline = deadline.min(due);
         }
@@ -4165,6 +4311,7 @@ impl Server {
         self.follow_handoffs(now);
         self.follow_rewinds();
         self.follow_events(now);
+        self.follow_listens(now);
         self.clear_seen();
         self.push_updates(now);
         if now.duration_since(self.last_save) >= SAVE_INTERVAL {
@@ -5131,6 +5278,8 @@ impl Server {
             || (self.panes.is_empty() && self.had_panes)
             || (self.panes.is_empty()
                 && self.clients.is_empty()
+                // (A source's listener keeps it: messages come for it.)
+                && self.listen_waiters.is_empty()
                 && self.idle_since.elapsed() >= IDLE_EXIT)
     }
 

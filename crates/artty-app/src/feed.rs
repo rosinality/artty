@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use artty_client::{Client, Link, StartError};
 use artty_core::SessionId;
 use artty_core::control::{
-    AgentInfo, Post, Request, Response, ThreadEntry, ThreadEvent, ThreadItem,
+    AgentInfo, Post, Request, Response, SourceInfo, ThreadEntry, ThreadEvent, ThreadItem,
 };
 use artty_core::feed::{self, FeedAgent, FeedItem};
 use artty_core::{Config, ServerConfig};
@@ -55,8 +55,21 @@ artty feed — what agents say, on every server, in one stream
                        put TEXT in the feed (this machine's server's), from
                        NAME (a monitor, a script: gpu, ci), else from the
                        agent in this tab. --needs-you: the user should see
-                       to it (a notification; from a tab, that tab in the
-                       app's Needs you till it's looked at)
+                       to it (a notification, and a card in the app's Needs
+                       you: from a tab, that tab's, till it's looked at).
+                       While a program listens for NAME, only it posts as
+                       NAME: with --token (or ARTTY_FEED_TOKEN), its token
+  artty feed listen --source NAME
+                       listen for messages to @NAME (feed send \"@NAME ...\",
+                       or written in the feed): a JSON object a line, first
+                       {\"source\",\"token\"} (again with a new token, if it's
+                       had to listen anew), then each message {\"id\",
+                       \"at_ms\", \"text\", \"from\"}. \"from\": the tab it was sent
+                       from, if one of this machine's artty's (an agent's,
+                       or the feed's in a tab); none: not known (outside
+                       artty, or another machine). Not proof of who sent it:
+                       have the user approve what's sent on for them. While
+                       it listens, NAME is its own
 
 An agent's @name is its tab's name if the tab was named (artty rename), else
 its program's and its pane's (claude-5); other machines' end with their
@@ -73,12 +86,19 @@ const AGENTS_EVERY: Duration = Duration::from_secs(30);
 /// How long to wait for every server's first answer before showing what
 /// they said lately (one that doesn't answer is shown when it does).
 const FIRST_WAIT: Duration = Duration::from_secs(15);
+/// How long a listener's `Listen` waits for a message (the server holds
+/// it a few seconds at most).
+const LISTEN_SECS: u64 = 5;
+/// How long `feed listen` waits for a source another listener has (one
+/// killed is free in about 10 s).
+const TAKEN_WAIT: Duration = Duration::from_secs(20);
 
 pub fn run(args: &[String]) -> Result<i32, String> {
     let mut action = None;
     let (mut json, mut once, mut plain) = (false, false, false);
     let mut since = None;
     let (mut source, mut needs_you) = (None, false);
+    let mut token = std::env::var("ARTTY_FEED_TOKEN").ok().filter(|t| !t.is_empty());
     let mut only = Vec::new();
     let mut words = Vec::new();
     let mut rest = args.iter();
@@ -103,6 +123,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
             "--server" => only.push(value()?),
             "--source" => source = Some(value()?),
             "--needs-you" => needs_you = true,
+            "--token" => token = Some(value()?),
             "-h" | "--help" => {
                 print!("{HELP}");
                 return Ok(0);
@@ -114,15 +135,25 @@ pub fn run(args: &[String]) -> Result<i32, String> {
             },
             word if action.is_none()
                 && words.is_empty()
-                && matches!(word, "agents" | "send" | "post") =>
+                && matches!(word, "agents" | "send" | "post" | "listen") =>
             {
                 action = Some(word.to_owned());
             },
             _ => words.push(arg.clone()),
         }
     }
-    if action.as_deref() != Some("post") && (source.is_some() || needs_you) {
+    let posting = matches!(action.as_deref(), Some("post" | "listen"));
+    if !posting && (source.is_some() || needs_you) {
         return Err("feed: --source and --needs-you are for feed post".into());
+    }
+    if action.as_deref() == Some("listen") {
+        let Some(source) = source else {
+            return Err("feed listen: for which source? (--source NAME)".into());
+        };
+        if !words.is_empty() || needs_you || !only.is_empty() {
+            return Err("feed listen: just --source NAME (on this machine's server)".into());
+        }
+        return listen_for(&source);
     }
     let text = || -> Result<String, String> {
         match words.as_slice() {
@@ -139,7 +170,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         if !only.is_empty() {
             return Err("feed post: to this machine's server only (post there, on it)".into());
         }
-        return post(source, &text()?, needs_you);
+        return post(source, &text()?, needs_you, token);
     }
     let servers = servers(&only)?;
     match action.as_deref() {
@@ -249,11 +280,57 @@ impl Conn {
             _ => Err("unexpected answer".into()),
         }
     }
+
+    /// The sources listened for there (none from a server before them).
+    fn listening(&self) -> Vec<SourceInfo> {
+        match self.ask(&Request::Sources, Duration::from_secs(10)) {
+            Ok(Response::Sources { sources }) => {
+                sources.into_iter().filter(|s| s.listening).collect()
+            },
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Whom a message is to: an agent (in its pane), or a source's listener.
+#[derive(Clone, Debug, PartialEq)]
+enum To {
+    Agent(SessionId),
+    Source(String),
+}
+
+/// Which of `targets` (server, whom, name) `name` is: an agent's, else a
+/// source's (an agent named like a source is the one).
+fn resolve(name: &str, targets: &[(usize, To, String)]) -> Option<usize> {
+    let among = |sources: bool| {
+        let at: Vec<usize> = (0..targets.len())
+            .filter(|&i| matches!(targets[i].1, To::Source(_)) == sources)
+            .collect();
+        let names: Vec<String> = at.iter().map(|&i| targets[i].2.clone()).collect();
+        feed::find(name, &names).map(|found| at[found])
+    };
+    among(false).or_else(|| among(true))
+}
+
+/// Give `message` to whom it's to there: what came of it ("ask 12",
+/// "sent").
+fn deliver_to(server: &Server, to: &To, message: &str) -> Result<String, String> {
+    match to {
+        To::Agent(pane) => deliver(server, *pane, message).map(|ask| format!("ask {ask}")),
+        To::Source(source) => {
+            let request = Request::SourceSend { source: source.clone(), text: message.to_owned() };
+            match Conn::open(server)?.ask(&request, Duration::from_secs(10))? {
+                Response::SourceSent { .. } => Ok("sent".into()),
+                _ => Err("unexpected answer".into()),
+            }
+        },
+    }
 }
 
 /// What a server's thread tells the one printing.
 enum Heard {
-    Agents(usize, Vec<AgentInfo>),
+    /// Its agents, and the sources listened for there.
+    Agents(usize, Vec<AgentInfo>, Vec<SourceInfo>),
     /// Entries; `first`: what was said lately, the first answer.
     Events {
         server: usize,
@@ -327,7 +404,7 @@ fn listen(
         let mut known: std::collections::HashSet<SessionId> = match conn.agents() {
             Ok(agents) => {
                 let known = agents.iter().map(|a| a.pane).collect();
-                if tx.send(Heard::Agents(index, agents)).is_err() {
+                if tx.send(Heard::Agents(index, agents, conn.listening())).is_err() {
                     return;
                 }
                 known
@@ -388,7 +465,7 @@ fn listen(
                 agents_at = Instant::now();
                 if let Ok(agents) = conn.agents() {
                     known = agents.iter().map(|a| a.pane).collect();
-                    if tx.send(Heard::Agents(index, agents)).is_err() {
+                    if tx.send(Heard::Agents(index, agents, conn.listening())).is_err() {
                         return;
                     }
                 }
@@ -408,17 +485,21 @@ fn listen(
 struct Known {
     servers: Vec<Server>,
     agents: Vec<Vec<AgentInfo>>,
+    /// The sources listened for, on each.
+    sources: Vec<Vec<SourceInfo>>,
     names: HashMap<(usize, SessionId), String>,
 }
 
 impl Known {
     fn new(servers: Vec<Server>) -> Known {
         let agents = vec![Vec::new(); servers.len()];
-        Known { servers, agents, names: HashMap::new() }
+        let sources = vec![Vec::new(); servers.len()];
+        Known { servers, agents, sources, names: HashMap::new() }
     }
 
-    fn set(&mut self, server: usize, agents: Vec<AgentInfo>) {
+    fn set(&mut self, server: usize, agents: Vec<AgentInfo>, sources: Vec<SourceInfo>) {
         self.agents[server] = agents;
+        self.sources[server] = sources;
         let all: Vec<(usize, String, AgentInfo)> = self
             .agents
             .iter()
@@ -545,7 +626,7 @@ fn follow(
         let left = deadline.saturating_duration_since(Instant::now());
         let Ok(heard) = rx.recv_timeout(left) else { break };
         match heard {
-            Heard::Agents(server, agents) => known.set(server, agents),
+            Heard::Agents(server, agents, sources) => known.set(server, agents, sources),
             Heard::Events { server, events, posts, first: true } => {
                 waiting.remove(&server);
                 first.extend(known.items(server, events, posts));
@@ -569,7 +650,7 @@ fn follow(
     }
     let mut handle = |heard: Heard, known: &mut Known| -> bool {
         match heard {
-            Heard::Agents(server, agents) => known.set(server, agents),
+            Heard::Agents(server, agents, sources) => known.set(server, agents, sources),
             Heard::Events { server, events, posts, .. } => {
                 for item in known.items(server, events, posts) {
                     if !print(&item) {
@@ -614,15 +695,91 @@ fn text(item: &FeedItem) -> String {
 
 /// Post `text` to this machine's server's feed: from `source`, else the
 /// agent in this tab.
-fn post(source: Option<String>, text: &str, needs_you: bool) -> Result<i32, String> {
+fn post(
+    source: Option<String>,
+    text: &str,
+    needs_you: bool,
+    token: Option<String>,
+) -> Result<i32, String> {
     if text.trim().is_empty() {
         return Err("feed post: what to post? (TEXT, or - to read it from stdin)".into());
     }
-    let request = Request::Post { source, text: text.to_owned(), needs_you };
+    let request = Request::Post { source, text: text.to_owned(), needs_you, token };
     match send(&request, Some(Duration::from_secs(10)))? {
         Response::Posted { .. } => Ok(0),
         Response::Error { message } => Err(message),
         _ => Err("feed post: unexpected answer (is the server an older build?)".into()),
+    }
+}
+
+/// `artty feed listen`: messages to `source` as they come, a JSON line
+/// each, on and on (till what reads them goes); its token first, and again
+/// whenever it's had to listen anew (the server restarted, say).
+fn listen_for(source: &str) -> Result<i32, String> {
+    let mut out = std::io::stdout().lock();
+    let mut say = |value: serde_json::Value| -> bool {
+        writeln!(out, "{value}").and_then(|()| out.flush()).is_ok()
+    };
+    let mut token: Option<String> = None;
+    let mut after = 0;
+    // Tries failed in a row (a hand-over's moment: one is let go).
+    let mut failed = 0;
+    // Another listening (or one just gone, not yet known to be): waited
+    // out a while.
+    let mut taken_since: Option<Instant> = None;
+    loop {
+        let request = Request::Listen {
+            source: source.to_owned(),
+            token: token.clone(),
+            after: token.as_ref().map(|_| after),
+            timeout_secs: Some(LISTEN_SECS),
+        };
+        match send(&request, Some(Duration::from_secs(LISTEN_SECS + 10))) {
+            Ok(Response::Heard { token: given, messages, last }) => {
+                failed = 0;
+                if token.as_ref() != Some(&given) {
+                    if !say(serde_json::json!({ "source": source, "token": given })) {
+                        return Ok(0);
+                    }
+                    token = Some(given);
+                }
+                for message in messages {
+                    if !say(serde_json::to_value(&message).unwrap_or_default()) {
+                        return Ok(0);
+                    }
+                }
+                after = last.max(after);
+            },
+            Ok(Response::Error { message })
+                if token.is_none() && message.contains("another program listens") =>
+            {
+                let since = *taken_since.get_or_insert_with(|| {
+                    eprintln!("artty: {message}: waiting a moment, in case it's gone");
+                    Instant::now()
+                });
+                if since.elapsed() > TAKEN_WAIT {
+                    return Err(format!("feed listen: {message}"));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            },
+            Ok(Response::Error { message }) if token.is_none() => {
+                return Err(format!("feed listen: {message}"));
+            },
+            // Its token gone (the server restarted, or it was away too
+            // long): listen anew.
+            Ok(Response::Error { .. }) => {
+                token = None;
+                after = 0;
+            },
+            Ok(_) => return Err("feed listen: unexpected answer (an older server?)".into()),
+            Err(why) => {
+                failed += 1;
+                if failed > 30 {
+                    return Err(format!("feed listen: {why}"));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            },
+        }
     }
 }
 
@@ -691,6 +848,31 @@ fn agents(servers: &[Server], json: bool) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Every server's agents and the sources listened for (asked at once), by
+/// name: (server, whom, name).
+fn every_target(servers: &[Server]) -> Vec<(usize, To, String)> {
+    let mut targets: Vec<(usize, To, String)> =
+        every_agent(servers).into_iter().map(|(s, a, n)| (s, To::Agent(a.pane), n)).collect();
+    let (tx, rx) = mpsc::channel();
+    for (index, server) in servers.iter().cloned().enumerate() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let listening = Conn::open(&server).map(|c| c.listening()).unwrap_or_default();
+            let _ = tx.send((index, listening));
+        });
+    }
+    drop(tx);
+    let mut sources: Vec<(usize, Vec<SourceInfo>)> = rx.into_iter().collect();
+    sources.sort_by_key(|(index, _)| *index);
+    for (index, list) in sources {
+        for source in list {
+            let name = feed::source_name(&source.name, &servers[index].name);
+            targets.push((index, To::Source(source.name), name));
+        }
+    }
+    targets
+}
+
 fn send_to(servers: &[Server], text: &str) -> Result<i32, String> {
     let (to, message) = feed::addressed(text);
     if to.is_empty() {
@@ -701,15 +883,17 @@ fn send_to(servers: &[Server], text: &str) -> Result<i32, String> {
     if message.trim().is_empty() {
         return Err("feed send: nothing to send after the names".into());
     }
-    let found = every_agent(servers);
-    let names: Vec<String> = found.iter().map(|(_, _, n)| n.clone()).collect();
+    let found = every_target(servers);
     let mut chosen = Vec::new();
     for name in &to {
-        let at = feed::find(name, &names).ok_or_else(|| {
-            let known: Vec<String> = names.iter().map(|n| format!("@{n}")).collect();
+        let at = resolve(name, &found).ok_or_else(|| {
+            let known: Vec<String> = found.iter().map(|(_, _, n)| format!("@{n}")).collect();
             match known.is_empty() {
                 true => format!("feed send: no agent @{name} (none are running)"),
-                false => format!("feed send: no agent @{name} (there are {})", known.join(", ")),
+                false => format!(
+                    "feed send: no agent @{name}, nor a source listened for (there are {})",
+                    known.join(", ")
+                ),
             }
         })?;
         if !chosen.contains(&at) {
@@ -718,10 +902,9 @@ fn send_to(servers: &[Server], text: &str) -> Result<i32, String> {
     }
     let mut failed = false;
     for at in chosen {
-        let (server, info, name) = &found[at];
-        let answer = deliver(&servers[*server], info.pane, message);
-        match answer {
-            Ok(ask) => println!("@{name}: ask {ask}"),
+        let (server, to, name) = &found[at];
+        match deliver_to(&servers[*server], to, message) {
+            Ok(went) => println!("@{name}: {went}"),
             Err(why) => {
                 failed = true;
                 eprintln!("artty: @{name}: {why}");

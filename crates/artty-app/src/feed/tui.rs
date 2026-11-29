@@ -19,7 +19,7 @@ use artty_core::SessionId;
 use artty_core::control::{Request, ThreadItem};
 use artty_core::feed::{self, FeedItem};
 
-use super::{Conn, Heard, Known, Server, listen, now_ms};
+use super::{Conn, Heard, Known, Server, To, listen, now_ms};
 
 /// What's shown to begin with: what was said this long ago on.
 pub const SINCE: Duration = Duration::from_secs(24 * 3600);
@@ -185,7 +185,7 @@ impl View {
 
     fn heard(&mut self, heard: Heard) {
         match heard {
-            Heard::Agents(server, agents) => self.known.set(server, agents),
+            Heard::Agents(server, agents, sources) => self.known.set(server, agents, sources),
             Heard::Events { server, mut events, posts, .. } => {
                 // This tab's own (a card for each message sent from here):
                 // not shown again.
@@ -412,9 +412,10 @@ impl View {
         self.choice = 0;
     }
 
-    /// The agents there are, with their servers and panes.
-    fn names(&self) -> Vec<(usize, SessionId, String)> {
-        let mut names: Vec<(usize, SessionId, String)> = self
+    /// The agents there are, with their servers and panes; then the
+    /// sources listened for.
+    fn names(&self) -> Vec<(usize, To, String)> {
+        let mut agents: Vec<(usize, SessionId, String)> = self
             .known
             .agents
             .iter()
@@ -422,8 +423,21 @@ impl View {
             .flat_map(|(s, list)| list.iter().map(move |a| (s, a.pane)))
             .filter_map(|(s, pane)| Some((s, pane, self.known.names.get(&(s, pane))?.clone())))
             .collect();
-        names.sort_by_key(|(s, pane, _)| (*s, *pane));
+        agents.sort_by_key(|(s, pane, _)| (*s, *pane));
+        let mut names: Vec<(usize, To, String)> =
+            agents.into_iter().map(|(s, pane, n)| (s, To::Agent(pane), n)).collect();
+        for (s, list) in self.known.sources.iter().enumerate() {
+            for source in list {
+                let name = feed::source_name(&source.name, &self.servers[s].name);
+                names.push((s, To::Source(source.name.clone()), name));
+            }
+        }
         names
+    }
+
+    /// Whether `@name` is a source listened for now.
+    fn listened(&self, name: &str) -> bool {
+        self.names().iter().any(|(_, to, n)| matches!(to, To::Source(_)) && n == name)
     }
 
     fn send(&mut self) {
@@ -441,10 +455,9 @@ impl View {
             return;
         }
         let names = self.names();
-        let all: Vec<String> = names.iter().map(|(_, _, n)| n.clone()).collect();
         let mut chosen = Vec::new();
         for name in &to {
-            match feed::find(name, &all) {
+            match super::resolve(name, &names) {
                 Some(at) if !chosen.contains(&at) => chosen.push(at),
                 Some(_) => {},
                 None => {
@@ -453,16 +466,16 @@ impl View {
                             && feed::find(name, std::slice::from_ref(&i.name)).is_some()
                     });
                     self.said = match source {
-                        true => format!("@{name} is a source, not an agent: it can't be answered"),
+                        true => format!("Nothing listens for @{name} now: it can't be answered"),
                         false => format!("No agent @{name}"),
                     };
                     return;
                 },
             }
         }
-        let targets: Vec<(Server, SessionId, String)> = chosen
+        let targets: Vec<(Server, To, String)> = chosen
             .into_iter()
-            .map(|at| (self.servers[names[at].0].clone(), names[at].1, names[at].2.clone()))
+            .map(|at| (self.servers[names[at].0].clone(), names[at].1.clone(), names[at].2.clone()))
             .collect();
         let who: Vec<String> = targets.iter().map(|(_, _, n)| format!("@{n}")).collect();
         self.said = format!("Sending to {}…", who.join(", "));
@@ -471,9 +484,12 @@ impl View {
         std::thread::spawn(move || {
             let went: Vec<String> = targets
                 .iter()
-                .map(|(server, pane, name)| match super::deliver(server, *pane, &message) {
-                    Ok(_) => format!("@{name}: sent (given once it's between turns)"),
-                    Err(why) => format!("@{name}: {why}"),
+                .map(|(server, to, name)| match (super::deliver_to(server, to, &message), to) {
+                    (Ok(_), To::Agent(_)) => {
+                        format!("@{name}: sent (given once it's between turns)")
+                    },
+                    (Ok(_), To::Source(_)) => format!("@{name}: sent to its listener"),
+                    (Err(why), _) => format!("@{name}: {why}"),
                 })
                 .collect();
             let _ = ui.send(Ui::Said(went.join(" · ")));
@@ -490,8 +506,8 @@ impl View {
         let Some(at) = self.index_of(key) else { return };
         let item = &self.items[at].1;
         let name = item.name.clone();
-        if source_of(item).is_some() {
-            self.said = format!("@{name} is a source, not an agent: it can't be answered");
+        if source_of(item).is_some() && !self.listened(&name) {
+            self.said = format!("Nothing listens for @{name} now: it can't be answered");
             return;
         }
         self.input = format!("@{name} ");
@@ -683,10 +699,12 @@ impl View {
             let names = self.names();
             let start = room.saturating_sub(choices.len());
             for (i, choice) in choices.iter().enumerate() {
-                let about = names
-                    .iter()
-                    .find(|(_, _, n)| n == choice)
-                    .and_then(|(s, pane, _)| self.known.agents[*s].iter().find(|a| a.pane == *pane))
+                let target = names.iter().find(|(_, _, n)| n == choice);
+                let about = target
+                    .and_then(|(s, to, _)| match to {
+                        To::Agent(pane) => self.known.agents[*s].iter().find(|a| a.pane == *pane),
+                        To::Source(_) => None,
+                    })
                     .map(|a| {
                         let state = serde_json::to_value(a.state).unwrap_or_default();
                         format!(
@@ -696,7 +714,19 @@ impl View {
                             a.title
                         )
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| match target {
+                        Some((s, To::Source(source), _)) => {
+                            let via = self.known.sources[*s]
+                                .iter()
+                                .find(|i| i.name == *source)
+                                .and_then(|i| i.via.as_deref());
+                            match via {
+                                Some(tab) => format!("source · listening, in {tab}"),
+                                None => "source · listening".to_owned(),
+                            }
+                        },
+                        _ => String::new(),
+                    });
                 let mark = if i == self.choice.min(choices.len() - 1) { "\x1b[7m" } else { "" };
                 let line = format!(
                     "  {mark}\x1b[{}m@{choice}\x1b[39m\x1b[27m  \x1b[2m{about}\x1b[22m",

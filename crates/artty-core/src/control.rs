@@ -462,7 +462,33 @@ pub enum Request {
         text: String,
         #[serde(default)]
         needs_you: bool,
+        /// The source's listener's (`Listen`): while one listens, only it
+        /// posts as its source.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
     },
+    /// Listen for messages to `source` (`@source`, from the feed): the
+    /// first time (no `token`), take the source (if no one else listens
+    /// for it) and get its token; then, with it, messages after `after`,
+    /// waiting for one at most `timeout_secs`. The source is yours while
+    /// you listen (and a few seconds after).
+    Listen {
+        source: String,
+        #[serde(default)]
+        token: Option<String>,
+        #[serde(default)]
+        after: Option<u64>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
+    /// A message to the program listening for `source`.
+    SourceSend {
+        source: String,
+        text: String,
+    },
+    /// The sources there are: those that posted lately, and those
+    /// listened for.
+    Sources,
 }
 
 /// A command's finishing handed to an agent (`artty when`).
@@ -543,6 +569,36 @@ pub struct Post {
     pub text: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_you: bool,
+}
+
+/// A message to a source's listener (`SourceSend`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceMessage {
+    pub id: u64,
+    pub at_ms: u64,
+    pub text: String,
+    /// The tab it was sent from, if one of artty's on this machine (an
+    /// agent's, or `artty feed` run in a tab: the user's then). None: not
+    /// known (from outside artty's tabs, or from another machine, whoever
+    /// there). Not who sent it, then: a listener acting for the user
+    /// (sending mail as them) should have the user approve what it sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<AskFrom>,
+}
+
+/// A source, as `Sources` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceInfo {
+    pub name: String,
+    /// A program listens for messages to it.
+    pub listening: bool,
+    /// Its last post's time, if it posted lately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ms: Option<u64>,
+    /// The tab its listener runs in, if one of artty's (a program there,
+    /// or an agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 /// A pane's agent, as `Agents` lists it.
@@ -966,6 +1022,19 @@ pub enum Response {
     },
     Posted {
         post: Post,
+    },
+    /// What a source's listener heard: its token, the messages after
+    /// where it was, and where it's up to now.
+    Heard {
+        token: String,
+        messages: Vec<SourceMessage>,
+        last: u64,
+    },
+    SourceSent {
+        id: u64,
+    },
+    Sources {
+        sources: Vec<SourceInfo>,
     },
 }
 

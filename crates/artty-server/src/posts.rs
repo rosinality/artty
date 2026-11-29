@@ -120,6 +120,17 @@ impl Posts {
         found
     }
 
+    /// Each source that posted, and when it last did.
+    pub fn sources(&self) -> Vec<(String, u64)> {
+        let mut found: Vec<(String, u64)> = Vec::new();
+        for post in &self.list {
+            let Some(source) = &post.source else { continue };
+            found.retain(|(s, _)| s != source);
+            found.push((source.clone(), post.at_ms));
+        }
+        found
+    }
+
     /// Those posted at `since_ms` or later, oldest first.
     pub fn since_ms(&self, since_ms: u64) -> Vec<Post> {
         self.list.iter().filter(|p| p.at_ms >= since_ms).cloned().collect()

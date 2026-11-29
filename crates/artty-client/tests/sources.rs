@@ -79,6 +79,7 @@ fn a_sources_card_follows_its_posts() {
         source: Some("gpu".into()),
         text: text.into(),
         needs_you: true,
+        token: None,
     };
     assert!(matches!(client.control(&post("node-3 down")), Ok(Response::Posted { .. })));
     assert!(matches!(client.control(&post("node-4 down")), Ok(Response::Posted { .. })));

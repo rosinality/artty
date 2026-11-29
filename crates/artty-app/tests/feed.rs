@@ -26,6 +26,17 @@ fn two() -> (Scratch, Scratch) {
     (first, second)
 }
 
+/// A child stopped when it goes (a test failing midway included: else it
+/// holds the test's output open).
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// An agent asked `text`, its reply waited for.
 fn asked(scratch: &Scratch, pane: &str, text: &str) {
     let out = scratch.ask(&["--tab", pane, "--timeout", "20", text]);
@@ -100,9 +111,9 @@ fn every_servers_agents_in_one_stream() {
 
     // As it comes: a message by name, to the other server's agent.
     let mut feed = first.command(&["feed", "--since", "10m", "--json"]);
-    let mut feed = feed.stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut feed = Killed(feed.stdout(std::process::Stdio::piped()).spawn().unwrap());
     let (tx, lines) = mpsc::channel();
-    let reader = std::io::BufReader::new(feed.stdout.take().unwrap());
+    let reader = std::io::BufReader::new(feed.0.stdout.take().unwrap());
     std::thread::spawn(move || {
         for line in reader.lines().map_while(Result::ok) {
             let _ = tx.send(line);
@@ -124,7 +135,8 @@ fn every_servers_agents_in_one_stream() {
     assert!(stdout(&out).starts_with("@eval-run@second: ask "), "{}", stdout(&out));
     let out = first.artty(&["feed", "send", "@nobody hi"]);
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("no agent @nobody (there are @fake-"), "{}", stderr(&out));
+    let why = stderr(&out);
+    assert!(why.contains("no agent @nobody, nor a source listened for (there are @fake-"), "{why}");
 
     while !heard.iter().any(|i: &Value| said(i) == ("Reply".into(), "echo: once more".into())) {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -137,8 +149,7 @@ fn every_servers_agents_in_one_stream() {
         (prompt["name"].as_str(), prompt["server"].as_str()),
         (Some("eval-run@second"), Some("Second"))
     );
-    let _ = feed.kill();
-    let _ = feed.wait();
+    drop(feed);
 
     // Text: who, where, what.
     let out = first.artty(&["feed", "--once", "--since", "10m"]);
@@ -164,13 +175,12 @@ fn a_server_out_of_reach_is_said_and_left_out() {
     // Following: this machine's shown at once, not held for it.
     let started = Instant::now();
     let mut feed = first.command(&["feed", "--since", "10m", "--json"]);
-    let mut feed = feed.stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut feed = Killed(feed.stdout(std::process::Stdio::piped()).spawn().unwrap());
     let mut line = String::new();
-    std::io::BufReader::new(feed.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    std::io::BufReader::new(feed.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
     assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
     assert!(line.contains("\"server\":\"\""), "{line}");
-    let _ = feed.kill();
-    let _ = feed.wait();
+    drop(feed);
 
     let out = first.artty(&["feed", "--server", "Nowhere"]);
     assert!(stderr(&out).contains("no server named Nowhere"), "{}", stderr(&out));
@@ -470,8 +480,112 @@ fn a_sources_post_in_a_terminal() {
     tui.type_text("\x1b[A");
     tui.until("the keys for it", |s| s.contains("r or Tab: answer"));
     tui.type_text("r");
-    tui.until("it said a source can't be answered", |s| s.contains("is a source, not an agent"));
+    tui.until("it said a source can't be answered", |s| s.contains("Nothing listens for @gpu"));
     tui.type_text("\x0f");
     tui.until("it said it has no tab", |s| s.contains("it has no tab"));
     tui.type_text("\x03");
+}
+
+/// `artty feed listen`, as a child: its lines as they come.
+struct Listener {
+    child: std::process::Child,
+    lines: mpsc::Receiver<Value>,
+}
+
+impl Listener {
+    fn start(scratch: &Scratch, source: &str) -> Listener {
+        let mut child = scratch
+            .command(&["feed", "listen", "--source", source])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = child.stdout.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(serde_json::from_str(&line).unwrap());
+            }
+        });
+        Listener { child, lines }
+    }
+
+    fn next(&self, what: &str) -> Value {
+        let line = self.lines.recv_timeout(Duration::from_secs(20));
+        line.unwrap_or_else(|_| panic!("not from the listener in time: {what}"))
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_source_listened_for_is_written_to() {
+    let scratch = Scratch::new();
+    let listener = Listener::start(&scratch, "slack");
+    let first = listener.next("its token");
+    assert_eq!(first["source"], "slack");
+    let token = first["token"].as_str().unwrap().to_owned();
+
+    // Its own: posted as by it only, listened for by it only.
+    let out = scratch.artty(&["feed", "post", "--source", "slack", "Alice: Thursday?"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("only it posts as it"), "{}", stderr(&out));
+    let out =
+        scratch.artty(&["feed", "post", "--source", "slack", "--token", &token, "Alice: Thu?"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = scratch
+        .command(&["feed", "post", "--source", "slack", "Bob: hi"])
+        .env("ARTTY_FEED_TOKEN", &token)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let taken = scratch.control(r#"{"cmd":"listen","source":"slack"}"#);
+    assert!(taken.contains("another program listens"), "{taken}");
+
+    // Written to by @name: the user's (sent from outside artty's tabs).
+    let out = scratch.artty(&["feed", "send", "@slack", "reply to Alice: Thursday works"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "@slack: sent");
+    let message = listener.next("the user's message");
+    assert_eq!(message["text"], "reply to Alice: Thursday works");
+    assert!(message.get("from").is_none(), "{message}");
+
+    // From a tab: which, said.
+    let script = format!("{ARTTY:?} feed send '@slack from a tab'; sleep 120");
+    let out = scratch.artty(&["new", "--background", "--", "sh", "-c", &script]);
+    let tab = stdout(&out);
+    let message = listener.next("the tab's message");
+    assert_eq!(message["text"], "from a tab");
+    assert_eq!(message["from"]["pane"].to_string(), tab, "{message}");
+
+    // Not listened for: refused.
+    let out = scratch.artty(&["feed", "send", "@gmail", "hi"]);
+    assert!(!out.status.success());
+
+    // In a terminal: completed, written to.
+    let tui = Tui::start(&scratch);
+    tui.until("the feed", |s| s.contains("Alice: Thu?"));
+    tui.type_text("@sl");
+    tui.until("the source offered", |s| s.contains("source · listening"));
+    tui.type_text("\tfrom the feed\r");
+    tui.until("it said as sent", |s| s.contains("@slack: sent to its listener"));
+    assert_eq!(listener.next("the feed's message")["text"], "from the feed");
+    tui.type_text("\x03");
+
+    // Killed: a new one takes over once it's known to be gone, and gets
+    // what was sent meanwhile.
+    drop(listener);
+    let out = scratch.artty(&["feed", "send", "@slack", "while it was away"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let started = Instant::now();
+    let again = Listener::start(&scratch, "slack");
+    let first = again.next("the new one's token");
+    assert!(first["token"].is_string() && first["token"] != token.as_str(), "{first}");
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    assert_eq!(again.next("what was sent meanwhile")["text"], "while it was away");
 }

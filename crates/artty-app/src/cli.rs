@@ -1033,6 +1033,14 @@ fn print_response(response: Response, json: bool) -> Result<i32, String> {
             println!("{}", post.seq);
             Ok(0)
         },
+        Response::SourceSent { id } => {
+            println!("{id}");
+            Ok(0)
+        },
+        response @ (Response::Heard { .. } | Response::Sources { .. }) => {
+            println!("{}", serde_json::to_string_pretty(&response).unwrap_or_default());
+            Ok(0)
+        },
         Response::Started { id, ask } => {
             println!("{id}");
             eprintln!(
