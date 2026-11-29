@@ -29,6 +29,54 @@ pub fn follow(background: artty_core::vt::ansi::Rgb) {
     if LIGHT.swap(light, Ordering::Relaxed) != light {
         set_appearance(light);
     }
+    dock_icon(light);
+}
+
+/// The Dock icon follows the theme while artty runs: macOS 26 shows an app's
+/// dark icon only with System Settings › Appearance › Icon & widget style set
+/// to Dark, never for dark mode alone or an app's own dark theme. So while
+/// the theme is dark, the dark painting is set as the Dock tile.
+/// `AppIcon-dark.png` is rendered by macOS from the bundle's icon at build
+/// time (scripts/bundle.sh), so it has the system's shape; light goes back to
+/// the bundle's icon. Outside a bundle (`cargo run`) there's no image and
+/// nothing changes.
+fn dock_icon(light: bool) {
+    use std::sync::atomic::AtomicU8;
+
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSBundle, NSString};
+
+    /// 0 = not set yet, 1 = light, 2 = dark.
+    static SHOWN: AtomicU8 = AtomicU8::new(0);
+    let want = if light { 1 } else { 2 };
+    if SHOWN.swap(want, Ordering::Relaxed) == want {
+        return;
+    }
+    let image: Option<Retained<AnyObject>> = if light {
+        None
+    } else {
+        let Some(path) = NSBundle::mainBundle().pathForResource_ofType(
+            Some(&NSString::from_str("AppIcon-dark")),
+            Some(&NSString::from_str("png")),
+        ) else {
+            return;
+        };
+        // SAFETY: NSImage's documented initializer, with a file path.
+        unsafe {
+            let image: Allocated<AnyObject> = msg_send![class!(NSImage), alloc];
+            msg_send![image, initWithContentsOfFile: &*path]
+        }
+    };
+    // SAFETY: on the main thread (as `follow` is); None restores the
+    // bundle's icon.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if !app.is_null() {
+            let _: () = msg_send![app, setApplicationIconImage: image.as_deref()];
+        }
+    }
 }
 
 /// macOS's light or dark look for every window of the app.

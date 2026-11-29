@@ -30,8 +30,10 @@ cargo run -p artty -- -e htop      # run a command in the first tab
 cargo test --workspace
 ```
 
-The app bundle gets the icon (`scripts/make-icon.sh` renders it from
-`assets/icon.svg`) and native notifications. A rebuild replaces the bundle
+The app bundle gets the icon and native notifications. The icon is an ink
+painting with a light and a dark version (`assets/icon/art`, built by
+`scripts/make-icon.sh`). While artty's theme is dark, the Dock shows the dark
+one. A rebuild replaces the bundle
 atomically, so a running artty is never modified underneath itself; it notices the new build and offers
 "Restart to update". That restarts the app only — sessions keep running in
 the server. When the server is from an older build too, the window offers to

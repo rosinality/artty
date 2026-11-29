@@ -55,6 +55,8 @@ rm -rf "$NEW"
 mkdir -p "$NEW/Contents/MacOS" "$NEW/Contents/Resources"
 cp target/release/artty "$NEW/Contents/MacOS/artty"
 cp assets/artty.icns "$NEW/Contents/Resources/artty.icns"
+# macOS 26 reads the icon, with its dark variant, from the asset catalog.
+cp assets/icon/Assets.car "$NEW/Contents/Resources/Assets.car"
 for CPU in $LINUX; do
   mkdir -p "$NEW/Contents/Resources/linux"
   cp "target/$CPU-unknown-linux-gnu/release/artty" "$NEW/Contents/Resources/linux/artty-$CPU"
@@ -70,6 +72,7 @@ cat > "$NEW/Contents/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
     <key>CFBundleExecutable</key><string>artty</string>
     <key>CFBundleIconFile</key><string>artty</string>
+    <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${VERSION}</string>
     <key>CFBundleVersion</key><string>${VERSION}</string>
@@ -80,6 +83,12 @@ cat > "$NEW/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+# The dark Dock icon artty sets while its theme is dark (dock_icon.rs):
+# rendered by macOS from the bundle's own icon, so it has the system's shape.
+mkdir -p target/tools
+clang -fobjc-arc -framework AppKit scripts/render-icon.m -o target/tools/render-icon
+target/tools/render-icon "$NEW" dark "$NEW/Contents/Resources/AppIcon-dark.png" 512
 
 codesign --force --sign "$SIGN" "$NEW"
 rm -rf "$APP"
