@@ -2449,13 +2449,28 @@ impl Server {
             },
             Request::Ask { tab, text, raw, wait, timeout_secs, thread, back } => {
                 let from = self.pane_of_peer(peer);
+                // An agent's `--back`: its answer comes to it as a message,
+                // so nothing waits for it (it'd come twice).
+                if back && wait && from.is_some() {
+                    let error = Response::error("--back doesn't wait: the answer comes to you");
+                    Self::answer(&self.clients, waiter, error);
+                    return;
+                }
+                if back && from.is_none() && thread.is_none() {
+                    let error = Response::error(
+                        "--back: the answer comes back to the agent asking, from its own pane \
+                         (this isn't one of artty's panes)",
+                    );
+                    Self::answer(&self.clients, waiter, error);
+                    return;
+                }
                 let added = self.add_ask(tab, text, raw, from);
                 if let Ok(ask) = added {
                     // Written from an agent's thread (or by that agent):
                     // a card there follows it.
                     let here = from.or(thread).filter(|&p| p != tab);
                     if let Some(here) = here.filter(|p| self.panes.contains_key(p)) {
-                        self.start_handoff(ask, here, from.is_some(), back && from.is_none());
+                        self.start_handoff(ask, here, from.is_some(), back);
                     }
                 }
                 match added {
@@ -3022,7 +3037,11 @@ impl Server {
                 continue;
             }
             let mut forwarded = None;
-            if handoff.back && info.state == AskState::Answered {
+            // An agent's own ask (`--back`) comes back failed too: it went
+            // on without waiting for the answer.
+            let own = info.from.as_ref().is_some_and(|f| f.pane == handoff.pane);
+            let failed = own && info.state == AskState::Failed;
+            if handoff.back && (info.state == AskState::Answered || failed) {
                 match self.forward(id) {
                     Ok(ask) => forwarded = Some(ask),
                     Err(message) => {
@@ -3039,13 +3058,22 @@ impl Server {
     /// Give answered ask `id`'s answer to the agent whose thread it was
     /// written in: an ask of its own, from the agent that answered.
     fn forward(&mut self, id: u64) -> Result<u64, String> {
+        use artty_core::control::ANSWER_BACK as BACK;
         let handoff = self.asks.handoff(id).ok_or("that ask wasn't written in another thread")?;
         if let Some(already) = handoff.forwarded {
             return Err(format!("already brought back (ask {already})"));
         }
         let info = self.asks.info(id).ok_or(format!("no ask {id}"))?;
+        // Asked by the agent it goes back to (`artty ask --back`), not
+        // written by the user in its thread.
+        let own = info.from.as_ref().is_some_and(|f| f.pane == handoff.pane);
+        let failed = own && info.state == AskState::Failed;
         let reply = info.reply.clone().filter(|_| info.state == AskState::Answered);
-        let reply = reply.ok_or("it isn't answered (yet)")?;
+        let reply = match reply {
+            Some(reply) => reply,
+            None if failed => info.error.clone().unwrap_or_else(|| "it failed".into()),
+            None => return Err("it isn't answered (yet)".into()),
+        };
         let to = self.ask_from(info.pane);
         let name = match to.as_ref() {
             Some(to) => match &to.agent {
@@ -3061,13 +3089,25 @@ impl Server {
             .lines()
             .map(|line| format!("> {line}\n"))
             .collect();
-        let text = format!(
-            "Answer from {name}, to a message the user sent it from your thread (in artty):\n\
-             {asked}\n{reply}"
-        );
+        let text = if failed {
+            format!(
+                "{BACK}{id} failed: {name}] What you asked it (artty ask --back) wasn't \
+                 answered: {reply}\n{asked}"
+            )
+        } else if own {
+            format!(
+                "{BACK}{id} answered by {name}] What you asked it (artty ask --back):\n{asked}\n{reply}"
+            )
+        } else {
+            format!(
+                "Answer from {name}, to a message the user sent it from your thread (in artty):\n\
+                 {asked}\n{reply}"
+            )
+        };
         let ask = self.add_ask(handoff.pane, text, false, Some(info.pane))?;
         self.asks.handoff_synced(id, Some(ask));
-        self.threads.handoff(id, info.state, Some(reply), None, Some(ask));
+        let (reply, error) = if failed { (None, info.error) } else { (Some(reply), None) };
+        self.threads.handoff(id, info.state, reply, error, Some(ask));
         self.keep(Instant::now());
         Ok(ask)
     }

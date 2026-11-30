@@ -9,6 +9,9 @@ prompt. The hook's decision answers it; so does "1" (yes: the hook is left
 running, and PostToolUse is reported) or "4" (no: the hook is ended, and the
 turn stops with no Stop, as Claude Code's does) typed at the prompt.
 
+A message "run: CMD" runs CMD (sh, from this pane, as a shell tool would)
+without asking: its reply is "ran: " and what CMD printed.
+
 Usage: fake_agent.py ARTTY [DELAY [TURNS]]  (DELAY: seconds a turn takes,
 or DELAY:PREFIX for only the messages starting with PREFIX, the rest 0.3;
 TURNS: quit after that many)
@@ -155,7 +158,13 @@ def turn(prompt):
         )
         return
     time.sleep(DELAY if prompt.startswith(SLOW) else 0.3)
-    reply = "echo: " + prompt
+    if prompt.startswith("run: "):
+        ran = subprocess.run(
+            ["sh", "-c", prompt[len("run: "):]], capture_output=True, text=True, check=False
+        )
+        reply = "ran: " + (ran.stdout + ran.stderr).strip()
+    else:
+        reply = "echo: " + prompt
     out(reply.replace("\n", "\r\n") + "\r\nfake> ")
     hook(
         "done",

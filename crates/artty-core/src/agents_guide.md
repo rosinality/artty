@@ -21,6 +21,15 @@ own pane's id is in `$ARTTY_SESSION_ID`.
     for the reply again (`--timeout 0`: just say where it is). Your shell
     tool may stop a command sooner (Claude Code's Bash tool: after 2
     minutes, by default).
+  - **Work that takes longer than a couple of minutes: ask with `--back`**
+    (`artty ask --tab N --back "message"`). It prints the ask's id at once,
+    and when N's turn ends its answer comes to you as a message starting
+    `[artty ask ID answered by NAME]` (or `[artty ask ID failed: NAME]`),
+    given you once your own turn is over. Don't check on it with
+    `--result` meanwhile: get on with other work, or end your turn saying
+    what you're waiting for. Don't tell N to call you back either; the
+    answer comes by itself. A message starting that way is the other
+    agent's answer to you, not the user's words.
   - `--no-wait` prints the id at once; `artty ask --result ID` later.
   - `-` reads the message from stdin: `artty ask --tab N - < notes.md`.
   - A message starting with `/`, `!` or `#` is refused (the agent would take

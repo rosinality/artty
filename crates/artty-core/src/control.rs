@@ -951,6 +951,10 @@ impl HookEvent {
     }
 }
 
+/// How an answer brought back to the agent that asked (`artty ask --back`)
+/// starts: `[artty ask N answered by NAME]` (or `N failed: NAME]`).
+pub const ANSWER_BACK: &str = "[artty ask ";
+
 /// An ask, as `artty ask` reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskInfo {

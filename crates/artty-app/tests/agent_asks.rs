@@ -154,6 +154,84 @@ fn answers_brought_back_to_the_thread_they_were_asked_from() {
     assert!(handoffs(&scratch, &web).is_empty());
 }
 
+/// `pane`'s thread's prompts and replies, as (kind, text, from pane).
+fn turns(scratch: &Scratch, pane: &str) -> Vec<(String, String, String)> {
+    let out = scratch.artty(&["thread", "--tab", pane, "--json"]);
+    let entries: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let mut turns = Vec::new();
+    for entry in entries.as_array().unwrap() {
+        for kind in ["Prompt", "Reply"] {
+            if let Some(item) = entry["item"].get(kind) {
+                let text = item["text"].as_str().unwrap_or_default().to_owned();
+                turns.push((kind.to_owned(), text, item["from"]["pane"].to_string()));
+            }
+        }
+    }
+    turns
+}
+
+#[test]
+fn an_agents_answer_comes_back_to_it_with_back() {
+    let scratch = Scratch::new();
+    let asker = scratch.agent("0.3");
+    let other = scratch.agent("3:slow");
+    for pane in [&asker, &other] {
+        let out = scratch.ask(&["--tab", pane, "--timeout", "20", "warm up"]);
+        assert_eq!(stdout(&out), "echo: warm up", "{}", stderr(&out));
+    }
+
+    // The asker asks with --back: the command doesn't wait.
+    let run = |text: &str| {
+        let command = format!("run: '{ARTTY}' ask --tab {other} --back '{text}'");
+        let out = scratch.ask(&["--tab", &asker, "--timeout", "20", &command]);
+        let said = stdout(&out);
+        let id = said.strip_prefix("ran: ").and_then(|s| s.lines().next()).unwrap_or_default();
+        assert!(id.parse::<u64>().is_ok(), "{said} {}", stderr(&out));
+        assert!(said.contains("comes to you as a message"), "{said}");
+        id.to_owned()
+    };
+    let id = run("slow: which tests cover login?");
+    // Its answer, once the other's turn ends, is given to the asker.
+    let header = format!("[artty ask {id} answered by ");
+    wait_for("the answer to come back", || {
+        turns(&scratch, &asker)
+            .iter()
+            .any(|(kind, text, _)| kind == "Reply" && text.starts_with(&format!("echo: {header}")))
+    });
+    let all = turns(&scratch, &asker);
+    let prompt = all.iter().find(|(k, t, _)| k == "Prompt" && t.starts_with(&header)).unwrap();
+    assert_eq!(prompt.2, other, "from the other agent: {all:?}");
+    assert!(
+        prompt.1.contains("> slow: which tests cover login?")
+            && prompt.1.ends_with("echo: slow: which tests cover login?"),
+        "{prompt:?}"
+    );
+    // The asker's card says it was brought back.
+    let card = handoffs(&scratch, &asker);
+    assert!(card[0]["back"].as_bool().unwrap() && !card[0]["forwarded"].is_null(), "{card:?}");
+
+    // One that fails (its agent's tab closed under it) comes back too.
+    let id = run("slow: and the logout ones?");
+    wait_for("it to be under way", || {
+        let out = scratch.artty(&["ask", "--result", &id, "--timeout", "0", "--json"]);
+        stdout(&out).contains("\"running\"")
+    });
+    assert!(scratch.artty(&["close", &other]).status.success());
+    let header = format!("[artty ask {id} failed: ");
+    wait_for("the failure to come back", || {
+        turns(&scratch, &asker).iter().any(|(k, t, _)| k == "Prompt" && t.starts_with(&header))
+    });
+
+    // Not from a pane (here), and not waiting: refused.
+    let out = scratch.artty(&["ask", "--tab", &asker, "--back", "hi"]);
+    assert!(stderr(&out).contains("for agents in artty's panes"), "{}", stderr(&out));
+    let request = serde_json::json!({
+        "cmd": "ask", "tab": asker.parse::<u64>().unwrap(), "text": "hi", "wait": false,
+        "back": true,
+    });
+    assert!(scratch.control(&request.to_string()).contains("isn't one of artty's panes"));
+}
+
 #[test]
 fn the_guide_and_its_skill() {
     let scratch = Scratch::new();
