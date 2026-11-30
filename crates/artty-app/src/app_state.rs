@@ -2181,11 +2181,28 @@ pub fn restart_server(cx: &mut App) {
     let Ok(executable) = std::env::current_exe() else { return };
     let handover = control(Request::HandOver { executable }, cx);
     cx.spawn(async move |cx| {
-        if let Ok(Response::Error { message }) = handover.await
-            && message.starts_with("bad request")
-        {
-            let _ = cx.update(|cx| drop(control(Request::RestartServer, cx)));
-        }
+        let Ok(Response::Error { message }) = handover.await else { return };
+        let _ = cx.update(|cx| {
+            if message.starts_with("bad request") {
+                drop(control(Request::RestartServer, cx));
+                return;
+            }
+            // Refused (the server runs on as it was): say why, or the click
+            // looks like it did nothing.
+            let Some(handle) = cx.active_window().or_else(|| cx.windows().into_iter().next())
+            else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                drop(window.prompt(
+                    gpui::PromptLevel::Warning,
+                    "The server couldn't move to this build",
+                    Some(&format!("{message}\n\nIt keeps running as it was.")),
+                    &["OK"],
+                    cx,
+                ))
+            });
+        });
     })
     .detach();
 }

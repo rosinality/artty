@@ -643,6 +643,25 @@ fn pbpaste() -> String {
         .unwrap_or_default()
 }
 
+/// The server's own copy of the build at `executable` (see `server_copy`),
+/// once it has said it can take over and reads what this build writes:
+/// once `exec`ed there's no way back.
+fn handover_copy(executable: &Path) -> std::io::Result<PathBuf> {
+    let copy = crate::server_copy(executable)?;
+    let out = std::process::Command::new(&copy).args(["server", "--handover-check"]).output()?;
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if said == crate::handover_check() {
+        return Ok(copy);
+    }
+    let why = match out.status.code() {
+        _ if !said.is_empty() => format!("it said {said:?}"),
+        Some(code) => format!("it exited with {code}"),
+        // Killed at launch, as macOS does with a broken code signature.
+        None => format!("it was killed ({})", out.status),
+    };
+    Err(std::io::Error::other(format!("that build can't take over ({why})")))
+}
+
 impl Server {
     pub(crate) fn new(socket: PathBuf, inbox: Arc<Inbox>, listener_fd: i32) -> Self {
         let (config, error) = Config::load();
@@ -4254,8 +4273,13 @@ impl Server {
                 if !executable.is_file() {
                     return Err(format!("{} isn't a file", executable.display()));
                 }
+                // Checked now, so a build that can't take over is the answer.
+                let copy = handover_copy(&executable).map_err(|err| {
+                    log::error!("hand-over called off: {err}");
+                    format!("can't hand over to {}: {err}", executable.display())
+                })?;
                 // After this answer goes out.
-                self.handover_to = Some(executable);
+                self.handover_to = Some(copy);
                 Response::Ok
             },
             Request::Signal { pid, signal } => {
@@ -5385,31 +5409,9 @@ impl Server {
         self.handover_to.take()
     }
 
-    /// Hand every session to the build at `executable` by becoming it.
+    /// Hand every session to `copy` (from `handover_copy`) by becoming it.
     /// Returns only if that failed, with everything running as before.
-    pub(crate) fn hand_over(&mut self, executable: &Path) -> std::io::Error {
-        let copy = match crate::server_copy(executable) {
-            Ok(copy) => copy,
-            Err(err) => return err,
-        };
-        // Once `exec`ed there's no way back, so make sure first that the
-        // build can take over, and reads what this one writes.
-        let check = std::process::Command::new(&copy).args(["server", "--handover-check"]).output();
-        let expected = crate::handover_check();
-        match check {
-            Ok(out) if String::from_utf8_lossy(&out.stdout).trim() == expected => {},
-            Ok(out) => {
-                let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                let err =
-                    std::io::Error::other(format!("that build can't take over (it said {said:?})"));
-                log::error!("hand-over called off: {err}");
-                return err;
-            },
-            Err(err) => {
-                log::error!("hand-over called off: {err}");
-                return err;
-            },
-        }
+    pub(crate) fn hand_over(&mut self, copy: &Path) -> std::io::Error {
         // Apps reconnect, to the new build.
         for client in self.clients.values() {
             let _ = client.tx.send(ServerMessage::Stopping { restart: true });
@@ -5447,7 +5449,7 @@ impl Server {
         // SAFETY: plain syscall; the socket must survive `exec`.
         unsafe { libc::fcntl(self.listener_fd, libc::F_SETFD, 0) };
         use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new(&copy).arg("server").arg("--resume").arg(&path).exec();
+        let err = std::process::Command::new(copy).arg("server").arg("--resume").arg(&path).exec();
         // Still here: `exec` failed.
         unsafe { libc::fcntl(self.listener_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
         resume(err)

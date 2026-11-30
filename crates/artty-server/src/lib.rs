@@ -483,20 +483,81 @@ pub(crate) fn server_copy(executable: &Path) -> io::Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     let modified = std::fs::metadata(executable)?.modified()?;
     let stamp = modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let copy = dir.join(format!("artty-server-{stamp}"));
-    if !copy.exists() {
+    // In an app bundle, the whole bundle: a signed executable is sealed to
+    // its bundle's Info.plist, and macOS kills one copied out alone. (Its
+    // privacy permissions go by that signature, too.)
+    let bundle = app_bundle(executable);
+    let (copy, run) = match &bundle {
+        Some((_, inner)) => {
+            let copy = dir.join(format!("artty-server-{stamp}.app"));
+            let run = copy.join(inner);
+            (copy, run)
+        },
+        None => {
+            let copy = dir.join(format!("artty-server-{stamp}"));
+            (copy.clone(), copy)
+        },
+    };
+    if !run.exists() {
         let temp = dir.join(format!(".artty-server-{stamp}.{}", std::process::id()));
-        std::fs::copy(executable, &temp)?;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
+        let _ = remove_any(&temp);
+        match &bundle {
+            Some((bundle, _)) => copy_tree(bundle, &temp)?,
+            None => {
+                std::fs::copy(executable, &temp)?;
+                std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
+            },
+        }
+        let _ = remove_any(&copy);
         std::fs::rename(&temp, &copy)?;
     }
     // Keep only this copy (a running server keeps its file open anyway).
     for entry in std::fs::read_dir(&dir)?.flatten() {
         if entry.path() != copy {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = remove_any(&entry.path());
         }
     }
-    Ok(copy)
+    Ok(run)
+}
+
+/// The app bundle `executable` runs in (`X.app/Contents/MacOS/name`), and
+/// its path within it.
+fn app_bundle(executable: &Path) -> Option<(PathBuf, PathBuf)> {
+    let macos = executable.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    let is_bundle = macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app"
+        && contents.join("Info.plist").is_file();
+    let inner = executable.strip_prefix(bundle).ok()?.to_owned();
+    is_bundle.then(|| (bundle.to_owned(), inner))
+}
+
+/// Copy a directory tree, keeping symlinks and permissions (on APFS each
+/// file is a clone, so a bundle costs next to nothing).
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(&source)?, &target)?;
+        } else if kind.is_dir() {
+            copy_tree(&source, &target)?;
+        } else {
+            std::fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_any(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path)?.is_dir() {
+        true => std::fs::remove_dir_all(path),
+        false => std::fs::remove_file(path),
+    }
 }
 
 fn server_bin_dir() -> Option<PathBuf> {
@@ -566,6 +627,37 @@ pub fn log_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
+
+    #[test]
+    fn a_bundles_executable_is_copied_with_its_bundle() {
+        let dir = std::env::temp_dir().join(format!("artty-bundle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = dir.join("artty.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), "plist").unwrap();
+        std::fs::write(app.join("Contents/MacOS/artty"), "exe").unwrap();
+        std::os::unix::fs::symlink("artty", app.join("Contents/MacOS/link")).unwrap();
+        let exe = app.join("Contents/MacOS/artty");
+        let (bundle, inner) = super::app_bundle(&exe).unwrap();
+        assert_eq!(
+            (bundle.as_path(), inner.as_path()),
+            (app.as_path(), "Contents/MacOS/artty".as_ref())
+        );
+        // Not in a bundle: on its own.
+        assert!(super::app_bundle(&dir.join("artty")).is_none());
+
+        let copy = dir.join("copy.app");
+        super::copy_tree(&app, &copy).unwrap();
+        assert_eq!(std::fs::read_to_string(copy.join("Contents/Info.plist")).unwrap(), "plist");
+        assert_eq!(
+            std::fs::read_link(copy.join("Contents/MacOS/link")).unwrap(),
+            std::path::Path::new("artty")
+        );
+        super::remove_any(&copy).unwrap();
+        assert!(!copy.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     use artty_core::protocol::{
         Compression, ServerMessage, compression_after, decompressing, read_message,
