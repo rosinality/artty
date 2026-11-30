@@ -371,6 +371,10 @@ pub enum Request {
         after: Option<u64>,
         #[serde(default)]
         limit: Option<usize>,
+        /// Posts about it (or from its pane) too, apart (`Response::Thread`'s
+        /// `posts`). Asked for, so a reader from before them gets none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        posts: bool,
     },
     /// Forget a pane's thread (its entries, here and on disk): what's done
     /// in its terminal isn't touched. Not from programs in artty's panes.
@@ -466,6 +470,14 @@ pub enum Request {
         /// posts as its source.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        /// Hand it to the agent in this pane, as a route does (no route
+        /// takes it then).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<SessionId>,
+        /// It's about the agent in this pane: in its thread (and, needing
+        /// the user, its tab in the queue).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<SessionId>,
     },
     /// Listen for messages to `source` (`@source`, from the feed): the
     /// first time (no `token`), take the source (if no one else listens
@@ -584,6 +596,46 @@ pub struct Post {
     pub text: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_you: bool,
+    /// The agent it was handed to (`--to`), and the one it's about
+    /// (`--about`), by their panes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<SessionId>,
+}
+
+impl Post {
+    /// The tab it's with: the agent it's about, else the one it was handed
+    /// to, else the one it was posted from.
+    pub fn place(&self) -> Option<SessionId> {
+        self.about.or(self.to).or(self.pane)
+    }
+
+    /// As a thread's entry (the feed's and a thread's view of it).
+    pub fn entry(&self) -> ThreadEntry {
+        ThreadEntry {
+            seq: self.seq,
+            at_ms: self.at_ms,
+            item: ThreadItem::Posted {
+                source: self.source.clone(),
+                text: self.text.clone(),
+                needs_you: self.needs_you,
+                about: self.about,
+                to: self.to,
+            },
+            rewound: false,
+        }
+    }
+}
+
+/// A thread's entries with the posts about it among them, in order.
+pub fn with_posts(mut entries: Vec<ThreadEntry>, posts: &[Post]) -> Vec<ThreadEntry> {
+    if posts.is_empty() {
+        return entries;
+    }
+    entries.extend(posts.iter().map(Post::entry));
+    entries.sort_by_key(|e| e.seq);
+    entries
 }
 
 /// A message to a source's listener (`SourceSend`).
@@ -620,6 +672,9 @@ pub struct RouteInfo {
     /// The tab it was set from, if one of artty's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// Posts handed to its agent (`feed post --to`), not a rule's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
 }
 
 /// A source, as `Sources` lists it.
@@ -785,6 +840,11 @@ pub enum ThreadItem {
         text: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         needs_you: bool,
+        /// The agent it's about, and the one it was handed to (panes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<SessionId>,
     },
 }
 
@@ -1031,6 +1091,9 @@ pub enum Response {
         pane: SessionId,
         agent: Option<String>,
         entries: Vec<ThreadEntry>,
+        /// Posts about it, if asked for (see [`with_posts`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        posts: Vec<Post>,
     },
     Agents {
         agents: Vec<AgentInfo>,

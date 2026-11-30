@@ -582,8 +582,13 @@ impl WindowView {
             })
             .collect();
         let thread = selected.map(|pane| {
-            let request =
-                Request::Thread { tab: ids::local_id(pane), after: None, limit: Some(THREAD) };
+            let request = Request::Thread {
+                tab: ids::local_id(pane),
+                after: None,
+                limit: Some(THREAD),
+                // (Posts about it among its entries.)
+                posts: true,
+            };
             let server = ids::server_of(pane);
             let waiting = Request::AskList { tab: Some(ids::local_id(pane)) };
             (
@@ -606,7 +611,9 @@ impl WindowView {
             let thread = match thread {
                 Some((pane, answer, waiting)) => {
                     let entries = match answer.await {
-                        Ok(Response::Thread { entries, .. }) => entries,
+                        Ok(Response::Thread { entries, posts, .. }) => {
+                            artty_core::control::with_posts(entries, &posts)
+                        },
                         _ => Vec::new(),
                     };
                     let asks = match waiting.await {
@@ -1032,7 +1039,12 @@ impl WindowView {
         let selected = selection.then(|| app_state::query(Query::SelectionText { pane }, cx));
         let thread = app_state::control_on(
             ids::server_of(pane),
-            Request::Thread { tab: ids::local_id(pane), after: None, limit: Some(40) },
+            Request::Thread {
+                tab: ids::local_id(pane),
+                after: None,
+                limit: Some(40),
+                posts: false,
+            },
             cx,
         );
         cx.spawn(async move |this, cx| {

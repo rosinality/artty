@@ -112,7 +112,7 @@ impl Replies {
         let prompt = self.prompts.remove(&pane).unwrap_or_default();
         // (An answer to sources' posts handed on: the agent says what
         // needs the user itself, with posts.)
-        if text.trim().is_empty() || prompt.starts_with(crate::routes::HEAD) {
+        if text.trim().is_empty() || prompt.starts_with(artty_core::feed::ROUTED) {
             return;
         }
         self.next = crate::queue::next_id();

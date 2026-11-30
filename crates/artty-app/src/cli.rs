@@ -748,6 +748,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 tab: tab.or_else(own_tab).ok_or("thread: which pane? (--tab N)")?,
                 after: number("after")?,
                 limit: number("lines")?.map(|n| n as usize),
+                posts: true,
             }
         },
         "when" => {
@@ -1123,11 +1124,13 @@ fn print_response(response: Response, json: bool) -> Result<i32, String> {
             }
             Ok(0)
         },
-        Response::Thread { entries, .. } if json => {
+        Response::Thread { entries, posts, .. } if json => {
+            let entries = artty_core::control::with_posts(entries, &posts);
             println!("{}", serde_json::to_string_pretty(&entries).unwrap_or_default());
             Ok(0)
         },
-        Response::Thread { agent, entries, .. } => {
+        Response::Thread { agent, entries, posts, .. } => {
+            let entries = artty_core::control::with_posts(entries, &posts);
             let agent = agent.unwrap_or_else(|| "agent".to_owned());
             for entry in &entries {
                 print!("{}", thread_entry(entry, &agent));
@@ -1436,6 +1439,11 @@ pub(crate) fn thread_entry(entry: &ThreadEntry, agent: &str) -> String {
     let (mark, head, text) = match &entry.item {
         ThreadItem::Prompt { text, ask: Some(id), from: Some(from), .. } => {
             ("›", sender(from, &format!("ask {id}")), text.clone())
+        },
+        ThreadItem::Prompt { text, ask: Some(id), from: None, .. }
+            if artty_core::feed::handed_on(text) =>
+        {
+            ("›", format!("handed on (ask {id})"), text.clone())
         },
         ThreadItem::Prompt { text, ask: Some(id), from: None, .. } => {
             ("›", format!("you (ask {id})"), text.clone())

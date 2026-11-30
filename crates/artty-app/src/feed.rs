@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use artty_client::{Client, Link, StartError};
 use artty_core::SessionId;
 use artty_core::control::{
-    AgentInfo, Post, Request, Response, SourceInfo, ThreadEntry, ThreadEvent, ThreadItem,
+    AgentInfo, Post, Request, Response, SourceInfo, ThreadEvent, ThreadItem,
 };
 use artty_core::feed::{self, FeedAgent, FeedItem};
 use artty_core::{Config, ServerConfig};
@@ -51,14 +51,21 @@ artty feed — what agents say, on every server, in one stream
                        stdin); prints each one's ask. To another machine's
                        agent it comes as the user's (the agent sending it
                        isn't known there)
-  artty feed post [--source NAME] [--needs-you] [--] TEXT | -
+  artty feed post [--source NAME] [--needs-you] [--to AGENT] [--about AGENT]
+                  [--] TEXT | -
                        put TEXT in the feed (this machine's server's), from
                        NAME (a monitor, a script: gpu, ci), else from the
                        agent in this tab. --needs-you: the user should see
                        to it (a notification, and a card in the app's Needs
                        you: from a tab, that tab's, till it's looked at).
                        While a program listens for NAME, only it posts as
-                       NAME: with --token (or ARTTY_FEED_TOKEN), its token
+                       NAME: with --token (or ARTTY_FEED_TOKEN), its token.
+                       --to AGENT (@name, or a tab's number, on this machine):
+                       handed to that agent as a route would (said to be
+                       NAME's, not the user's; no route takes it then).
+                       --about AGENT: it's that agent's business (a job it
+                       started, finished): in its thread, and its tab in
+                       Needs you with --needs-you
   artty feed route [--source NAME]... [--needs-you] [--note TEXT] --to AGENT
                        hand those sources' posts (none named: every
                        source's; --needs-you: only those that need the user)
@@ -108,7 +115,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let (mut json, mut once, mut plain) = (false, false, false);
     let mut since = None;
     let (mut sources, mut needs_you) = (Vec::new(), false);
-    let (mut to, mut note, mut cancel) = (None, None, None);
+    let (mut to, mut note, mut cancel, mut about) = (None, None, None, None);
     let mut token = std::env::var("ARTTY_FEED_TOKEN").ok().filter(|t| !t.is_empty());
     let mut only = Vec::new();
     let mut words = Vec::new();
@@ -135,6 +142,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
             "--source" => sources.push(value()?),
             "--to" => to = Some(value()?),
             "--note" => note = Some(value()?),
+            "--about" => about = Some(value()?),
             "--cancel" => cancel = Some(value()?),
             "--needs-you" => needs_you = true,
             "--token" => token = Some(value()?),
@@ -160,8 +168,14 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     if !posting && (!sources.is_empty() || needs_you) {
         return Err("feed: --source and --needs-you are for feed post".into());
     }
-    if action.as_deref() != Some("route") && (to.is_some() || note.is_some() || cancel.is_some()) {
-        return Err("feed: --to, --note and --cancel are for feed route".into());
+    if action.as_deref() != Some("route") && (note.is_some() || cancel.is_some()) {
+        return Err("feed: --note and --cancel are for feed route".into());
+    }
+    if !matches!(action.as_deref(), Some("route" | "post")) && to.is_some() {
+        return Err("feed: --to is for feed post and feed route".into());
+    }
+    if action.as_deref() != Some("post") && about.is_some() {
+        return Err("feed: --about is for feed post".into());
     }
     if matches!(action.as_deref(), Some("route" | "routes")) {
         if !words.is_empty() || !only.is_empty() {
@@ -207,7 +221,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         if !only.is_empty() {
             return Err("feed post: to this machine's server only (post there, on it)".into());
         }
-        return post(source, &text()?, needs_you, token);
+        let to = to.as_deref().map(|to| local_agent(to, "--to")).transpose()?;
+        let about = about.as_deref().map(|a| local_agent(a, "--about")).transpose()?;
+        return post(Posting { source, needs_you, token, to, about }, &text()?);
     }
     let servers = servers(&only)?;
     match action.as_deref() {
@@ -575,7 +591,9 @@ impl Known {
     /// A post as an item: a source's by its name, an agent's by its.
     fn post(&self, server: usize, post: Post) -> FeedItem {
         let server_name = &self.servers[server].name;
-        let info = post.pane.and_then(|pane| self.agents[server].iter().find(|a| a.pane == pane));
+        // With the tab it's about, or was handed to, or came from.
+        let place = post.place();
+        let info = place.and_then(|pane| self.agents[server].iter().find(|a| a.pane == pane));
         let name = match &post.source {
             Some(source) => feed::source_name(source, server_name),
             None => post
@@ -590,23 +608,16 @@ impl Known {
                     }
                 }),
         };
+        // (The tab it came from, if it's no other's.)
+        let own = (post.about.is_none() && post.to.is_none()).then_some(post.tab.clone());
         FeedItem {
             server: server_name.clone(),
-            tab: post.pane,
+            tab: place,
             name,
-            agent: info.map(|a| a.agent.clone()).or(post.agent),
-            title: info.map(|a| a.title.clone()).or(post.tab),
+            agent: info.map(|a| a.agent.clone()).or(post.agent.clone()),
+            title: info.map(|a| a.title.clone()).or(own.flatten()),
             workspace: info.map(|a| a.workspace.clone()).filter(|w| !w.is_empty()),
-            entry: ThreadEntry {
-                seq: post.seq,
-                at_ms: post.at_ms,
-                item: ThreadItem::Posted {
-                    source: post.source,
-                    text: post.text,
-                    needs_you: post.needs_you,
-                },
-                rewound: false,
-            },
+            entry: post.entry(),
         }
     }
 
@@ -722,9 +733,14 @@ fn text(item: &FeedItem) -> String {
     let entry = thread_entry(&item.entry, agent);
     // After its time ("HH:MM").
     let (clock, rest) = entry.split_at(entry.find("  ").unwrap_or(0));
-    // A source's post from an agent's tab: which.
+    // A source's post: the agent it's about or was handed to, or the tab
+    // it came from.
     let via = match (&item.entry.item, &item.title) {
-        (ThreadItem::Posted { source: Some(_), .. }, Some(title)) => format!(" (via {title})"),
+        (ThreadItem::Posted { source: Some(_), about, to, .. }, Some(title)) => match (about, to) {
+            (Some(_), _) => format!(" (about {title})"),
+            (_, Some(_)) => format!(" (to {title})"),
+            _ => format!(" (via {title})"),
+        },
         _ => String::new(),
     };
     format!("{clock}  @{}{via}{rest}", item.name)
@@ -732,21 +748,57 @@ fn text(item: &FeedItem) -> String {
 
 /// Post `text` to this machine's server's feed: from `source`, else the
 /// agent in this tab.
-fn post(
+/// How `feed post` posts: from whom, to and about which agents (panes).
+struct Posting {
     source: Option<String>,
-    text: &str,
     needs_you: bool,
     token: Option<String>,
-) -> Result<i32, String> {
+    to: Option<SessionId>,
+    about: Option<SessionId>,
+}
+
+fn post(posting: Posting, text: &str) -> Result<i32, String> {
     if text.trim().is_empty() {
         return Err("feed post: what to post? (TEXT, or - to read it from stdin)".into());
     }
-    let request = Request::Post { source, text: text.to_owned(), needs_you, token };
+    let Posting { source, needs_you, token, to, about } = posting;
+    let request = Request::Post { source, text: text.to_owned(), needs_you, token, to, about };
     match send(&request, Some(Duration::from_secs(10)))? {
+        // (A server from before --to and --about takes the post without
+        // them: said, not passed for done.)
+        Response::Posted { post } if post.to != to || post.about != about => {
+            Err("feed post: posted, but this machine's artty server is older: it doesn't hand \
+             posts on (--to) or keep them with an agent (--about); restart it on this build"
+                .into())
+        },
         Response::Posted { .. } => Ok(0),
         Response::Error { message } => Err(message),
         _ => Err("feed post: unexpected answer (is the server an older build?)".into()),
     }
+}
+
+/// The pane of the agent `name` is on this machine (`@name`, or a tab's
+/// number as it is).
+fn local_agent(name: &str, what: &str) -> Result<SessionId, String> {
+    if let Ok(pane) = name.parse::<SessionId>() {
+        return Ok(pane);
+    }
+    let agents = match send(&Request::Agents, Some(Duration::from_secs(10)))? {
+        Response::Agents { agents } => agents,
+        Response::Error { message } => return Err(message),
+        _ => return Err(format!("{what}: unexpected answer")),
+    };
+    let named: Vec<(String, AgentInfo)> =
+        agents.iter().map(|a| (String::new(), a.clone())).collect();
+    let names = feed::names(&named);
+    let at = feed::find(name, &names).ok_or_else(|| {
+        let known: Vec<String> = names.iter().map(|n| format!("@{n}")).collect();
+        match known.is_empty() {
+            true => format!("{what}: no agent {name} here (none are running)"),
+            false => format!("{what}: no agent {name} here (there are {})", known.join(", ")),
+        }
+    })?;
+    Ok(agents[at].pane)
 }
 
 /// `artty feed route`: `sources`' posts handed to the agent `to` (`@name`
@@ -759,24 +811,7 @@ fn route(
     json: bool,
 ) -> Result<i32, String> {
     let to = to.ok_or("feed route: to which agent? (--to @name or a tab's number)")?;
-    let pane = match to.parse::<SessionId>() {
-        Ok(pane) => pane,
-        Err(_) => {
-            let agents = match send(&Request::Agents, Some(Duration::from_secs(10)))? {
-                Response::Agents { agents } => agents,
-                Response::Error { message } => return Err(message),
-                _ => return Err("feed route: unexpected answer".into()),
-            };
-            let named: Vec<(String, AgentInfo)> =
-                agents.iter().map(|a| (String::new(), a.clone())).collect();
-            let names = feed::names(&named);
-            let at = feed::find(&to, &names).ok_or_else(|| {
-                let known: Vec<String> = names.iter().map(|n| format!("@{n}")).collect();
-                format!("feed route: no agent {to} here (there are {})", known.join(", "))
-            })?;
-            agents[at].pane
-        },
-    };
+    let pane = local_agent(&to, "feed route: --to")?;
     let request = Request::Route { sources, to: pane, needs_you, note };
     match send(&request, Some(Duration::from_secs(10)))? {
         Response::Routes { routes } if json => {
@@ -810,6 +845,7 @@ fn routes(json: bool) -> Result<i32, String> {
     }
     for route in routes {
         let from = match route.sources.as_slice() {
+            _ if route.direct => "posts handed to it (--to)".to_owned(),
             [] => "every source".to_owned(),
             sources => sources.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(" "),
         };

@@ -314,6 +314,15 @@ impl AskWaiter {
 type KeptPrompts = std::sync::mpsc::Receiver<Option<HashSet<String>>>;
 
 /// Someone waiting for thread entries after `after` (`artty events`).
+/// How a post is to be made (`Request::Post`, but its text).
+struct Posted {
+    source: Option<String>,
+    needs_you: bool,
+    token: Option<String>,
+    to: Option<PaneId>,
+    about: Option<PaneId>,
+}
+
 /// A source's listener waiting for messages to it.
 struct ListenWaiter {
     source: String,
@@ -2442,8 +2451,9 @@ impl Server {
                 }
                 self.pump_asks(Instant::now());
             },
-            Request::Post { source, text, needs_you, token } => {
-                let response = self.post(source, &text, needs_you, token.as_deref(), peer);
+            Request::Post { source, text, needs_you, token, to, about } => {
+                let posted = Posted { source, needs_you, token, to, about };
+                let response = self.post(posted, &text, peer);
                 Self::answer(&self.clients, waiter, response.unwrap_or_else(Response::error));
             },
             Request::Listen { source, token, after, timeout_secs } => {
@@ -2808,6 +2818,19 @@ impl Server {
         self.keep(Instant::now());
     }
 
+    /// The route posts handed to the agent in `to` go by (`--to`), made
+    /// when first needed.
+    fn direct_route(&mut self, to: PaneId) -> &mut crate::routes::Route {
+        let at = match self.routes.iter().position(|r| r.direct && r.to == to) {
+            Some(at) => at,
+            None => {
+                self.routes.push(crate::routes::Route::direct(crate::queue::next_id(), to));
+                self.routes.len() - 1
+            },
+        };
+        &mut self.routes[at]
+    }
+
     /// A new route (set from the tab titled `by`, if one of artty's).
     fn add_route(
         &mut self,
@@ -2834,6 +2857,7 @@ impl Server {
             stalled: None,
             retry_at: None,
             by,
+            direct: false,
         };
         let info = route.info();
         self.routes.push(route);
@@ -2923,6 +2947,12 @@ impl Server {
                 },
             }
         }
+        // Hand-off routes (`--to`) with nothing left: gone.
+        let before = self.routes.len();
+        self.routes.retain(|r| {
+            !(r.direct && r.pending.is_empty() && r.ask.is_none() && r.in_flight.is_empty())
+        });
+        changed |= self.routes.len() != before;
         if changed {
             self.pump_asks(now);
             self.keep(now);
@@ -3026,38 +3056,55 @@ impl Server {
     /// A post (`artty feed post`): from `source`, or the agent in the pane
     /// it's from (which it's from is kept either way, so a source posted
     /// as from an agent's pane says so).
-    fn post(
-        &mut self,
-        source: Option<String>,
-        text: &str,
-        needs_you: bool,
-        token: Option<&str>,
-        peer: Option<Peer>,
-    ) -> Result<Response, String> {
+    fn post(&mut self, posted: Posted, text: &str, peer: Option<Peer>) -> Result<Response, String> {
+        let Posted { source, needs_you, token, to, about } = posted;
         let source = source.as_deref().map(crate::posts::source_name).transpose()?;
         if let Some(source) = &source {
             let waiting = self.listen_waiters.iter().any(|w| w.source == *source);
-            self.listeners.may_post(source, token, Instant::now(), waiting)?;
+            self.listeners.may_post(source, token.as_deref(), Instant::now(), waiting)?;
+        }
+        for (flag, pane) in [("--to", to), ("--about", about)] {
+            if let Some(pane) = pane.filter(|p| !self.panes.contains_key(p)) {
+                return Err(format!("feed post: {flag}: no tab {pane} here"));
+            }
         }
         let text = crate::posts::clean(text);
         if text.trim().is_empty() {
             return Err("feed post: nothing to post".into());
         }
         let pane = self.pane_of_peer(peer);
+        if to.is_some() {
+            // (A hand-off is a source's: an agent asks with `artty ask`,
+            // which names it as the sender.)
+            if source.is_none() {
+                return Err("feed post: --to needs --source NAME (whose post it is)".into());
+            }
+            if pane.is_some_and(|p| matches!(self.panes[&p].status, Status::Agent { .. })) {
+                return Err("feed post: --to isn't for agents: to give another agent something, \
+                            artty ask (it names you)"
+                    .into());
+            }
+        }
         if source.is_none() && pane.is_none() {
             return Err(
                 "feed post: from outside artty's panes, say whose it is (--source NAME)".into()
             );
         }
         let from = pane.and_then(|pane| self.ask_from(pane));
-        let post = self.posts.add(source.clone(), from, text, needs_you);
-        for route in self.routes.iter_mut().filter(|r| r.takes(&post)) {
-            route.wait_for(post.seq);
+        let post = self.posts.add(source.clone(), from, text, needs_you, to, about);
+        match to {
+            // Handed to its agent, as a route would (no route takes it).
+            Some(to) => self.direct_route(to).wait_for(post.seq),
+            None => {
+                for route in self.routes.iter_mut().filter(|r| r.takes(&post)) {
+                    route.wait_for(post.seq);
+                }
+            },
         }
         self.pump_routes();
         if needs_you {
             let first = post.text.lines().next().unwrap_or_default().to_owned();
-            match (pane, &source) {
+            match (post.place(), &source) {
                 (Some(pane), _) => {
                     if let Some(state) = self.panes.get_mut(&pane) {
                         state.alert(Some(first.clone()));
@@ -3991,7 +4038,7 @@ impl Server {
                     .collect();
                 Response::ThreadHits { hits }
             },
-            Request::Thread { tab, after, limit } => {
+            Request::Thread { tab, after, limit, posts } => {
                 let pane = self.panes.get(&tab).ok_or(format!("no pane {tab}"))?;
                 let agent = match &pane.status {
                     Status::Agent { name, .. } => Some(name.clone()),
@@ -3999,11 +4046,23 @@ impl Server {
                 };
                 // Permission requests as they are now (answered since, say).
                 self.sync_permissions(Instant::now());
-                Response::Thread {
-                    pane: tab,
-                    agent,
-                    entries: self.threads.entries(tab, after, limit),
+                let mut posts = match posts {
+                    true => self.posts.about(tab, after.unwrap_or(0), limit.unwrap_or(usize::MAX)),
+                    false => Vec::new(),
+                };
+                let mut entries = self.threads.entries(tab, after, limit);
+                // The newest `limit` of both together.
+                if let Some(most) = limit {
+                    let mut seqs: Vec<u64> =
+                        entries.iter().map(|e| e.seq).chain(posts.iter().map(|p| p.seq)).collect();
+                    seqs.sort_unstable();
+                    if seqs.len() > most {
+                        let from = seqs[seqs.len() - most];
+                        entries.retain(|e| e.seq >= from);
+                        posts.retain(|p| p.seq >= from);
+                    }
                 }
+                Response::Thread { pane: tab, agent, entries, posts }
             },
             Request::QueueDismiss { id } => {
                 if !self.replies.dismiss(id) && !self.posts.dismiss(id) {
@@ -4988,19 +5047,19 @@ impl Server {
                 since_ms,
             });
         }
-        // Posts from panes that need the user: as those panes waiting (one
+        // Posts with tabs that need the user: as those tabs waiting (one
         // card each, the newest post's; not again for one waiting anyway).
         let mut posted: Vec<&artty_core::control::Post> = Vec::new();
         for post in self.posts.open() {
-            let Some(pane) = post.pane else { continue };
+            let Some(pane) = post.place() else { continue };
             if waiting.contains(&pane) || !self.panes.contains_key(&pane) {
                 continue;
             }
-            posted.retain(|p| p.pane != Some(pane));
+            posted.retain(|p| p.place() != Some(pane));
             posted.push(post);
         }
         for post in posted {
-            let Some(pane) = post.pane else { continue };
+            let Some(pane) = post.place() else { continue };
             let (title, workspace) = place(pane);
             items.push(QueueItem {
                 kind: QueueKind::Waiting,
@@ -5244,6 +5303,7 @@ impl Server {
                     stalled: None,
                     retry_at: None,
                     by: kept.by,
+                    direct: kept.direct,
                 });
             }
         }

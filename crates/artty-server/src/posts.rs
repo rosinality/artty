@@ -38,6 +38,10 @@ pub struct SavedPosts {
     pub posts: Vec<(Option<u64>, Post)>,
     #[serde(default)]
     pub open: Vec<u64>,
+    /// Each post's `to` and `about` panes, by their threads' keys (in
+    /// `posts`' order; none in files from before them).
+    #[serde(default)]
+    pub places: Vec<(Option<u64>, Option<u64>)>,
 }
 
 /// `source` as a name to post by: trimmed, short, and only letters, digits
@@ -76,13 +80,15 @@ pub fn clean(text: &str) -> String {
 }
 
 impl Posts {
-    /// Add one; it.
+    /// Add one (`to`, `about`: the agents it's handed to and about); it.
     pub fn add(
         &mut self,
         source: Option<String>,
         from: Option<AskFrom>,
         text: String,
         needs_you: bool,
+        to: Option<PaneId>,
+        about: Option<PaneId>,
     ) -> Post {
         let post = Post {
             seq: crate::queue::next_id(),
@@ -93,6 +99,8 @@ impl Posts {
             agent: from.and_then(|f| f.agent),
             text,
             needs_you,
+            to,
+            about,
         };
         if needs_you {
             self.open.push(post.seq);
@@ -136,16 +144,25 @@ impl Posts {
         self.list.iter().filter(|p| p.at_ms >= since_ms).cloned().collect()
     }
 
-    /// Posts from panes that need the user, oldest first.
+    /// Posts with tabs (posted from, handed to or about) that need the
+    /// user, oldest first.
     pub fn open(&self) -> impl Iterator<Item = &Post> {
-        self.list.iter().filter(|p| p.pane.is_some() && self.open.contains(&p.seq))
+        self.list.iter().filter(|p| p.place().is_some() && self.open.contains(&p.seq))
+    }
+
+    /// Those about the agent in `pane` (or posted from it), after `after`,
+    /// the newest `most` of them.
+    pub fn about(&self, pane: PaneId, after: u64, most: usize) -> Vec<Post> {
+        let mine = |p: &&Post| p.seq > after && (p.about == Some(pane) || p.pane == Some(pane));
+        let found: Vec<Post> = self.list.iter().filter(mine).cloned().collect();
+        found[found.len().saturating_sub(most)..].to_vec()
     }
 
     /// Sources' posts (no pane's) that need the user: a card a source,
     /// the newest post's, oldest first.
     pub fn cards(&self) -> Vec<SourceCard> {
         let mut cards: Vec<SourceCard> = Vec::new();
-        for post in self.list.iter().filter(|p| p.pane.is_none() && self.open.contains(&p.seq)) {
+        for post in self.list.iter().filter(|p| p.place().is_none() && self.open.contains(&p.seq)) {
             let Some(source) = &post.source else { continue };
             let count = match cards.iter().position(|c| c.source == *source) {
                 Some(at) => cards.remove(at).count + 1,
@@ -165,14 +182,15 @@ impl Posts {
     /// The card whose newest post is `id` put away: that source's posts up
     /// to it don't need the user now. Whether there was one.
     pub fn dismiss(&mut self, id: u64) -> bool {
-        let Some(post) = self.list.iter().find(|p| p.seq == id && p.pane.is_none()) else {
+        let Some(post) = self.list.iter().find(|p| p.seq == id && p.place().is_none()) else {
             return false;
         };
         let source = post.source.clone();
         let before = self.open.len();
         let list = &self.list;
         self.open.retain(|&seq| {
-            seq > id || !list.iter().any(|p| p.seq == seq && p.pane.is_none() && p.source == source)
+            seq > id
+                || !list.iter().any(|p| p.seq == seq && p.place().is_none() && p.source == source)
         });
         self.changed |= self.open.len() != before;
         self.open.len() != before
@@ -183,16 +201,20 @@ impl Posts {
         let before = self.open.len();
         let list = &self.list;
         self.open
-            .retain(|seq| list.iter().find(|p| p.seq == *seq).and_then(|p| p.pane) != Some(pane));
+            .retain(|seq| list.iter().find(|p| p.seq == *seq).and_then(Post::place) != Some(pane));
         self.changed |= self.open.len() != before;
     }
 
     /// The pane closed: its posts stay, without it.
     pub fn pane_closed(&mut self, pane: PaneId) {
         self.read_pane(pane);
-        for post in self.list.iter_mut().filter(|p| p.pane == Some(pane)) {
-            post.pane = None;
-            self.changed = true;
+        for post in &mut self.list {
+            for at in [&mut post.pane, &mut post.to, &mut post.about] {
+                if *at == Some(pane) {
+                    *at = None;
+                    self.changed = true;
+                }
+            }
         }
     }
 
@@ -203,17 +225,26 @@ impl Posts {
             return None;
         }
         let posts = self.list.iter().map(|p| (p.pane.and_then(&mut key), p.clone())).collect();
-        Some(SavedPosts { posts, open: self.open.clone() })
+        let places = self
+            .list
+            .iter()
+            .map(|p| (p.to.and_then(&mut key), p.about.and_then(&mut key)))
+            .collect();
+        Some(SavedPosts { posts, open: self.open.clone(), places })
     }
 
     /// Take back what an earlier server kept (`pane_of`: where each thread
     /// is now; a post whose pane didn't come back keeps its tab's title).
     pub fn restore(&mut self, saved: SavedPosts, pane_of: impl Fn(u64) -> Option<PaneId>) {
-        for (key, mut post) in saved.posts {
+        let places = saved.places.into_iter().chain(std::iter::repeat((None, None)));
+        for ((key, mut post), (to, about)) in saved.posts.into_iter().zip(places) {
             crate::queue::seen_id(post.seq);
+            let had = key.is_some() || to.is_some() || about.is_some();
             post.pane = key.and_then(&pane_of);
-            // A pane's, if it came back; a source's (no pane's then) too.
-            let back = post.pane.is_some() || (key.is_none() && post.source.is_some());
+            post.to = to.and_then(&pane_of);
+            post.about = about.and_then(&pane_of);
+            // A tab's, if it came back; a source's (no tab's then) too.
+            let back = post.place().is_some() || (!had && post.source.is_some());
             if back && saved.open.contains(&post.seq) {
                 self.open.push(post.seq);
             }
@@ -251,9 +282,9 @@ mod tests {
     #[test]
     fn a_panes_post_needs_the_user_till_its_seen() {
         let mut posts = Posts::default();
-        let gpu = posts.add(Some("gpu".into()), None, "node-3 down".into(), true);
-        let mine = posts.add(None, from(7), "look at the loss".into(), true);
-        let other = posts.add(None, from(8), "fine".into(), false);
+        let gpu = posts.add(Some("gpu".into()), None, "node-3 down".into(), true, None, None);
+        let mine = posts.add(None, from(7), "look at the loss".into(), true, None, None);
+        let other = posts.add(None, from(8), "fine".into(), false, None, None);
         // A source's has no pane to open: not in the queue.
         assert_eq!(posts.open().map(|p| p.seq).collect::<Vec<_>>(), [mine.seq]);
         assert_eq!(posts.since(gpu.seq).len(), 2);
@@ -267,10 +298,10 @@ mod tests {
     #[test]
     fn a_sources_posts_on_one_card_till_put_away() {
         let mut posts = Posts::default();
-        let one = posts.add(Some("gpu".into()), None, "node-3 down".into(), true);
-        posts.add(Some("gpu".into()), None, "fine".into(), false);
-        posts.add(Some("ci".into()), None, "main failed".into(), true);
-        let two = posts.add(Some("gpu".into()), None, "node-4 down".into(), true);
+        let one = posts.add(Some("gpu".into()), None, "node-3 down".into(), true, None, None);
+        posts.add(Some("gpu".into()), None, "fine".into(), false, None, None);
+        posts.add(Some("ci".into()), None, "main failed".into(), true, None, None);
+        let two = posts.add(Some("gpu".into()), None, "node-4 down".into(), true, None, None);
         let cards = posts.cards();
         let shown: Vec<(&str, &str, u32)> =
             cards.iter().map(|c| (c.source.as_str(), c.text.as_str(), c.count)).collect();
@@ -282,16 +313,39 @@ mod tests {
         assert_eq!(posts.cards().len(), 1);
         assert!(!posts.dismiss(two.seq), "put away already");
         // A pane's isn't a card: the pane's in the queue instead.
-        posts.add(None, from(7), "look".into(), true);
+        posts.add(None, from(7), "look".into(), true, None, None);
         assert_eq!(posts.cards().len(), 1);
+    }
+
+    #[test]
+    fn a_post_about_an_agent_is_with_it() {
+        let mut posts = Posts::default();
+        let job = posts.add(Some("gpu".into()), None, "job 12 done".into(), true, None, Some(7));
+        posts.add(Some("gpu".into()), None, "other".into(), false, None, Some(8));
+        let handed = posts.add(Some("gpu".into()), None, "for you".into(), true, Some(9), None);
+        // In its tab's queue, not a source's card.
+        let open: Vec<u64> = posts.open().map(|p| p.seq).collect();
+        assert_eq!(open, [job.seq, handed.seq]);
+        assert!(posts.cards().is_empty());
+        assert_eq!(posts.about(7, 0, 10).iter().map(|p| p.seq).collect::<Vec<_>>(), [job.seq]);
+        assert!(posts.about(7, job.seq, 10).is_empty());
+        // Kept by its tab's thread's key; its tab gone, it's no tab's.
+        let saved = posts.saved(|pane| Some(pane * 100)).unwrap();
+        let mut again = Posts::default();
+        again.restore(saved, |key| (key == 700).then_some(17));
+        let list = again.since(0);
+        assert_eq!((list[0].about, list[1].about, list[2].to), (Some(17), None, None));
+        assert_eq!(again.open().map(|p| p.seq).collect::<Vec<_>>(), [job.seq]);
+        again.pane_closed(17);
+        assert_eq!(again.since(0)[0].about, None);
     }
 
     #[test]
     fn kept_and_taken_back() {
         let mut posts = Posts::default();
-        let gpu = posts.add(Some("gpu".into()), None, "queue empty".into(), true);
-        let mine = posts.add(None, from(7), "look".into(), true);
-        posts.add(None, from(9), "gone".into(), true);
+        let gpu = posts.add(Some("gpu".into()), None, "queue empty".into(), true, None, None);
+        let mine = posts.add(None, from(7), "look".into(), true, None, None);
+        posts.add(None, from(9), "gone".into(), true, None, None);
         let saved = posts.saved(|pane| Some(pane * 100)).unwrap();
         assert!(posts.saved(|_| None).is_none(), "nothing changed since");
         let mut again = Posts::default();

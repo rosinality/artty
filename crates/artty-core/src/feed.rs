@@ -51,6 +51,17 @@ pub struct FeedAgent {
     pub info: AgentInfo,
 }
 
+/// How a message of sources' posts handed to an agent starts: a route's,
+/// and posts handed to it one by one (`feed post --to`).
+pub const ROUTED: &str = "[artty feed route ";
+pub const HANDED: &str = "[artty feed post: ";
+
+/// Whether an agent's prompt is sources' posts handed on (not anyone's
+/// words to it).
+pub fn handed_on(prompt: &str) -> bool {
+    prompt.starts_with(ROUTED) || prompt.starts_with(HANDED)
+}
+
 /// A source's name, as its posts are shown (`server`: empty for this
 /// machine's).
 pub fn source_name(source: &str, server: &str) -> String {

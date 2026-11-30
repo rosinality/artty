@@ -722,3 +722,87 @@ fn a_route_held_up_till_its_agent_is_there() {
     let shown = stdout(&scratch.artty(&["feed", "routes"]));
     assert!(!shown.contains("held up") && !shown.contains("waiting"), "{shown}");
 }
+
+#[test]
+fn a_post_handed_to_an_agent_and_one_about_it() {
+    let scratch = Scratch::new();
+    let agent = scratch.agent("0.2");
+    asked(&scratch, &agent, "ready");
+    let name = format!("@fake-{agent}");
+    // A route for the source too: it doesn't take one handed on.
+    let out = scratch.artty(&["feed", "route", "--source", "gpu", "--to", &name]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = scratch.artty(&["feed", "post", "--source", "gpu", "--to", &name, "job 12 failed"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let handed = loop {
+        let handed: Vec<String> =
+            prompts(&scratch, &agent).into_iter().filter(|p| p.contains("job 12 failed")).collect();
+        if !handed.is_empty() {
+            break handed;
+        }
+        assert!(Instant::now() < deadline, "not handed on: {:?}", prompts(&scratch, &agent));
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        handed[0].starts_with("[artty feed post: a post from @gpu, handed to you."),
+        "{handed:?}"
+    );
+    assert!(handed[0].contains("> job 12 failed"), "{handed:?}");
+    std::thread::sleep(Duration::from_millis(1500));
+    let twice = prompts(&scratch, &agent).iter().filter(|p| p.contains("job 12 failed")).count();
+    assert_eq!(twice, 1, "taken by the route too");
+
+    // About it: in its thread and with its tab, its tab in Needs you.
+    let out = scratch.artty(&[
+        "feed",
+        "post",
+        "--source",
+        "gpu",
+        "--about",
+        &name,
+        "--needs-you",
+        "job 13 done: loss 0.21",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = scratch.artty(&["thread", "--tab", &agent, "--json"]);
+    let thread = stdout(&out);
+    assert!(thread.contains("job 13 done: loss 0.21") && thread.contains("\"about\""), "{thread}");
+    let found = feed_now(&scratch);
+    let about = posts(&found)
+        .into_iter()
+        .find(|p| p["item"]["Posted"]["text"] == "job 13 done: loss 0.21")
+        .expect("in the feed")
+        .clone();
+    assert_eq!(about["tab"].to_string(), agent, "{about}");
+    let out = scratch.artty(&["feed", "--once", "--since", "10m"]);
+    assert!(stdout(&out).contains("@gpu (about "), "{}", stdout(&out));
+    let queue = stdout(&scratch.artty(&["queue", "--json"]));
+    assert!(queue.contains("job 13 done") && !queue.contains("\"Source\""), "{queue}");
+    // (Not handed to it: only in its thread.)
+    assert!(!prompts(&scratch, &agent).iter().any(|p| p.contains("job 13")));
+
+    let out = scratch.artty(&["feed", "post", "--source", "gpu", "--about", "@nobody", "x"]);
+    assert!(stderr(&out).contains("no agent @nobody here"), "{}", stderr(&out));
+    let out = scratch.artty(&["feed", "post", "--to", &name, "whose?"]);
+    assert!(stderr(&out).contains("--to needs --source"), "{}", stderr(&out));
+
+    // From a tab (a hub run in one): which, said to the agent.
+    let script =
+        format!("{ARTTY:?} feed post --source gpu --to {name} 'job 14 queued' 2>err; sleep 120");
+    let out = scratch.artty(&["new", "--background", "--title", "hub", "--", "sh", "-c", &script]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let handed = loop {
+        if let Some(p) = prompts(&scratch, &agent).into_iter().find(|p| p.contains("job 14")) {
+            break p;
+        }
+        assert!(Instant::now() < deadline, "not handed on: {:?}", prompts(&scratch, &agent));
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(handed.contains("(posted from the tab "), "{handed}");
+    // Shown as handed on, not as the user's.
+    let shown = stdout(&scratch.artty(&["thread", "--tab", &agent]));
+    assert!(shown.contains("handed on (ask "), "{shown}");
+}

@@ -822,6 +822,9 @@ fn message(item: &FeedItem, width: usize, open: bool, mine: bool) -> Vec<String>
         ThreadItem::Prompt { text, from: Some(from), .. } if !mine => {
             ("›", format!("from {}", from.title), None, text.clone(), OTHER_LINES)
         },
+        ThreadItem::Prompt { text, from: None, .. } if feed::handed_on(text) => {
+            ("›", "handed on".into(), None, text.clone(), OTHER_LINES)
+        },
         ThreadItem::Prompt { text, .. } => ("›", "you".into(), None, text.clone(), OTHER_LINES),
         ThreadItem::Reply { text } => ("‹", String::new(), None, text.clone(), REPLY_LINES),
         // (Their states change after they come in, unseen here: none said.)
@@ -854,10 +857,13 @@ fn message(item: &FeedItem, width: usize, open: bool, mine: bool) -> Vec<String>
             OTHER_LINES,
         ),
         ThreadItem::Session { event } => ("·", format!("session {event}"), None, String::new(), 0),
-        ThreadItem::Posted { source, text, needs_you } => {
-            // A source's, from an agent's tab: which.
-            let via = match (source, &item.title) {
-                (Some(_), Some(title)) => format!("via {title}"),
+        ThreadItem::Posted { source, text, needs_you, about, to } => {
+            // A source's: the agent it's about or was handed to, or the tab
+            // it came from.
+            let via = match (source, &item.title, about, to) {
+                (Some(_), Some(title), Some(_), _) => format!("about {title}"),
+                (Some(_), Some(title), _, Some(_)) => format!("to {title}"),
+                (Some(_), Some(title), None, None) => format!("via {title}"),
                 _ => String::new(),
             };
             let (mark, what, tint) = match needs_you {
