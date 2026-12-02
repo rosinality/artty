@@ -202,15 +202,29 @@ pub fn protocol_version() -> u32 {
 }
 
 /// Identifies a build: the package version and when the executable was
-/// built (rebuilds don't change the version). The server runs from a copy
-/// named `artty-server-<built>`, so it reports the build it was copied from.
+/// built (rebuilds don't change the version), then, from a bundled build,
+/// what its server is built from (`+src.<hash>`, `scripts/bundle.sh`). The
+/// server runs from a copy named `artty-server-<built>`, so it reports the
+/// build it was copied from.
 pub fn build_id(executable: &std::path::Path) -> String {
     let name = executable.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let built = name.strip_prefix("artty-server-").map(str::to_owned).or_else(|| {
         let modified = std::fs::metadata(executable).ok()?.modified().ok()?;
         Some(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_string())
     });
-    format!("{}+{}", env!("CARGO_PKG_VERSION"), built.unwrap_or_default())
+    let source = option_env!("ARTTY_SOURCE").map(|s| format!("+src.{s}")).unwrap_or_default();
+    format!("{}+{}{source}", env!("CARGO_PKG_VERSION"), built.unwrap_or_default())
+}
+
+/// Whether a server of build `server` runs what this build's would (see
+/// [`build_id`]): built from the same sources, when both say what from;
+/// otherwise, the same build.
+pub fn same_server(server: &str, this: &str) -> bool {
+    let source = |build: &str| build.split_once("+src.").map(|(_, source)| source.to_owned());
+    match (source(server), source(this)) {
+        (Some(a), Some(b)) => a == b,
+        _ => server == this,
+    }
 }
 
 pub type WindowId = u64;
@@ -1540,6 +1554,18 @@ pub enum Hello {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn servers_built_from_the_same_sources_are_the_same() {
+        // Rebuilt, nothing the server runs changed: the same.
+        assert!(same_server("0.1.0+1796+src.ab12", "0.1.0+1799+src.ab12"));
+        assert!(!same_server("0.1.0+1796+src.ab12", "0.1.0+1799+src.cd34"));
+        // A build that doesn't say (a plain cargo build, an older server):
+        // the same only as the same build.
+        assert!(!same_server("0.1.0+1796", "0.1.0+1799+src.ab12"));
+        assert!(same_server("0.1.0+1796", "0.1.0+1796"));
+        assert!(!same_server("0.1.0+1796", "0.1.0+1799"));
+    }
     use crate::frame::FrameRun;
 
     fn line(text: &str) -> FrameLine {

@@ -176,12 +176,8 @@ pub fn stderr(out: &Output) -> String {
 pub fn run_in_time(mut command: Command, what: &str) -> Output {
     use std::io::Read;
     use std::process::Stdio;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child =
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let (out_tx, err_tx) = (tx.clone(), tx);

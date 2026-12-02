@@ -30,6 +30,25 @@ esac
 ARTTY_BUILD=$(date +%s)
 export ARTTY_BUILD
 
+# What the server runs is built from: the server, core, terminal and client
+# crates, and the app crate's modules that aren't the Mac's interface (the
+# panes' `artty` is the server's copy, so its commands count). An app whose
+# server was built from the same sources doesn't offer to move it
+# (`artty_core::protocol::same_server`).
+SHARED_MODULES=$(awk 'prev !~ /cfg\(target_os = "macos"\)/ && /^mod [a-z_]+;/ {gsub(/mod |;/,""); print} {if ($0 !~ /^[[:space:]]*$/) prev=$0}' crates/artty-app/src/main.rs)
+ARTTY_SOURCE=$(
+  {
+    find crates/artty-core crates/artty-vt crates/artty-server crates/artty-client \
+      -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -not -path '*/target/*'
+    echo Cargo.lock crates/artty-app/Cargo.toml crates/artty-app/src/main.rs
+    for MODULE in $SHARED_MODULES; do
+      echo "crates/artty-app/src/$MODULE.rs"
+      [ -d "crates/artty-app/src/$MODULE" ] && find "crates/artty-app/src/$MODULE" -type f -name '*.rs'
+    done
+  } | tr ' ' '\n' | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -c1-16
+)
+export ARTTY_SOURCE
+
 cargo build --release -p artty
 
 # Linux builds (against glibc 2.28: any distribution from 2018 on).

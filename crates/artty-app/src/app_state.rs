@@ -711,9 +711,10 @@ fn handle(server: ServerId, message: ServerMessage, cx: &mut App) {
         ServerMessage::Welcome { version, server_version } => {
             let shared = cx.global_mut::<Shared>();
             if server == LOCAL {
+                // (A rebuild whose server code is the same doesn't count.)
                 shared.server_mismatch = (version != artty_core::protocol::protocol_version()
-                    || server_version != shared.build)
-                    .then_some(server_version);
+                    || !artty_core::protocol::same_server(&server_version, &shared.build))
+                .then_some(server_version);
             }
             cx.refresh_windows();
         },
