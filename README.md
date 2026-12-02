@@ -176,6 +176,10 @@ installed) with Install / Update / Uninstall buttons.
 | Gemini CLI | `~/.gemini/settings.json` | |
 | Antigravity CLI | `~/.gemini/config/hooks.json` | it says itself when it waits for you (OSC 7501) |
 
+While an agent works, its tab's line shows what it says it's doing on the
+right ("Writing note.txt"), where it otherwise shows what runs there; the
+line keeps its height.
+
 The hooks call `artty status …` and do nothing outside artty. They also tell
 artty the conversation id, which is what lets restored tabs resume the right
 conversation. The files are backed up first; rerunning `install` upgrades

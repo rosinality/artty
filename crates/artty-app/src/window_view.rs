@@ -2622,7 +2622,8 @@ impl WindowView {
         } else {
             focused.and_then(|state| state.short_detail(&self.tab_title(tab, cx)))
         };
-        // An agent at work: what it says it's doing, under its title.
+        // An agent at work: what it says it's doing, on the right in place of
+        // what runs there, so the row stays one line.
         let doing = focused
             .filter(|s| !list && s.agent.is_some() && s.icon == "busy")
             .and_then(|s| s.info.detail.as_deref()?.split_once(" · ").map(|(_, d)| d.to_owned()))
@@ -2663,7 +2664,8 @@ impl WindowView {
                     index,
                     &group,
                     Some(label.clone()),
-                    detail.filter(|_| renaming.is_none()),
+                    doing.clone().or(detail).filter(|_| renaming.is_none()),
+                    doing.is_some(),
                     cx,
                 ))
         });
@@ -2705,7 +2707,7 @@ impl WindowView {
                                 .text_color(if is_focused { text_color } else { ui(0xffffff80) })
                                 .when(pane_attention, |d| d.font_weight(FontWeight::SEMIBOLD)),
                         )
-                        .child(self.tab_end(index, &group, controls, detail, cx))
+                        .child(self.tab_end(index, &group, controls, detail, false, cx))
                 })
                 .collect::<Vec<_>>()
         });
@@ -2769,13 +2771,6 @@ impl WindowView {
             // Typing into every pane: an amber outline.
             .when(tab.broadcast, |d| d.border_1().border_color(ui(0xe0af6899)))
             .children(header)
-            .children(doing.map(|doing| {
-                Self::one_line(doing)
-                    .pl(px(if self.config.sidebar_icons { 20. } else { 6. }))
-                    .pb(px(2.))
-                    .text_size(px(11.))
-                    .text_color(ui(0xffffff70))
-            }))
             .children(pane_rows.into_iter().flatten())
             .children(self.ports_row(ids::server_of(tab.focused), ports, cx))
             .children(self.whens_row(tab, cx))
@@ -2860,7 +2855,8 @@ impl WindowView {
             }))
     }
 
-    /// The last column of a sidebar line: what it's running and, given the
+    /// The last column of a sidebar line: what it's running (or, `wide`, what
+    /// its agent says it's doing, given up to 45 % of the line) and, given the
     /// tab's ⌘N `label`, that label while ⌘ is held and on hover the tab's
     /// close button, in its place. (Fading, not hiding: GPUI can't change
     /// layout on hover.)
@@ -2870,6 +2866,7 @@ impl WindowView {
         group: &SharedString,
         label: Option<SharedString>,
         detail: Option<String>,
+        wide: bool,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let controls = label.is_some();
@@ -2877,7 +2874,7 @@ impl WindowView {
         div()
             .relative()
             .when(controls, |d| d.min_w(px(TAB_LABEL_WIDTH)))
-            .max_w(px(110.))
+            .map(|d| if wide { d.max_w(gpui::relative(0.45)) } else { d.max_w(px(110.)) })
             .h_full()
             .flex_none()
             .flex()
