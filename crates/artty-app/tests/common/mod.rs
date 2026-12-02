@@ -91,8 +91,10 @@ impl Scratch {
         reply
     }
 
+    /// `artty ARGS`, run to its end; one that takes over a minute fails
+    /// the test, naming it (rather than the test hanging on it).
     pub fn artty(&self, args: &[&str]) -> Output {
-        self.command(args).output().unwrap()
+        run_in_time(self.command(args), &format!("artty {}", args.join(" ")))
     }
 
     /// `artty ARGS`, to run.
@@ -167,4 +169,55 @@ pub fn stdout(out: &Output) -> String {
 
 pub fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim_end().to_owned()
+}
+
+/// `command`'s output, as `Command::output` gives it, if it ends (and its
+/// output closes) within a minute; else it's killed and the test fails.
+pub fn run_in_time(mut command: Command, what: &str) -> Output {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let (out_tx, err_tx) = (tx.clone(), tx);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        let _ = out_tx.send((true, buf));
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err.read_to_end(&mut buf);
+        let _ = err_tx.send((false, buf));
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut stdout, mut stderr) = (None, None);
+    while stdout.is_none() || stderr.is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok((true, buf)) => stdout = Some(buf),
+            Ok((false, buf)) => stderr = Some(buf),
+            Err(_) => {
+                let _ = child.kill();
+                panic!("`{what}` didn't finish within a minute");
+            },
+        }
+    }
+    // (Its output closed: it has ended, or soon will.)
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("`{what}` didn't finish within a minute");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    Output { status, stdout: stdout.unwrap(), stderr: stderr.unwrap() }
 }
