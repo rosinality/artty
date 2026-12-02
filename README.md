@@ -1,7 +1,18 @@
-# artty
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/icon-dark.png">
+    <img src="assets/readme/icon-light.png" width="128" height="128" alt="artty's icon: a terminal prompt painted in ink, with the seal 아띠">
+  </picture>
+</p>
 
-A GPU-accelerated macOS terminal for working with AI coding agents, written in
-Rust with [GPUI](https://gpui.rs).
+<h1 align="center">artty</h1>
+
+<p align="center">
+  A GPU-accelerated macOS terminal for working with AI coding agents,<br>
+  written in Rust with <a href="https://gpui.rs">GPUI</a>.
+</p>
+
+![artty with agents in its tabs: one waiting for permission under Needs you, two at work with what they're doing beside their titles, one done, and a shell](assets/readme/screenshot.png)
 
 - A translucent window (blurred or clear) with a sidebar of tabs, each split
   into panes; as many windows as you like.
@@ -27,7 +38,7 @@ artty restart                      # switch to the new build; tabs reopen
 
 cargo run -p artty                 # or run from the tree
 cargo run -p artty -- -e htop      # run a command in the first tab
-cargo test --workspace
+cargo nextest run --workspace      # the tests (about 20 s; cargo test works, slower)
 ```
 
 The app bundle gets the icon and native notifications. The icon is an ink
