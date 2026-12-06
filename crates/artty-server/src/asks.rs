@@ -516,6 +516,18 @@ impl Asks {
         self.turns.get(&pane).is_some_and(|(turn, _)| *turn == Turn::Ended)
     }
 
+    /// Work handed to `pane`'s agent that it's yet to say is done (at work
+    /// on it, or answered a turn), oldest first.
+    pub fn awaiting_done(&self, pane: PaneId) -> Vec<u64> {
+        let open = |a: &Ask| {
+            a.pane == pane
+                && a.done.is_none()
+                && a.handoff.is_some_and(|h| h.owed())
+                && !matches!(a.state, AskState::Failed | AskState::Cancelled)
+        };
+        self.asks.iter().filter(|(_, a)| open(a)).map(|(&id, _)| id).collect()
+    }
+
     /// Answered asks whose agent hasn't said it's done: all, or `pane`'s.
     pub fn owed_ids(&self, pane: Option<PaneId>) -> Vec<u64> {
         let mine = |ask: &Ask| pane.is_none_or(|pane| ask.pane == pane);

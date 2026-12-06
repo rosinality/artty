@@ -301,6 +301,48 @@ fn only_the_agent_asked_says_its_done() {
 }
 
 #[test]
+fn done_without_an_id_is_the_one_handed_over() {
+    let scratch = Scratch::new();
+    let (lead, worker) = (scratch.agent("0.3"), scratch.agent("0.3"));
+    for pane in [&lead, &worker] {
+        let out = scratch.ask(&["--tab", pane, "--timeout", "20", "warm up"]);
+        assert_eq!(stdout(&out), "echo: warm up", "{}", stderr(&out));
+    }
+    let hand = |text: &str| {
+        let command = format!("run: '{ARTTY}' ask --tab {worker} '{text}'");
+        let out = scratch.ask(&["--tab", &lead, "--timeout", "30", &command]);
+        let said = stdout(&out);
+        said.strip_prefix("ran: ").and_then(|s| s.lines().next()).unwrap().to_owned()
+    };
+    let (first, second) = (hand("first job"), hand("second job"));
+    // Both answered a turn, and reminded, without saying done.
+    for id in [&first, &second] {
+        wait_for_prompt(&scratch, &lead, &format!("[artty ask {id} not done: "));
+    }
+    // From the worker's pane, with no id: two are open, so it says which.
+    let done = |args: &str| {
+        let command = format!("run: '{ARTTY}' done {args}");
+        stdout(&scratch.ask(&["--tab", &worker, "--timeout", "30", &command]))
+    };
+    let said = done("'both fine'");
+    assert!(said.contains("several asks are; say which"), "{said}");
+    assert!(said.contains(&format!("artty done {first} ...   (from ")), "{said}");
+    assert!(said.contains("first job") && said.contains(&second), "{said}");
+    // One by its id; then the other's the only one, no id needed.
+    let said = done(&format!("{first} 'first is fine'"));
+    assert!(said.contains(&format!("ask {first}: done")), "{said}");
+    let said = done("'3 files changed'");
+    assert!(said.contains(&format!("ask {second}: done")), "{said}");
+    for (id, text) in [(&first, "first is fine"), (&second, "3 files changed")] {
+        let (got, _) = wait_for_prompt(&scratch, &lead, &format!("[artty ask {id} done by "));
+        assert!(got.ends_with(text), "{got}");
+    }
+    // Nothing open now: said so.
+    let said = done("'more?'");
+    assert!(said.contains("nothing handed to this pane"), "{said}");
+}
+
+#[test]
 fn the_guide_and_its_skill() {
     let scratch = Scratch::new();
     let guide = stdout(&scratch.artty(&["guide"]));

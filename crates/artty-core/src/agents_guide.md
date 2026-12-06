@@ -16,7 +16,7 @@ own pane's id is in `$ARTTY_SESSION_ID`.
   once its current turn ends, typed into its terminal as if the user typed
   it (it doesn't share your context), with a note at the end on how to say
   it's done. The command prints the ask's id at once and doesn't wait.
-  When N runs `artty done ID "..."`, in that turn or a later one, it comes
+  When N runs `artty done "..."`, in that turn or a later one, it comes
   to you as a message starting `[artty ask ID done by NAME]`, given you
   once your own turn is over.
   - Don't check on it meanwhile (no `--result`, no `sleep`): get on with
@@ -38,8 +38,10 @@ own pane's id is in `$ARTTY_SESSION_ID`.
   - Nothing is typed twice: a failed ask says why, and isn't retried.
 - A message ending with `[artty: ask ID, from NAME. When it's finished ...]`
   is work another agent handed you. Once it's finished, run
-  `artty done ID "what you did or found"` exactly once, even if it failed
-  (`artty done ID --failed "why"`): it's all NAME gets. Ending your turn
+  `artty done "what you did or found"` exactly once, even if it failed
+  (`artty done --failed "why"`): it's all NAME gets. No id is needed: it's
+  the work handed to your pane. With several open, it says which there are,
+  and `artty done ID "..."` picks one. Ending your turn
   doesn't tell it, so a long job (a background task, a run to wait for)
   can end several turns first.
 - `artty ask --list [--tab N]` lists asks not yet answered;

@@ -321,7 +321,10 @@ pub enum Request {
     /// The agent asked says it's done with ask `id` (`artty done`): `text`
     /// goes back to the agent that asked, as a message.
     AskDone {
-        id: u64,
+        /// Which: none, from the agent's pane, for the one handed to it
+        /// (refused, with them listed, if several are).
+        #[serde(default)]
+        id: Option<u64>,
         text: String,
         #[serde(default)]
         failed: bool,

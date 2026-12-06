@@ -113,8 +113,9 @@ artty, your own pane is found automatically:
                                          reply, as from anywhere else; not in time
                                          (default 90 s), it comes to you as a
                                          message instead
-  artty done ID [--failed] TEXT | -      (the agent asked) say ask ID is done:
-                                         TEXT goes to the agent that asked
+  artty done [ID] [--failed] TEXT | -    (the agent asked) say the work handed to
+                                         it is done: TEXT goes to the agent that
+                                         asked. ID: which, if several are open
   artty ask --result ID [--timeout S]    wait for that ask's reply (--timeout 0:
                                          say where it is now)
   artty ask --cancel ID                  take back an ask not yet given to its agent
@@ -652,14 +653,19 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             }
         },
         "done" => {
-            let id = rest.first().ok_or("done: which ask? (artty done ID TEXT)")?;
-            let id = id.parse().map_err(|_| format!("done: {id} isn't an ask's id"))?;
-            let text = if rest[1..] == ["-"] {
+            // An ask's id first, if one's given (ids are long: a short
+            // number is the text's, as in "3 tests fixed").
+            let is_id = |word: &str| word.len() >= 10 && word.bytes().all(|b| b.is_ascii_digit());
+            let (id, words) = match rest.first() {
+                Some(first) if is_id(first) => (first.parse().ok(), &rest[1..]),
+                _ => (None, &rest[..]),
+            };
+            let text = if words == ["-"] {
                 let mut text = String::new();
                 std::io::stdin().read_to_string(&mut text).map_err(|err| err.to_string())?;
                 text
             } else {
-                rest[1..].join(" ")
+                words.join(" ")
             };
             Request::AskDone { id, text, failed: switches.contains("failed") }
         },

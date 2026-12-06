@@ -3672,10 +3672,10 @@ impl Server {
                 let asker = self.agent_name(h.pane);
                 let text = format!(
                     "{}{id}, from {asker}] You ended a turn without saying it's done. \
-                     If it's finished, run `artty done {id} \"what you did or found\"` now \
-                     (`--failed \"why\"` if it can't be done). If you're still at it (a \
-                     background task, waiting on something), say what's left and carry on; run \
-                     it once it's finished.",
+                     If it's finished, run `artty done \"what you did or found\"` now \
+                     (`--failed \"why\"` if it can't be done; `artty done {id} ...` if it asks \
+                     which). If you're still at it (a background task, waiting on something), \
+                     say what's left and carry on; run it once it's finished.",
                     artty_core::control::DONE_REMINDER
                 );
                 match self.add_ask(info.pane, text, false, Some(h.pane)) {
@@ -3740,24 +3740,59 @@ impl Server {
     /// to the asker at once.
     fn ask_done(
         &mut self,
-        id: u64,
+        id: Option<u64>,
         text: &str,
         failed: bool,
         peer: Option<Peer>,
     ) -> Result<Response, String> {
-        let info = self.asks.info(id).ok_or(format!("no ask {id}"))?;
-        if let Some(pane) = self.pane_of_peer(peer).filter(|&p| p != info.pane) {
+        let here = self.pane_of_peer(peer);
+        // What's open here, to choose from, listed.
+        let open = |this: &Self| -> String {
+            let Some(pane) = here else { return String::new() };
+            let lines: Vec<String> = this
+                .asks
+                .awaiting_done(pane)
+                .into_iter()
+                .filter_map(|id| this.asks.info(id))
+                .map(|info| {
+                    let from = info.from.map_or("someone".into(), |f| f.title);
+                    let asked = this.asked(info.id);
+                    let first = asked.lines().next().unwrap_or_default().trim_start_matches("> ");
+                    format!("\n  artty done {} ...   (from {from}: {first})", info.id)
+                })
+                .collect();
+            match lines.is_empty() {
+                true => " Nothing handed to this pane is waiting for it.".into(),
+                false => format!(" Waiting for it here:{}", lines.concat()),
+            }
+        };
+        let id = match (id, here) {
+            (Some(id), _) => id,
+            (None, Some(pane)) => match self.asks.awaiting_done(pane).as_slice() {
+                [one] => *one,
+                [] => return Err("done: nothing handed to this pane is waiting for it".into()),
+                _ => return Err(format!("done: several asks are; say which.{}", open(self))),
+            },
+            (None, None) => return Err("done: which ask? (artty done ID TEXT)".into()),
+        };
+        let Some(info) = self.asks.info(id) else {
+            return Err(format!("done: no ask {id}.{}", open(self)));
+        };
+        if let Some(pane) = here.filter(|&p| p != info.pane) {
             return Err(format!(
                 "ask {id} was asked of pane {}, not this one (pane {pane}): only its agent says \
-                 it's done",
-                info.pane
+                 it's done.{}",
+                info.pane,
+                open(self)
             ));
         }
         let text = text.trim();
         if text.is_empty() {
             return Err("done: say what was done or found (or, with --failed, why not)".into());
         }
-        self.asks.done(id, failed, text.to_owned())?;
+        if let Err(why) = self.asks.done(id, failed, text.to_owned()) {
+            return Err(format!("{why}.{}", open(self)));
+        }
         let now = Instant::now();
         self.follow_handoffs(now);
         self.pump_asks(now);
@@ -6446,7 +6481,8 @@ const DONE_NOTE: &str = "\n\n[artty: ask ";
 fn done_note(id: u64, asker: &str) -> String {
     format!(
         "{DONE_NOTE}{id}, from {asker}. When it's finished, in this turn or a later one, run \
-         `artty done {id} \"what you did or found\"` (`artty done {id} --failed \"why\"` if it \
-         can't be done): that's what tells {asker}. Ending your turn doesn't.]"
+         `artty done \"what you did or found\"` (`--failed \"why\"` if it can't be done; \
+         `artty done {id} ...` if it asks which): that's what tells {asker}. Ending your turn \
+         doesn't.]"
     )
 }
