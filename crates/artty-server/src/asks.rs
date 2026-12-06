@@ -539,6 +539,18 @@ impl Asks {
             (Some(true), AskState::Delivering) => {
                 ask.fail("another message got to the agent first", now);
             },
+            // Our message again: the same turn going on (Antigravity CLI's
+            // model calls after a background task finished; reported with
+            // the prompt they go on from), or sent again after an
+            // interruption, to be answered all the same.
+            (Some(true), AskState::Running)
+                if event.prompt.as_deref().map(unwrap_pastes).as_deref().map(str::trim)
+                    == Some(ask.text.trim()) =>
+            {
+                if event.prompt_id.is_some() {
+                    ask.prompt_id = event.prompt_id.clone();
+                }
+            },
             // Another prompt: its turn ended without a Stop (interrupted).
             (Some(true), AskState::Running) => {
                 ask.fail("the agent's turn ended without an answer (interrupted?)", now);
@@ -841,6 +853,22 @@ mod tests {
         let now = deliver(&mut asks, id, now + SETTLE);
         asks.hook(PANE, &event("SessionEnd", None, None), now);
         assert_eq!(state(&asks, id), AskState::Failed);
+    }
+
+    #[test]
+    fn our_message_again_goes_on_with_the_turn() {
+        let mut asks = Asks::default();
+        let now = Instant::now();
+        let id = asks.add(PANE, "hi".into(), now);
+        let now = deliver(&mut asks, id, now);
+        let again =
+            HookEvent { prompt: Some("hi".into()), ..event("UserPromptSubmit", Some("p2"), None) };
+        asks.hook(PANE, &again, now);
+        assert_eq!(state(&asks, id), AskState::Running);
+        // Answered by the Stop of the prompt it goes on as.
+        asks.hook(PANE, &event("Stop", Some("p2"), Some("there")), now);
+        assert_eq!(state(&asks, id), AskState::Answered);
+        assert_eq!(asks.info(id).unwrap().reply.as_deref(), Some("there"));
     }
 
     #[test]

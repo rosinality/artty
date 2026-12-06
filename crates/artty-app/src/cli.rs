@@ -1664,15 +1664,20 @@ fn hook_event() -> (Option<String>, Option<String>, Option<HookEvent>, Option<Ag
 /// 0, again each turn), with the prompt it was given, and ends at a `Stop`
 /// with nothing left running (`fullyIdle`), the transcript's last response
 /// its reply. A `Stop` with tasks still running in the background is a turn
-/// still at work. (No event says it waits for you: it says so itself, OSC
-/// 7501.)
+/// still at work, and the model calls that start when such a task finishes
+/// (`invocationNum` 0 again, after a system message saying so) go on with
+/// it: no new prompt. (No event says it waits for you: it says so itself,
+/// OSC 7501.)
 fn antigravity_event(event: &Value) -> (Option<String>, Option<HookEvent>, Option<AgentState>) {
     let text = |key: &str| event.get(key).and_then(Value::as_str).map(str::to_owned);
     let session = text("conversationId");
     let Some(name) = text("hookEventName") else { return (session, None, None) };
     let named = |event: &str| HookEvent { event: event.to_owned(), ..HookEvent::default() };
     let hook = match name.as_str() {
-        "PreInvocation" if event.get("invocationNum").and_then(Value::as_u64) == Some(0) => {
+        "PreInvocation"
+            if event.get("invocationNum").and_then(Value::as_u64) == Some(0)
+                && !text("transcriptPath").is_some_and(|path| woken_by_system(path.as_ref())) =>
+        {
             HookEvent { prompt: text("lastUserInput"), ..named("UserPromptSubmit") }
         },
         "Stop" if event.get("fullyIdle").and_then(Value::as_bool) == Some(false) => {
@@ -1687,19 +1692,43 @@ fn antigravity_event(event: &Value) -> (Option<String>, Option<HookEvent>, Optio
     (session, Some(hook), None)
 }
 
+/// An Antigravity CLI transcript's last steps, latest first (its last MB:
+/// the first line may be cut, and doesn't parse).
+fn transcript_tail(path: &std::path::Path) -> Vec<Value> {
+    use std::io::{Seek, SeekFrom};
+    const TAIL: u64 = 1 << 20;
+    let mut tail = Vec::new();
+    let read = (|| {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(TAIL)))?;
+        file.take(TAIL).read_to_end(&mut tail)
+    })();
+    if read.is_err() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&tail)
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// What started the model calls now beginning was a system message (a
+/// background task finished), not a prompt: the latest of the two in the
+/// transcript is the system's.
+fn woken_by_system(path: &std::path::Path) -> bool {
+    transcript_tail(path)
+        .iter()
+        .filter_map(|step| step.get("type").and_then(Value::as_str))
+        .find(|kind| matches!(*kind, "USER_INPUT" | "SYSTEM_MESSAGE"))
+        == Some("SYSTEM_MESSAGE")
+}
+
 /// The last thing the model said in an Antigravity CLI transcript, in this
 /// turn (none after the last prompt: it said nothing). Read from its end.
 fn last_response(path: &std::path::Path) -> Option<String> {
-    use std::io::{Seek, SeekFrom};
-    const TAIL: u64 = 1 << 20;
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
-    let mut tail = Vec::new();
-    file.take(TAIL).read_to_end(&mut tail).ok()?;
-    // (The first line may be cut: it doesn't parse.)
-    for line in String::from_utf8_lossy(&tail).lines().rev() {
-        let Ok(step) = serde_json::from_str::<Value>(line) else { continue };
+    for step in transcript_tail(path) {
         match step.get("type").and_then(Value::as_str) {
             Some("USER_INPUT") => return None,
             Some("PLANNER_RESPONSE") => {
@@ -2391,6 +2420,28 @@ mod tests {
         );
         let (_, hook, _) = event("SessionStart", json!({}));
         assert_eq!(hook.unwrap().turn(), Some(false));
+
+        // A background task finished: the model calls it starts go on with
+        // the turn, and its reply is what's said last, after the message.
+        let woken = [
+            json!({"step_index": 6, "type": "PLANNER_RESPONSE", "content": "Started it."}),
+            json!({"step_index": 7, "type": "SYSTEM_MESSAGE", "content": "Task id \"t-6\" finished"}),
+        ];
+        let more: Vec<String> = woken.iter().map(Value::to_string).collect();
+        std::fs::write(&transcript, [&lines[..], &more[..]].concat().join("\n") + "\n").unwrap();
+        let (_, hook, _) = event("PreInvocation", json!({"invocationNum": 0}));
+        assert_eq!(hook.unwrap().turn(), None);
+        let reply = json!({"step_index": 8, "type": "PLANNER_RESPONSE", "content": "Submitted."});
+        let all = [&lines[..], &more[..], &[reply.to_string()]].concat();
+        std::fs::write(&transcript, all.join("\n") + "\n").unwrap();
+        let (_, hook, _) = event("Stop", json!({"fullyIdle": true}));
+        assert_eq!(hook.unwrap().reply.as_deref(), Some("Submitted."));
+        // And a prompt after it is a turn again.
+        let prompt = json!({"step_index": 9, "type": "USER_INPUT", "content": "<USER_REQUEST>\nnext\n</USER_REQUEST>"});
+        std::fs::write(&transcript, [&all[..], &[prompt.to_string()]].concat().join("\n") + "\n")
+            .unwrap();
+        let (_, hook, _) = event("PreInvocation", json!({"invocationNum": 0}));
+        assert_eq!(hook.unwrap().turn(), Some(true));
 
         // A turn with nothing said yet has no reply.
         std::fs::write(&transcript, lines[..3].join("\n")).unwrap();
