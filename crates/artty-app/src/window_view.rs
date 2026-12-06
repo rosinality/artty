@@ -126,6 +126,8 @@ actions!(
 
 /// How narrow and wide dragging the sidebar's edge makes it.
 const SIDEBAR_MIN: f32 = 184.;
+/// Between the sidebar's rows and its edge (the cards are `MARGIN` past it).
+const SIDEBAR_INSET: f32 = 4.;
 const SIDEBAR_MAX: f32 = 480.;
 /// The last column of a tab row: its ⌘N label, or the close button.
 const TAB_LABEL_WIDTH: f32 = 22.;
@@ -1155,8 +1157,9 @@ impl WindowView {
             .absolute()
             .top_0()
             .bottom_0()
-            .right_0()
-            .w(px(5.))
+            // Centered on the gap between the sidebar's rows and the cards.
+            .left(px(self.sidebar_width() + (MARGIN - SIDEBAR_INSET) / 2. - 4.))
+            .w(px(8.))
             .cursor_col_resize()
             .on_mouse_down(
                 MouseButton::Left,
@@ -4127,7 +4130,6 @@ impl WindowView {
             )
             // The titlebar goes on above the sidebar, behind the window buttons.
             .child(Self::titlebar("sidebar-titlebar").absolute().top_0().left_0().right_0().h(px(TITLEBAR_HEIGHT)))
-            .child(self.sidebar_edge(cx))
             .child(
                 Self::icon_button("hide-sidebar", "sidebar", false)
                     .absolute()
@@ -4149,7 +4151,8 @@ impl WindowView {
                     .tooltip(|_, cx| cx.new(|_| Tooltip("Activity  ⇧⌘A".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_activity(cx))),
             )
-            .px(px(6.))
+            .pl(px(6.))
+            .pr(px(SIDEBAR_INSET))
             .pb(px(6.))
             .text_size(px(13.5))
             .when_some(self.needs_you(cx), |d, section| d.child(section))
@@ -5353,6 +5356,8 @@ impl Render for WindowView {
                         )
                     }),
             )
+            // The sidebar's edge, to drag (over the cards' edge: last).
+            .when(!self.sidebar_hidden, |d| d.child(self.sidebar_edge(cx)))
             // The files drawer: a side panel over the window's right edge.
             .children(self.files_drawer(cx))
             .children(self.thread_panel_view(cx))
