@@ -533,7 +533,7 @@ impl WindowView {
             .iter()
             .enumerate()
             .map(|(i, row)| {
-                let (icon, title, detail, here) = match row {
+                let (_icon, title, detail, here) = match row {
                     Row::Place(p) => (p.icon.as_str(), p.title.clone(), p.detail.clone(), p.here),
                     Row::Command(c) => ("", c.name.clone(), c.keys.clone(), true),
                     Row::Note => {
@@ -564,6 +564,10 @@ impl WindowView {
                         ("", format!("A copy of {from}"), detail, true)
                     },
                 };
+                let place_pane = match &row {
+                    Row::Place(place) => Some(place.pane),
+                    _ => None,
+                };
                 div()
                     .id(("palette-item", i))
                     .flex()
@@ -572,9 +576,10 @@ impl WindowView {
                     .h(px(30.))
                     .px(px(10.))
                     .rounded(px(6.))
-                    .when(i == palette.selected, |d| d.bg(ui(0x3478f6ff)))
+                    .when(i == palette.selected, |d| d.bg(ui(0x8fb4ff2e)))
                     .when(i != palette.selected, |d| d.hover(|d| d.bg(ui(0xffffff10))))
-                    .when(matches!(row, Row::Place(_)), |d| d.child(self.icon(icon)))
+                    // A pane: its program's icon, as in the sidebar.
+                    .when_some(place_pane, |d, pane| d.child(self.icon_cell(self.pane_state(pane, cx))))
                     .child(
                         Self::one_line(title).flex_shrink_0().max_w(px(260.)).text_color(if here {
                             ui(0xffffffee)

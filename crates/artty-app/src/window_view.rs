@@ -125,7 +125,7 @@ actions!(
 );
 
 /// How narrow and wide dragging the sidebar's edge makes it.
-const SIDEBAR_MIN: f32 = 160.;
+const SIDEBAR_MIN: f32 = 184.;
 const SIDEBAR_MAX: f32 = 480.;
 /// The last column of a tab row: its ⌘N label, or the close button.
 const TAB_LABEL_WIDTH: f32 = 22.;
@@ -147,7 +147,7 @@ const PADDING: f32 = MARGIN + CARD_PAD;
 /// Space between split panes' text: two cards' insides and the gap.
 const SPLIT_GAP: f32 = 2. * CARD_PAD + MARGIN;
 /// How much unfocused panes in a split fade, so the focused one stands out.
-const UNFOCUSED_FADE: f32 = 0.4;
+const UNFOCUSED_FADE: f32 = 0.2;
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
@@ -345,9 +345,10 @@ fn drag_preview(title: SharedString) -> gpui::Div {
         .px_3()
         .py_1()
         .rounded(px(7.))
-        .bg(ui(0x2a3140f0))
+        .bg(ui(0x262a33f8))
         .border_1()
-        .border_color(ui(0xffffff30))
+        .border_color(ui(0xffffff26))
+        .shadow_md()
         .text_size(px(12.5))
         .text_color(ui(0xffffffee))
         .font_family(".SystemUIFont")
@@ -544,19 +545,17 @@ fn bounds(rect: Rect) -> Bounds<Pixels> {
 }
 
 fn layout_of(tab: &TabLayout, area: Rect) -> (Vec<(PaneId, Rect)>, Vec<Divider>) {
-    if tab.zoomed {
+    let (mut rects, dividers) = if tab.zoomed {
         (vec![(tab.focused, area)], Vec::new())
     } else {
-        let (mut rects, dividers) = tab.root.layout(area, SPLIT_GAP);
-        // Split: each pane's card has its header above its text.
-        if rects.len() > 1 {
-            for (_, rect) in &mut rects {
-                rect.y += HEADER;
-                rect.height = (rect.height - HEADER).max(1.);
-            }
-        }
-        (rects, dividers)
+        tab.root.layout(area, SPLIT_GAP)
+    };
+    // Each pane's card has its header above its text.
+    for (_, rect) in &mut rects {
+        rect.y += HEADER;
+        rect.height = (rect.height - HEADER).max(1.);
     }
+    (rects, dividers)
 }
 
 impl WindowView {
@@ -646,7 +645,7 @@ impl WindowView {
             tabs: Vec::new(),
             places: Vec::new(),
             active: 0,
-            area: Self::area_rect(window, sidebar),
+            area: Self::area_rect(window, sidebar, MARGIN),
             pane_rects: Vec::new(),
             dividers: Vec::new(),
             drag: None,
@@ -1092,15 +1091,21 @@ impl WindowView {
     // Geometry.
 
     /// The area panes fill, in window coordinates; matches `render`.
-    fn area_rect(window: &Window, sidebar: f32) -> Rect {
+    /// `top` is where the cards start: the window's margin, or under the
+    /// title strip.
+    fn area_rect(window: &Window, sidebar: f32, top: f32) -> Rect {
         let viewport = window.viewport_size();
-        // (The title bar is the space above the cards' tops.)
         Rect {
             x: sidebar + PADDING,
-            y: TITLEBAR_HEIGHT + CARD_PAD,
+            y: top + CARD_PAD,
             width: (f32::from(viewport.width) - sidebar - 2. * PADDING).max(1.),
-            height: (f32::from(viewport.height) - TITLEBAR_HEIGHT - CARD_PAD - PADDING).max(1.),
+            height: (f32::from(viewport.height) - top - CARD_PAD - PADDING).max(1.),
         }
+    }
+
+    /// Where the panes' cards start.
+    fn cards_top(&self) -> f32 {
+        if self.lifted() { MARGIN } else { TITLEBAR_HEIGHT }
     }
 
     /// The sidebar's width: none while folded away.
@@ -2626,6 +2631,29 @@ impl WindowView {
         crate::program_icons::image(name, ui(ink)).map(|image| gpui::img(image).size(px(size)))
     }
 
+    /// The agent's thread beside the terminal (⇧⌘J).
+    fn thread_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        Self::icon_button("show-thread", "thread", self.panel_shown())
+            .tooltip(|_, cx| cx.new(|_| Tooltip("Agent thread  ⇧⌘J".into())).into())
+            .on_click(cx.listener(|this, _, _, cx| match this.panel_shown() {
+                true => this.close_thread_panel(cx),
+                false => this.open_thread_panel(cx),
+            }))
+    }
+
+    /// The files drawer (⇧⌘E).
+    fn files_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        Self::icon_button("show-files", "drawer", false)
+            .tooltip(|_, cx| cx.new(|_| Tooltip("Files  ⇧⌘E".into())).into())
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx)))
+    }
+
+    /// Whether the panes' cards rise into the title strip: with the sidebar
+    /// shown (its top row has the buttons), over the terminal (not a view).
+    fn lifted(&self) -> bool {
+        !self.sidebar_hidden && !self.showing_view()
+    }
+
     /// A title bar's or sidebar's button: its icon, lit while `on`.
     fn icon_button(id: &'static str, name: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
         div()
@@ -4110,10 +4138,14 @@ impl WindowView {
             )
             // Activity, in place of the terminal, and back (⇧⌘A).
             .child(
+                self.thread_button(cx).absolute().top(px(5.)).right(px(58.)),
+            )
+            .child(self.files_button(cx).absolute().top(px(5.)).right(px(33.)))
+            .child(
                 Self::icon_button("toggle-activity", "activity", self.showing_activity())
                     .absolute()
                     .top(px(5.))
-                    .right(px(34.))
+                    .right(px(83.))
                     .tooltip(|_, cx| cx.new(|_| Tooltip("Activity  ⇧⌘A".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_activity(cx))),
             )
@@ -4501,13 +4533,10 @@ impl WindowView {
 
     /// The find bar, at the top right of the focused pane. Positions are
     /// relative to the terminal area's container.
-    /// A split's panes' headers, at the tops of their cards: the program's
-    /// icon, its title and folder; zoom and close on hover. A click there
-    /// focuses the pane.
+    /// The panes' headers, at the tops of their cards: the program's icon,
+    /// its title and folder; zoom and close on hover. A click there focuses
+    /// the pane (a double click is the title bar's, in its place).
     fn pane_headers(&self, origin: Point<Pixels>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        if self.pane_rects.len() < 2 {
-            return Vec::new();
-        }
         let focused = self.focused_id();
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         self.pane_rects
@@ -4554,7 +4583,12 @@ impl WindowView {
                     .gap(px(6.))
                     .text_size(px(12.))
                     .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        // In the title strip's place: a double click does what
+                        // the title bar's does.
+                        if event.click_count == 2 {
+                            window.titlebar_double_click();
+                        }
                         this.focus_pane(id, cx);
                         cx.stop_propagation();
                     }))
@@ -4881,7 +4915,7 @@ impl Render for WindowView {
         if self.reload_config {
             self.apply_config(window);
         }
-        self.area = Self::area_rect(window, self.sidebar_width());
+        self.area = Self::area_rect(window, self.sidebar_width(), self.cards_top());
         // The terminal narrows for the thread panel (also while Agents or
         // Activity is over it: its programs aren't resized back and forth).
         let full = self.area.width;
@@ -4924,7 +4958,7 @@ impl Render for WindowView {
 
         let focused_id = self.focused_id();
         let split = self.pane_rects.len() > 1;
-        let headed = split;
+        let headed = true;
         let shared = cx.global::<Shared>();
         let views: Vec<PaneView> = self
             .pane_rects
@@ -4989,7 +5023,9 @@ impl Render for WindowView {
         let focus = self.focus.clone();
         let entity = cx.entity();
         // The terminal container starts right of the sidebar, below the title bar.
-        let container = point(px(self.sidebar_width()), px(TITLEBAR_HEIGHT));
+        let lifted = self.lifted();
+        let container =
+            point(px(self.sidebar_width()), px(if lifted { 0. } else { TITLEBAR_HEIGHT }));
 
         div()
             .track_focus(&self.focus)
@@ -5181,7 +5217,9 @@ impl Render for WindowView {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .child(
+                    // Lifted, the panes' cards take its place (their headers
+                    // have the titles), and its buttons are the sidebar's.
+                    .when(!lifted, |d| d.child(
                         Self::titlebar("titlebar")
                             .relative()
                             .flex()
@@ -5197,37 +5235,13 @@ impl Render for WindowView {
                             .when(self.sidebar_hidden, |d| d.pl(px(170.)).pr(px(170.)))
                             .children(self.sidebar_hidden.then(|| self.folded_sidebar_bar(cx)))
                             // The agent's thread beside the terminal (⇧⌘J).
-                            .child(
-                                Self::icon_button("show-thread", "thread", self.panel_shown())
-                                    .absolute()
-                                    .right(px(34.))
-                                    .top(px(5.))
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| Tooltip("Agent thread  ⇧⌘J".into())).into()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        match this.panel_shown() {
-                                            true => this.close_thread_panel(cx),
-                                            false => this.open_thread_panel(cx),
-                                        }
-                                    })),
-                            )
-                            // The files drawer's way in (⌘⇧E), as the sidebar's.
-                            .child(
-                                Self::icon_button("show-files", "drawer", false)
-                                    .absolute()
-                                    .right(px(8.))
-                                    .top(px(5.))
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| Tooltip("Files  ⇧⌘E".into())).into()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx))),
-                            )
-                            // (A split's panes' headers have their titles.)
-                            .when(!headed || self.showing_view(), |d| {
+                            .child(self.thread_button(cx).absolute().right(px(34.)).top(px(5.)))
+                            .child(self.files_button(cx).absolute().right(px(8.)).top(px(5.)))
+                            // (The panes' headers have their titles.)
+                            .when(self.showing_view(), |d| {
                                 d.child(Self::one_line(title).min_w_0())
                             }),
-                    )
+                    ))
                     .when(self.showing_activity(), |d| {
                         d.child(div().flex_1().min_h_0().child(self.activity_view(cx)))
                     })

@@ -39,10 +39,10 @@ box(d, 22, 34, 170, 158)
 line(d, [(72, 40), (72, 152)])
 save("sidebar", im)
 
-# The files drawer: a column at its right.
+# The files drawer: a folder.
 im, d = canvas()
-box(d, 22, 34, 170, 158)
-line(d, [(120, 40), (120, 152)])
+line(d, [(28, 58), (28, 150), (164, 150), (164, 76), (98, 76), (82, 50), (36, 50), (28, 58)])
+line(d, [(28, 92), (164, 92)])
 save("drawer", im)
 
 # Activity: a pulse.

@@ -147,11 +147,17 @@ impl WindowView {
             QueueKind::Waiting => (WAITING, "waiting"),
             QueueKind::Reply => (REPLY, "replied"),
         };
-        // The tab's title, as the sidebar shows it, and the agent.
-        let place = match item.agent.as_deref() {
-            Some(agent) => format!("{} · {agent}", item.title),
-            None => item.title.clone(),
-        };
+        // The agent's icon (it says which), and the tab's title as the
+        // sidebar shows it.
+        let state = self.pane_state(item.pane, cx);
+        let icon = crate::program_icons::program_icon(
+            state.and_then(|s| s.agent.as_deref()).or(item.agent.as_deref()).or(Some("agent")),
+            None,
+        );
+        let ink = crate::program_icons::color(icon, crate::chrome::light()) << 8 | 0xe6;
+        let icon = crate::program_icons::image(icon, gpui::rgba(ink))
+            .map(|image| gpui::img(image).size(px(12.)).flex_none());
+        let place = item.title.clone();
         let group: SharedString = format!("queue-{}-{}-{}", key.0, key.1 as u8, key.2).into();
         let top = div()
             .flex()
@@ -159,6 +165,7 @@ impl WindowView {
             .gap(px(4.))
             .text_size(px(11.))
             .text_color(ui(0xffffff80))
+            .children(icon)
             .child(
                 div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(place),
             )
@@ -221,7 +228,7 @@ impl WindowView {
             .mx_1()
             .px(px(7.))
             .py(px(6.))
-            .rounded(px(7.))
+            .rounded(px(8.))
             .bg(ui(0xffffff0c))
             .border_l_2()
             .border_color(ui(edge))
@@ -290,7 +297,7 @@ impl WindowView {
             .mx_1()
             .px(px(7.))
             .py(px(6.))
-            .rounded(px(7.))
+            .rounded(px(8.))
             .bg(ui(0xffffff0c))
             .border_l_2()
             .border_color(ui(SOURCE))

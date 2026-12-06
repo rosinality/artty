@@ -313,7 +313,7 @@ impl WindowView {
                 .px(px(10.))
                 .py(px(4.))
                 .rounded(px(6.))
-                .when(i == search.selected, |d| d.bg(ui(0x3478f6ff)))
+                .when(i == search.selected, |d| d.bg(ui(0x8fb4ff2e)))
                 .when(i != search.selected, |d| d.hover(|d| d.bg(ui(0xffffff10))))
                 .child(
                     div()
