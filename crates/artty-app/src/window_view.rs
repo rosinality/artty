@@ -138,8 +138,9 @@ const TAB_LABEL_WIDTH: f32 = 22.;
 /// down (the lights as far in from the left: see `TRAFFIC_LIGHTS`).
 pub(crate) const TOP_ROW: f32 = 20.;
 /// Where the traffic lights go (their frame's corner, as macOS takes it),
-/// for the red one's center to be `TOP_ROW` from the top and the left.
-pub(crate) const TRAFFIC_LIGHTS: (f32, f32) = (TOP_ROW - 6.75, TOP_ROW - 5.75);
+/// for the red one's center to be `TOP_ROW` from the top and the left
+/// (measured: the frame's corner is 6.75 pt up and left of it).
+pub(crate) const TRAFFIC_LIGHTS: (f32, f32) = (TOP_ROW - 6.75, TOP_ROW - 6.75);
 /// The title strip (sidebar folded, or a view shown): its middle is the
 /// top row's.
 const TITLEBAR_HEIGHT: f32 = 2. * TOP_ROW;
