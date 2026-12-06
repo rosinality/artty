@@ -1141,8 +1141,11 @@ pub fn open_window(
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("artty".into()),
             appears_transparent: true,
-            // Where macOS itself puts them in a 32 pt titlebar.
-            traffic_light_position: Some(point(px(9.), px(9.))),
+            // In the window's top row, as far from the left as the top.
+            traffic_light_position: Some(point(
+                px(window_view::TRAFFIC_LIGHTS.0),
+                px(window_view::TRAFFIC_LIGHTS.1),
+            )),
         }),
         window_background: window_view::background_appearance(&config),
         ..Default::default()

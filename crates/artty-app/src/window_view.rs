@@ -133,7 +133,18 @@ const SIDEBAR_INSET: f32 = 0.;
 const SIDEBAR_MAX: f32 = 480.;
 /// The last column of a tab row: its ⌘N label, or the close button.
 const TAB_LABEL_WIDTH: f32 = 22.;
-const TITLEBAR_HEIGHT: f32 = 32.;
+/// The window's top row, where the traffic lights are: its buttons, the
+/// title strip's contents, and the cards' headers are centered this far
+/// down (the lights as far in from the left: see `TRAFFIC_LIGHTS`).
+pub(crate) const TOP_ROW: f32 = 20.;
+/// Where the traffic lights go (their frame's corner, as macOS takes it),
+/// for the red one's center to be `TOP_ROW` from the top and the left.
+pub(crate) const TRAFFIC_LIGHTS: (f32, f32) = (TOP_ROW - 6.75, TOP_ROW - 5.75);
+/// The title strip (sidebar folded, or a view shown): its middle is the
+/// top row's.
+const TITLEBAR_HEIGHT: f32 = 2. * TOP_ROW;
+/// A titlebar button's top, for its middle to be the top row's.
+const BUTTON_TOP: f32 = TOP_ROW - 11.;
 /// A sidebar row's line, and its sections' labels.
 const ROW_LINE: f32 = 26.;
 /// A sidebar row's program icon.
@@ -4289,7 +4300,7 @@ impl WindowView {
             .h_full()
             .flex_none()
             .relative()
-            .pt(px(34.))
+            .pt(px(TITLEBAR_HEIGHT + 2.))
             // A click elsewhere in it (another tab, say) saves a name being typed.
             .on_mouse_down(
                 MouseButton::Left,
@@ -4305,20 +4316,20 @@ impl WindowView {
                 // (Their right end lines up with the rows'.)
                 Self::icon_button("hide-sidebar", "sidebar", false)
                     .absolute()
-                    .top(px(5.))
+                    .top(px(BUTTON_TOP))
                     .right(px(SIDEBAR_INSET))
                     .tooltip(|_, cx| cx.new(|_| Tooltip("Hide Sidebar  ⌘B".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
             // Activity, in place of the terminal, and back (⇧⌘A).
             .child(
-                self.thread_button(cx).absolute().top(px(5.)).right(px(SIDEBAR_INSET + 50.)),
+                self.thread_button(cx).absolute().top(px(BUTTON_TOP)).right(px(SIDEBAR_INSET + 50.)),
             )
-            .child(self.files_button(cx).absolute().top(px(5.)).right(px(SIDEBAR_INSET + 25.)))
+            .child(self.files_button(cx).absolute().top(px(BUTTON_TOP)).right(px(SIDEBAR_INSET + 25.)))
             .child(
                 Self::icon_button("toggle-activity", "activity", self.showing_activity())
                     .absolute()
-                    .top(px(5.))
+                    .top(px(BUTTON_TOP))
                     .right(px(SIDEBAR_INSET + 75.))
                     .tooltip(|_, cx| cx.new(|_| Tooltip("Activity  ⇧⌘A".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_activity(cx))),
@@ -4328,7 +4339,7 @@ impl WindowView {
             .child(
                 Self::icon_button("toggle-sessions", "sessions", self.showing_agents())
                     .absolute()
-                    .top(px(5.))
+                    .top(px(BUTTON_TOP))
                     .right(px(SIDEBAR_INSET + 100.))
                     .tooltip(|_, cx| cx.new(|_| Tooltip("Sessions  ⇧⌘S".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_agents(cx))),
@@ -4804,8 +4815,9 @@ impl WindowView {
                     .left(px(r.x - CARD_PAD) - origin.x)
                     .top(px(r.y - CARD_PAD - HEADER) - origin.y)
                     .w(px(r.width + 2. * CARD_PAD))
-                    .h(px(HEADER + CARD_PAD / 2.))
-                    .pt(px(3.))
+                    // (Its middle MARGIN + 12 from the window's top when the
+                    // cards are there: the top row's.)
+                    .h(px(2. * (TOP_ROW - MARGIN)))
                     .px(px(10.))
                     .flex()
                     .items_center()
@@ -5464,8 +5476,8 @@ impl Render for WindowView {
                             .when(self.sidebar_hidden, |d| d.pl(px(170.)).pr(px(170.)))
                             .children(self.sidebar_hidden.then(|| self.folded_sidebar_bar(cx)))
                             // The agent's thread beside the terminal (⇧⌘J).
-                            .child(self.thread_button(cx).absolute().right(px(34.)).top(px(5.)))
-                            .child(self.files_button(cx).absolute().right(px(8.)).top(px(5.)))
+                            .child(self.thread_button(cx).absolute().right(px(34.)).top(px(BUTTON_TOP)))
+                            .child(self.files_button(cx).absolute().right(px(8.)).top(px(BUTTON_TOP)))
                             // (The panes' headers have their titles.)
                             .when(self.showing_view(), |d| {
                                 d.child(Self::one_line(title).min_w_0())
