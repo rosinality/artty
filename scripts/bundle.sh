@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build target/release/artty.app: a release build wrapped in a macOS app bundle
-# with an icon, signed ad hoc so it runs locally. With zig and cargo-zigbuild
+# with an icon, signed so it runs locally. With zig and cargo-zigbuild
 # (and Rust's x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu targets), it
 # also carries Linux builds, for the app to install on other machines.
 #
@@ -9,12 +9,21 @@
 #                                   every later build updates the installed app
 #
 #   ARTTY_BUNDLE_ID   bundle identifier (default: dev.artty.terminal)
-#   ARTTY_SIGN        signing identity (default: "-", ad hoc)
+#   ARTTY_SIGN        signing identity (default: this Mac's "Apple Development"
+#                     identity if it has one, else "-", ad hoc). A real
+#                     identity keeps the app the same app to macOS across
+#                     builds, so what it was allowed (Screen Recording, say,
+#                     which programs in its panes ask for) stays allowed; ad
+#                     hoc, each build is a new app, and asks again.
 #   ARTTY_APPS        where --install links the app (default: /Applications)
 set -eu
 cd "$(dirname "$0")/.."
 
 BUNDLE_ID="${ARTTY_BUNDLE_ID:-dev.artty.terminal}"
+if [ -z "${ARTTY_SIGN:-}" ]; then
+  ARTTY_SIGN=$(security find-identity -v -p codesigning 2>/dev/null \
+    | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Apple Development: .*/\1/p' | head -1)
+fi
 SIGN="${ARTTY_SIGN:--}"
 APPS="${ARTTY_APPS:-/Applications}"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/artty-app/Cargo.toml | head -1)
@@ -112,7 +121,12 @@ target/tools/render-icon "$NEW" dark "$NEW/Contents/Resources/AppIcon-dark.png" 
 codesign --force --sign "$SIGN" "$NEW"
 rm -rf "$APP"
 mv "$NEW" "$APP"
-echo "Built $APP ($BUNDLE_ID $VERSION${LINUX:+; for Linux on$LINUX})"
+if [ "$SIGN" = "-" ]; then
+  SIGNED="ad hoc"
+else
+  SIGNED="signed by $(codesign -dvv "$APP" 2>&1 | sed -n 's/^Authority=//p' | head -1)"
+fi
+echo "Built $APP ($BUNDLE_ID $VERSION, $SIGNED${LINUX:+; for Linux on$LINUX})"
 
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
