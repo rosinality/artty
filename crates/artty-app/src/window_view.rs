@@ -3099,11 +3099,8 @@ impl WindowView {
                                 if folded { d.border_1().border_color(ui(dot)) } else { d.bg(ui(dot)) }
                             }))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.folded_servers.remove(&server) {
-                                    this.folded_servers.insert(server);
-                                }
+                                this.toggle_server_folded(server, cx);
                                 cx.stop_propagation();
-                                cx.notify();
                             })),
                     )
                     .child(Self::one_line(name.to_uppercase()).flex_1().min_w_0())
@@ -3215,6 +3212,13 @@ impl WindowView {
                     }),
                 )
             })
+            // Nothing else to do with a click (connected, say): it folds its
+            // workspaces away, as its dot does.
+            .when(quiet.is_none() && !(server != LOCAL && (details.is_some() || away)), |d| {
+                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_server_folded(server, cx);
+                }))
+            })
             .when_some(details.filter(|_| server != LOCAL), |d, waiting| {
                 d.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
                     cx.defer(move |cx| app_state::show_login_sheet(server, waiting, cx));
@@ -3229,6 +3233,14 @@ impl WindowView {
                     }
                 }))
             })
+    }
+
+    /// Fold `server`'s workspaces away in the sidebar, or back.
+    fn toggle_server_folded(&mut self, server: ServerId, cx: &mut Context<Self>) {
+        if !self.folded_servers.remove(&server) {
+            self.folded_servers.insert(server);
+        }
+        cx.notify();
     }
 
     /// Whether the workspace at `position` comes first under its server.
