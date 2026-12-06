@@ -16,11 +16,11 @@ use artty_core::protocol::{
 use artty_core::vt::term::TermMode;
 use artty_core::{Config, FrameCursor, SavedWindow, TerminalSize, Theme};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    FontWeight, Hsla, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString, Subscription, Task,
-    UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds, actions, canvas, div, fill,
-    point, prelude::*, px, rgba, size,
+    App, BorderStyle, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
+    FocusHandle, FontWeight, Hsla, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
+    Subscription, Task, UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds, actions,
+    canvas, div, point, prelude::*, px, quad, rgba, size,
 };
 
 use crate::app_state::{self, Shared};
@@ -130,9 +130,18 @@ const SIDEBAR_MAX: f32 = 480.;
 /// The last column of a tab row: its ⌘N label, or the close button.
 const TAB_LABEL_WIDTH: f32 = 22.;
 const TITLEBAR_HEIGHT: f32 = 32.;
-const PADDING: f32 = 12.;
-/// Space between split panes; a 1px divider line is drawn in its middle.
-const SPLIT_GAP: f32 = 13.;
+/// A sidebar row's line, and its sections' labels.
+const ROW_LINE: f32 = 26.;
+pub(crate) const SECTION_TEXT: f32 = 12.;
+/// Panes are cards on the window's (darker) background: this far from its
+/// edges and each other, their text this far in from their own edges.
+const MARGIN: f32 = 6.;
+const CARD_PAD: f32 = 9.;
+const CARD_RADIUS: f32 = 10.;
+/// From a pane's text to the window's edge.
+const PADDING: f32 = MARGIN + CARD_PAD;
+/// Space between split panes' text: two cards' insides and the gap.
+const SPLIT_GAP: f32 = 2. * CARD_PAD + MARGIN;
 /// How much unfocused panes in a split fade, so the focused one stands out.
 const UNFOCUSED_FADE: f32 = 0.4;
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
@@ -1073,11 +1082,12 @@ impl WindowView {
     /// The area panes fill, in window coordinates; matches `render`.
     fn area_rect(window: &Window, sidebar: f32) -> Rect {
         let viewport = window.viewport_size();
+        // (The title bar is the space above the cards' tops.)
         Rect {
             x: sidebar + PADDING,
-            y: TITLEBAR_HEIGHT,
+            y: TITLEBAR_HEIGHT + CARD_PAD,
             width: (f32::from(viewport.width) - sidebar - 2. * PADDING).max(1.),
-            height: (f32::from(viewport.height) - TITLEBAR_HEIGHT - PADDING).max(1.),
+            height: (f32::from(viewport.height) - TITLEBAR_HEIGHT - CARD_PAD - PADDING).max(1.),
         }
     }
 
@@ -2636,8 +2646,8 @@ impl WindowView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .h(px(22.))
+                .gap(px(6.))
+                .h(px(ROW_LINE))
                 .when(self.config.sidebar_icons, |d| d.child(self.icon_cell(summary)))
                 .child(match renaming {
                     Some(renaming) => {
@@ -2692,7 +2702,7 @@ impl WindowView {
                         .hover(|d| d.bg(ui(0xffffff0c)))
                         // Under the tab's own line, indented and smaller;
                         // otherwise lines as tall as a tab's.
-                        .map(|d| if own_line { d.pl(px(if self.config.sidebar_icons { 14. } else { 8. })).text_size(px(11.5)) } else { d.h(px(22.)) })
+                        .map(|d| if own_line { d.pl(px(if self.config.sidebar_icons { 16. } else { 8. })).text_size(px(12.5)) } else { d.h(px(ROW_LINE)) })
                         .on_click(cx.listener(move |this, _, _, cx| this.focus_pane(id, cx)))
                         // Dragged onto another tab, it moves there.
                         .on_drag(
@@ -2727,15 +2737,18 @@ impl WindowView {
             .flex()
             .flex_col()
             .gap(px(1.))
-            .py(px(5.))
+            .py(px(3.))
             // Without icons, titles off the box's edge.
-            .pl(px(if self.config.sidebar_icons { 4. } else { 8. }))
-            .pr_1()
-            .rounded(px(7.))
+            .pl(px(if self.config.sidebar_icons { 6. } else { 10. }))
+            .pr(px(6.))
+            .rounded(px(8.))
+            // (An edge only when selected; there all along, so rows don't shift.)
+            .border_1()
+            .border_color(gpui::transparent_black())
             .when(selected, |d| match self.tab_color(index) {
                 // A colored workspace tints its selected tab.
-                Some(color) => d.bg(rgba(color << 8 | 0x33)),
-                None => d.bg(ui(0xffffff1c)),
+                Some(color) => d.bg(rgba(color << 8 | 0x33)).border_color(rgba(color << 8 | 0x40)),
+                None => d.bg(ui(0xffffff14)).border_color(ui(0xffffff12)),
             })
             .when(attention && !selected, |d| d.bg(ui(0xe0af6814)))
             .hover(|d| d.bg(ui(0xffffff10)))
@@ -2874,19 +2887,33 @@ impl WindowView {
         div()
             .relative()
             .when(controls, |d| d.min_w(px(TAB_LABEL_WIDTH)))
-            .map(|d| if wide { d.max_w(gpui::relative(0.45)) } else { d.max_w(px(110.)) })
+            .map(|d| if wide { d.max_w(gpui::relative(0.42)) } else { d.max_w(px(110.)) })
             .h_full()
             .flex_none()
             .flex()
             .items_center()
             .justify_end()
-            .text_size(px(11.))
+            .text_size(px(12.))
             .text_color(ui(0xffffff70))
             .when_some(detail, |d, detail| {
-                d.child(Self::one_line(detail).min_w_0().pr(px(4.)).when(controls, |d| {
-                    d.opacity(if self.command_held || closing { 0. } else { 1. })
-                        .group_hover(group.clone(), |s| s.opacity(0.))
-                }))
+                d.child(
+                    Self::one_line(detail)
+                        .min_w_0()
+                        // What an agent is doing: in a soft pill.
+                        .map(|d| match wide {
+                            true => d
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded(px(6.))
+                                .bg(ui(0xffffff0f))
+                                .text_color(ui(0xffffff99)),
+                            false => d.pr(px(4.)),
+                        })
+                        .when(controls, |d| {
+                            d.opacity(if self.command_held || closing { 0. } else { 1. })
+                                .group_hover(group.clone(), |s| s.opacity(0.))
+                        }),
+                )
             })
             .when_some(label, |d, label| {
                 d.child(
@@ -3824,10 +3851,10 @@ impl WindowView {
             .items_center()
             .px_2()
             .pb_1()
-            .text_size(px(10.5))
+            .text_size(px(SECTION_TEXT))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ui(0xffffff70))
-            .child(div().flex_1().child(if lone.is_some() { "TABS" } else { "WORKSPACES" }))
+            .text_color(ui(0xffffff66))
+            .child(div().flex_1().child(if lone.is_some() { "Tabs" } else { "Workspaces" }))
             .child(
                 button("group-by-agent", "◆", "Group by agent")
                     .text_size(px(10.))
@@ -3991,9 +4018,6 @@ impl WindowView {
             .h_full()
             .flex_none()
             .relative()
-            .bg(ui(0xffffff0a))
-            .border_r_1()
-            .border_color(ui(0xffffff12))
             .pt(px(34.))
             // A click elsewhere in it (another tab, say) saves a name being typed.
             .on_mouse_down(
@@ -4038,9 +4062,9 @@ impl WindowView {
                     .tooltip(|_, cx| cx.new(|_| Tooltip("Activity  ⇧⌘A".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_activity(cx))),
             )
-            .px(px(4.))
+            .px(px(6.))
             .pb(px(6.))
-            .text_size(px(12.5))
+            .text_size(px(13.5))
             .when_some(self.needs_you(cx), |d, section| d.child(section))
             // With Agents shown, the sidebar lists the agents instead of tabs.
             .when(self.showing_agents(), |d| d.child(self.agents_heading(cx)))
@@ -4595,6 +4619,20 @@ pub fn window_bounds(saved: &SavedWindow) -> WindowBounds {
     }
 }
 
+/// A translucent window's panes: how much of their own color they lay over
+/// the window's (themselves see-through, but less so than it).
+const CARD_DENSITY: f32 = 0.5;
+
+/// The window's color under its pane cards: the theme's background a shade
+/// deeper (darker for a dark theme, a little grayer for a light one).
+fn window_shade(background: Hsla) -> Hsla {
+    if background.l < 0.5 {
+        Hsla { l: background.l * 0.62, ..background }
+    } else {
+        Hsla { l: (background.l - 0.05).max(0.), ..background }
+    }
+}
+
 pub fn background_appearance(config: &Config) -> WindowBackgroundAppearance {
     if config.background_opacity >= 1. {
         WindowBackgroundAppearance::Opaque
@@ -4737,12 +4775,17 @@ impl Render for WindowView {
         };
         window.set_window_title(&title);
 
-        let tint =
-            Hsla { a: self.config.background_opacity.clamp(0., 1.), ..hsla(self.theme.background) };
-        // A tab typing into every pane: amber dividers, no pane dimmed.
+        // The window a shade deeper than the theme, its panes cards of the
+        // theme's own background on it (denser than it, translucent).
+        let opacity = self.config.background_opacity.clamp(0., 1.);
+        let tint = Hsla { a: opacity, ..window_shade(hsla(self.theme.background)) };
+        let card = Hsla {
+            a: if opacity >= 1. { 1. } else { CARD_DENSITY },
+            ..hsla(self.theme.background)
+        };
+        // A tab typing into every pane: amber edges, no pane dimmed.
         let broadcast = self.tabs.get(self.active).is_some_and(|t| t.broadcast);
-        let divider_color: Hsla =
-            if broadcast { ui(0xe0af68cc).into() } else { ui(0xffffff1c).into() };
+        let card_edge: Hsla = if broadcast { ui(0xe0af68cc).into() } else { ui(0xffffff14).into() };
         let metrics = self.metrics.clone();
         let marked_text = self
             .marked_text
@@ -4753,21 +4796,6 @@ impl Render for WindowView {
         // (The thread panel's box takes typing while it has the keyboard.)
         let focused_rect =
             focused_id.and_then(|id| self.rect_of(id)).filter(|_| !self.panel_typing());
-        let divider_lines: Vec<Bounds<Pixels>> = self
-            .dividers
-            .iter()
-            .map(|divider| {
-                let r = divider.rect;
-                match divider.axis {
-                    Axis::Horizontal => {
-                        bounds(Rect { x: r.x + (r.width / 2.).floor(), width: 1., ..r })
-                    },
-                    Axis::Vertical => {
-                        bounds(Rect { y: r.y + (r.height / 2.).floor(), height: 1., ..r })
-                    },
-                }
-            })
-            .collect();
         let focus = self.focus.clone();
         let entity = cx.entity();
         // The terminal container starts right of the sidebar, below the title bar.
@@ -5056,6 +5084,22 @@ impl Render for WindowView {
                                                 );
                                             }
                                             for view in &views {
+                                                let r = view.rect;
+                                                window.paint_quad(quad(
+                                                    bounds(Rect {
+                                                        x: r.x - CARD_PAD,
+                                                        y: r.y - CARD_PAD,
+                                                        width: r.width + 2. * CARD_PAD,
+                                                        height: r.height + 2. * CARD_PAD,
+                                                    }),
+                                                    px(CARD_RADIUS),
+                                                    card,
+                                                    px(1.),
+                                                    card_edge,
+                                                    BorderStyle::Solid,
+                                                ));
+                                            }
+                                            for view in &views {
                                                 let state = terminal::PaintState {
                                                     focused: view.focused && typing,
                                                     cursor_visible,
@@ -5078,9 +5122,6 @@ impl Render for WindowView {
                                                     window,
                                                     cx,
                                                 );
-                                            }
-                                            for line in &divider_lines {
-                                                window.paint_quad(fill(*line, divider_color));
                                             }
                                             if crate::profile::enabled() {
                                                 crate::profile::record(

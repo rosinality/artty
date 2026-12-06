@@ -81,10 +81,10 @@ impl WindowView {
             .gap(px(6.))
             .px_2()
             .pb_1()
-            .text_size(px(10.5))
+            .text_size(px(super::SECTION_TEXT))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ui(0xffffff70))
-            .child(div().flex_1().child("NEEDS YOU"))
+            .text_color(ui(0xffffff66))
+            .child(div().flex_1().child("Needs you"))
             .child(
                 div()
                     .px(px(6.))

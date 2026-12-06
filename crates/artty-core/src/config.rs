@@ -410,7 +410,7 @@ impl Default for Config {
             copy_on_select: false,
             list_panes: true,
             sidebar_style: SidebarStyle::List,
-            sidebar_width: 232,
+            sidebar_width: 256,
             sidebar_icons: true,
             sidebar_by_agent: false,
             sidebar_agents_first: false,
