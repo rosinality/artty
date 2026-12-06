@@ -27,6 +27,10 @@ dropped) are vendored; only the parser's std build is kept.
   and single-part OSC 99; `Term` forwards them as new `Event` variants.
   `Grid::lines_scrolled` counts lines scrolled into history so marks have
   stable line numbers. Tests: `tests/artty.rs`.
+- `ansi.rs`, `term/mod.rs`, `program_status.rs`: OSC 7501 (a program's
+  status: working, blocked, done, idle; its query answered) and OSC 7577 (the
+  Program Resume Protocol: a resume report's body, forwarded unchecked as
+  `Event::ProgramResume`; artty-core verifies it with the pane's token).
 - `term/mod.rs`: emoji after a zero-width joiner, and skin-tone modifiers, join the previous cell (grapheme clusters take one emoji's width, as in Ghostty and kitty). Test: `tests/artty.rs`.
 - `ansi.rs`: `CursorShape` is serializable (screen snapshots sent from the artty server).
 - `term/mod.rs`: fixes, each with a test in `tests/artty.rs`:
