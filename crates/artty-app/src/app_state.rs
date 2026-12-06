@@ -414,18 +414,18 @@ fn connect_and_open(spec: PaneSpec, cx: &mut App) {
         return cx.quit();
     }
     let detached = query(Query::DetachedWindows, cx);
+    let all = query(Query::AllWindows, cx);
     cx.spawn(async move |cx| {
-        let windows = match detached.await {
+        let windows = |reply| match reply {
             Ok(Reply::Windows(windows)) => windows,
             _ => Vec::new(),
         };
+        let (detached, all) = (windows(detached.await), windows(all.await));
         let _ = cx.update(|cx| {
             cx.global_mut::<Shared>().reconnecting = false;
-            if windows.is_empty() {
-                open_window(None, None, spec, cx);
-            }
-            for window in windows {
-                open_window(Some(window.window), window.bounds, PaneSpec::default(), cx);
+            for (window, bounds, share) in startup_windows(detached, all, &spec) {
+                let spec = if window.is_none() { spec.clone() } else { PaneSpec::default() };
+                open_window(window, bounds, spec, share, cx);
             }
             // Other servers: connect, or (after this Mac's reconnected)
             // show them again.
@@ -824,7 +824,7 @@ fn handle(server: ServerId, message: ServerMessage, cx: &mut App) {
         ServerMessage::App(command) => match command {
             AppCommand::Activate { window } => activate(window, cx),
             AppCommand::OpenWindow { window } => {
-                open_window(Some(window), None, PaneSpec::default(), cx)
+                open_window(Some(window), None, PaneSpec::default(), false, cx)
             },
             AppCommand::OpenSettings => open_settings(cx),
             AppCommand::ShowActivity { window } => {
@@ -1098,11 +1098,31 @@ pub fn other_windows(except: Option<WindowId>, cx: &App) -> Vec<(WindowId, Strin
     windows
 }
 
-/// Open a window attached to the server's `window` (or a new one).
+/// The windows to show as the app starts (or reconnects): those no app
+/// shows; with none, those other apps show, shared (an older copy of this
+/// app still running, as after a rebuild launched beside it), rather than a
+/// new one; a new one only with none at all, or to run a command.
+fn startup_windows(
+    detached: Vec<artty_core::protocol::WindowSummary>,
+    all: Vec<artty_core::protocol::WindowSummary>,
+    spec: &PaneSpec,
+) -> Vec<(Option<WindowId>, Option<SavedWindow>, bool)> {
+    if !detached.is_empty() {
+        return detached.into_iter().map(|w| (Some(w.window), w.bounds, false)).collect();
+    }
+    if all.is_empty() || spec.command.is_some() {
+        return vec![(None, None, false)];
+    }
+    all.into_iter().map(|w| (Some(w.window), w.bounds, true)).collect()
+}
+
+/// Open a window attached to the server's `window` (or a new one); with
+/// `share`, one another app shows too.
 pub fn open_window(
     window: Option<WindowId>,
     bounds: Option<SavedWindow>,
     spec: PaneSpec,
+    share: bool,
     cx: &mut App,
 ) {
     let (config, config_error) = Config::load();
@@ -1134,7 +1154,7 @@ pub fn open_window(
         Ok(handle) => {
             if let Ok(entity) = handle.entity(cx) {
                 let server = window.map_or(LOCAL, ids::server_of);
-                attach(server, &entity, window, spec, bounds, false, cx);
+                attach(server, &entity, window, spec, bounds, share, cx);
             }
         },
         Err(err) => log::error!("opening a window: {err}"),
@@ -2151,7 +2171,7 @@ pub fn reopen_closed_windows(cx: &mut App) {
         if let Ok(Reply::Windows(windows)) = detached.await {
             let _ = cx.update(|cx| {
                 for window in windows {
-                    open_window(Some(window.window), window.bounds, PaneSpec::default(), cx);
+                    open_window(Some(window.window), window.bounds, PaneSpec::default(), false, cx);
                 }
             });
         }
@@ -2161,7 +2181,7 @@ pub fn reopen_closed_windows(cx: &mut App) {
 
 /// A new window, starting in the current directory.
 pub fn new_window(cx: &mut App) {
-    open_window(None, None, PaneSpec::default(), cx);
+    open_window(None, None, PaneSpec::default(), false, cx);
 }
 
 /// Quit the app and end every session (⌘Q leaves them running).
@@ -2260,6 +2280,33 @@ pub fn restart(cx: &mut App) {
 mod tests {
     use super::*;
     use artty_core::protocol::{Existing, Listing, UploadError, UploadTo};
+
+    #[test]
+    fn starting_shows_the_windows_there_are() {
+        let summary = |window: WindowId, apps| artty_core::protocol::WindowSummary {
+            window,
+            tabs: 1,
+            bounds: None,
+            apps,
+            titles: Vec::new(),
+        };
+        let shell = PaneSpec::default();
+        // Windows no app shows: those.
+        let windows =
+            startup_windows(vec![summary(2, 0)], vec![summary(1, 1), summary(2, 0)], &shell);
+        assert_eq!(windows, vec![(Some(2), None, false)]);
+        // Only ones another app shows (an older copy, still running): those,
+        // shared, not a new one.
+        let windows = startup_windows(Vec::new(), vec![summary(1, 1)], &shell);
+        assert_eq!(windows, vec![(Some(1), None, true)]);
+        // None at all, or a command to run: a new one.
+        assert_eq!(startup_windows(Vec::new(), Vec::new(), &shell), vec![(None, None, false)]);
+        let command = PaneSpec { command: Some(vec!["htop".into()]), ..PaneSpec::default() };
+        assert_eq!(
+            startup_windows(Vec::new(), vec![summary(1, 1)], &command),
+            vec![(None, None, false)]
+        );
+    }
 
     /// A scratch server's directory. Dropped (a failing test's too, as it
     /// unwinds), it stops the server there, through that server's own
