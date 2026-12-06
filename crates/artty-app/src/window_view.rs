@@ -4777,7 +4777,7 @@ impl WindowView {
     /// The find bar, at the top right of the focused pane. Positions are
     /// relative to the terminal area's container.
     /// The panes' headers, at the tops of their cards: the program's icon,
-    /// its title and folder; zoom and close on hover. A click there focuses
+    /// its title and folder; split, zoom and close on hover. A click there focuses
     /// the pane (a double click is the title bar's, in its place).
     fn pane_headers(&self, origin: Point<Pixels>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let focused = self.focused_id();
@@ -4860,8 +4860,26 @@ impl WindowView {
                         Self::one_line(folder).flex_shrink().min_w_0().text_color(ui(0xffffff55))
                             .whitespace_nowrap()
                     }))
-                    // (Zoom and close at the right end.)
+                    // (Split, zoom and close at the right end.)
                     .child(div().flex_1())
+                    .child(
+                        button("pane-split-right", "", "Split Right  ⌘D")
+                            .children(Self::ui_icon("split-right", 0xffffffa0, 13.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_pane(id, cx);
+                                this.split(Some(id), Axis::Horizontal, cx);
+                                cx.stop_propagation();
+                            })),
+                    )
+                    .child(
+                        button("pane-split-down", "", "Split Down  ⇧⌘D")
+                            .children(Self::ui_icon("split-down", 0xffffffa0, 13.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_pane(id, cx);
+                                this.split(Some(id), Axis::Vertical, cx);
+                                cx.stop_propagation();
+                            })),
+                    )
                     .child(button("pane-zoom", "⤢", "Zoom Pane  ⇧⌘↩").on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.focus_pane(id, cx);

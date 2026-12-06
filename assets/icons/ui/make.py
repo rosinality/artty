@@ -82,4 +82,15 @@ line(d, [(56, 30), (148, 30)])
 d.arc((128, 30, 168, 70), 270, 360, fill=255, width=W)
 line(d, [(168, 50), (168, 130)])
 save("sessions", im)
+# Split right: a pane with a line down its middle.
+im, d = canvas()
+box(d, 26, 38, 166, 154, 24)
+line(d, [(96, 42), (96, 150)])
+save("split-right", im)
+
+# Split down: a pane with a line across its middle.
+im, d = canvas()
+box(d, 26, 38, 166, 154, 24)
+line(d, [(30, 96), (162, 96)])
+save("split-down", im)
 print("icons in", OUT)
