@@ -303,3 +303,48 @@ fn stop(dir: &std::path::Path) {
         .output();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_key_wakes_a_sleeping_pane_and_goes_no_further() {
+    use artty_core::control::{Request, Response};
+    let Some((link, scratch)) = scratch() else { return };
+    let (client, events) = Client::start(link, "test").unwrap();
+    let _ = new_window(&client, &events);
+    // A program that says how to resume it (tests/fake_resumable.py),
+    // logging each start and every key it gets.
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../artty-app/tests/fake_resumable.py");
+    let log = scratch.0.join("resumable.log");
+    let new = serde_json::json!({
+        "cmd": "new", "cwd": null, "title": null, "focus": true,
+        "command": ["python3", fake, log.display().to_string()],
+    });
+    let Ok(Response::Tab { id: pane }) = client.control(&serde_json::from_value(new).unwrap())
+    else {
+        panic!("no tab")
+    };
+    let log_has = |what: &str, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if text.matches(what).count() >= count {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "not in time: {what} x{count} in {text:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    log_has("started", 1);
+    // (Said how: once the screen says so.)
+    std::thread::sleep(Duration::from_millis(500));
+    let slept = client.control(&Request::Sleep { tab: Some(pane) });
+    assert!(matches!(slept, Ok(Response::Ok)), "{slept:?}");
+    std::thread::sleep(Duration::from_millis(500));
+    // A key typed into it, as in the app: it wakes, and the key isn't
+    // given to what wakes in it.
+    client.input(pane, b"x".to_vec()).unwrap();
+    log_has("started", 2);
+    std::thread::sleep(Duration::from_millis(500));
+    client.input(pane, b"y".to_vec()).unwrap();
+    let text = log_has("got b'y'", 1);
+    assert!(!text.contains("got b'x'"), "{text}");
+}

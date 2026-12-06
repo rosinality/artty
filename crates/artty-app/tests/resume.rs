@@ -151,7 +151,10 @@ fn resumed_in(shell: &str) {
     let out = scratch.artty(&["new", "--background"]);
     let pane = stdout(&out);
     std::thread::sleep(Duration::from_secs(1));
-    let line = format!("python3 {RESUMABLE} {} in-shell", log.display());
+    // What it says to resume it with doesn't say again (as a program
+    // that reports once might not): the command it was brought back with
+    // stands for it till it ends.
+    let line = format!("python3 {RESUMABLE} {} in-shell then-quiet", log.display());
     let out = scratch.artty(&["send", "--tab", &pane, &line]);
     assert!(out.status.success(), "{}", stderr(&out));
     wait_for("it to start", || screen(&scratch, &pane).contains("ready (token)"));
@@ -162,29 +165,38 @@ fn resumed_in(shell: &str) {
     let out = scratch.artty(&["wake", &pane]);
     assert!(out.status.success(), "{}", stderr(&out));
     wait_for(&format!("it to be resumed in {shell}"), || starts(&log).len() == 2);
-    assert_eq!(starts(&log)[1].0, "resumed");
-    // Under the shell, which is there once it ends.
+    assert_eq!(starts(&log)[1].0, "resumed quiet");
     let pid = starts(&log)[1].1;
-    let parent = std::process::Command::new("ps")
-        .args(["-o", "comm=", "-p"])
-        .arg(
-            String::from_utf8(
-                std::process::Command::new("ps")
-                    .args(["-o", "ppid=", "-p", &pid.to_string()])
-                    .output()
-                    .unwrap()
-                    .stdout,
-            )
-            .unwrap()
-            .trim(),
-        )
-        .output()
-        .unwrap();
-    let parent = String::from_utf8_lossy(&parent.stdout).trim().to_owned();
+    // In the foreground: it set the terminal raw and said so (a job in
+    // the background is stopped doing that), and takes keys.
+    wait_for(&format!("it to be ready in {shell}"), || {
+        let screen = screen(&scratch, &pane);
+        screen.rsplit_once("woken").is_some_and(|(_, after)| after.contains("ready ("))
+    });
+    let ps = |what: &str, pid: i32| {
+        let out = std::process::Command::new("ps")
+            .args(["-o", what, "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    assert!(ps("stat=", pid).contains('+'), "{shell}: not in the foreground: {}", ps("stat=", pid));
+    // Under the shell.
+    let parent = ps("comm=", ps("ppid=", pid).parse().unwrap());
     let name = Path::new(shell).file_name().unwrap().to_str().unwrap();
     // (bash is started as `sh`, for its integration.)
     let name = if name == "bash" { "sh" } else { name };
     assert!(parent.ends_with(name), "{shell}: its parent is {parent:?}");
+    // It quits, back to the shell (the tab stays), and with it goes the
+    // command it was brought back with: nothing to sleep with now.
+    scratch.artty(&["send", "--tab", &pane, "--keys", "q"]);
+    wait_for("it to quit", || !running(pid));
+    let log_text = std::fs::read_to_string(&log).unwrap();
+    assert!(log_text.contains(&format!("got b'q' pid={pid}")), "{log_text}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_ne!(status(&scratch, &pane), "", "{shell}: the tab closed");
+    let out = scratch.artty(&["sleep", &pane]);
+    assert!(stderr(&out).contains("said how"), "{shell}: {}", stderr(&out));
 }
 
 #[test]
@@ -223,12 +235,14 @@ fn an_agent_sleeps_and_wakes_into_its_conversation() {
     let out = scratch.artty(&["sleep", &pane]);
     assert!(out.status.success(), "{}", stderr(&out));
     wait_for("it to sleep", || status(&scratch, &pane) == "asleep");
-    let out = scratch.artty(&["ask", "--tab", &pane, "--timeout", "5", "hi"]);
-    assert!(stderr(&out).contains("asleep"), "{}", stderr(&out));
-    let out = scratch.artty(&["wake", &pane]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "again"]);
+    // An ask wakes it, and waits for it.
+    let out = scratch.artty(&["ask", "--tab", &pane, "--timeout", "30", "again"]);
     assert!(stdout(&out).contains("echo: again"), "{}", stderr(&out));
+    // Sleep and an ask at once: the same.
+    let out = scratch.artty(&["sleep", &pane]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = scratch.artty(&["ask", "--tab", &pane, "--timeout", "30", "at once"]);
+    assert!(stdout(&out).contains("echo: at once"), "{}", stderr(&out));
 }
 
 #[test]
@@ -267,4 +281,33 @@ fn a_hand_over_keeps_tokens_and_sleep() {
     wait_for("both to be resumed", || {
         starts(&log).iter().filter(|(w, _)| w == "resumed").count() == 2
     });
+}
+
+#[test]
+fn woken_at_once_it_still_comes_back() {
+    // Woken while its programs are still ending (their end is told twice):
+    // the tab stays, and the program's brought back once.
+    let scratch = Scratch::new();
+    let log = scratch.dir.join("log");
+    let log_arg = log.display().to_string();
+    let out =
+        scratch.artty(&["new", "--background", "--", "python3", RESUMABLE, &log_arg, "slow-exit"]);
+    let pane = stdout(&out);
+    wait_for("it to say how", || screen(&scratch, &pane).contains("ready (token)"));
+    for round in 2..5 {
+        let out = scratch.artty(&["sleep", &pane]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let out = scratch.artty(&["wake", &pane]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        wait_for("it to be resumed", || starts(&log).len() == round);
+        wait_for("it to say how again", || {
+            let screen = screen(&scratch, &pane);
+            screen.rsplit_once("woken").is_some_and(|(_, after)| after.contains("ready (token)"))
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let now = status(&scratch, &pane);
+        assert!(!now.is_empty() && now != "asleep", "round {round}: {now:?}");
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(starts(&log).len(), 4);
 }

@@ -88,6 +88,9 @@ pub struct SessionOptions {
     pub initial_output: Option<Vec<u8>>,
     /// Cursor shape when the program doesn't choose one.
     pub cursor_shape: artty_vt::ansi::CursorShape,
+    /// The id its events are sent under, if not its own: a pane's later
+    /// session (woken from sleep), told apart from its earlier one's.
+    pub events: Option<SessionId>,
 }
 
 /// Something the UI should react to, produced by [`Session::handle`].
@@ -145,6 +148,8 @@ impl EventListener for EventProxy {
 
 pub struct Session {
     id: SessionId,
+    /// What its events are sent under (its id, unless told otherwise).
+    events: SessionId,
     term: Arc<FairMutex<Term<EventProxy>>>,
     pty: EventLoopSender,
     probe: Option<ProcessProbe>,
@@ -169,7 +174,8 @@ impl Session {
         theme: Arc<Theme>,
         sink: Arc<dyn Fn(SessionId, Event) + Send + Sync>,
     ) -> io::Result<Self> {
-        let proxy = EventProxy { id, pty: Arc::new(OnceLock::new()), sink };
+        let events = options.events.unwrap_or(id);
+        let proxy = EventProxy { id: events, pty: Arc::new(OnceLock::new()), sink };
         let (term, term_config) = new_term(&options, size, proxy.clone());
 
         let mut env = HashMap::from([
@@ -198,6 +204,7 @@ impl Session {
 
         Ok(Self {
             id,
+            events,
             term,
             pty: sender,
             probe,
@@ -239,6 +246,7 @@ impl Session {
         event_loop.spawn();
         let session = Self {
             id,
+            events: id,
             term,
             pty: sender,
             probe: None,
@@ -329,6 +337,7 @@ impl Session {
         }
         Ok(Self {
             id,
+            events: id,
             term,
             pty: sender,
             probe,
@@ -613,14 +622,13 @@ impl Session {
         groups.push(pid);
         groups.sort_unstable();
         groups.dedup();
+        // (macOS's `login` ignores SIGHUP, but ends with the shell it waits
+        // for. Not `hang_up`'s kill of a first process with no children:
+        // that one may be the program, which a hangup lets save.)
         let signal = if force { libc::SIGKILL } else { libc::SIGHUP };
         for group in groups {
             // SAFETY: plain syscall, on the pane's own groups.
             unsafe { libc::killpg(group, signal) };
-        }
-        if !force {
-            // (macOS's `login` ignores SIGHUP: see `hang_up`.)
-            hang_up(pid);
         }
     }
 
@@ -637,6 +645,11 @@ impl Session {
         let mut term = self.term.lock();
         artty_vt::ansi::Processor::<artty_vt::ansi::StdSyncHandler>::new()
             .advance(&mut *term, text);
+    }
+
+    /// The id its events are sent under.
+    pub fn events(&self) -> SessionId {
+        self.events
     }
 
     /// The shell's process id.

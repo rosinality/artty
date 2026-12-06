@@ -478,6 +478,12 @@ impl Asks {
         self.turns.get(&pane).filter(|(turn, _)| *turn == Turn::Open).map(|(_, at)| *at)
     }
 
+    /// The pane was woken from sleep: its agent starts anew (one whose
+    /// session ended before isn't taken for gone).
+    pub fn woke(&mut self, pane: PaneId) {
+        self.turns.remove(&pane);
+    }
+
     /// Someone typed in `pane`.
     pub fn typed(&mut self, pane: PaneId, now: Instant) {
         self.typed.insert(pane, now);

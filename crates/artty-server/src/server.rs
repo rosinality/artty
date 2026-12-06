@@ -441,6 +441,9 @@ pub(crate) struct Server {
     adopted: Vec<PaneId>,
     /// Panes a previous build handed over, until their layout places them.
     handed: HashMap<PaneId, (HandedPane, Option<artty_core::vt::term::TermSnapshot>)>,
+    /// Panes whose session sends its events under another id (woken
+    /// ones'): that id, and the pane.
+    events_of: HashMap<u64, PaneId>,
     /// Tabs closed lately, newest last, for reopening.
     closed: Vec<ClosedTab>,
     /// Each app's size for each pane it shows (see [`Window::driver`]).
@@ -750,6 +753,7 @@ impl Server {
             listener_fd,
             handover_to: None,
             handed: HashMap::new(),
+            events_of: HashMap::new(),
             adopted: Vec::new(),
             closed: Vec::new(),
             status,
@@ -965,7 +969,8 @@ impl Server {
     /// how, OSC 7577, or its agent's conversation is known), and that's
     /// idle: no agent at work or waiting, no command running, no ask.
     fn sleep_pane(&mut self, id: PaneId) -> Result<(), String> {
-        let busy = self.asks.running_in(id).is_some() || self.runs.iter().any(|r| r.pane == id);
+        let busy =
+            !self.asks.pending_ids(Some(id)).is_empty() || self.runs.iter().any(|r| r.pane == id);
         let pane = self.panes.get(&id).ok_or("the pane closed")?;
         if pane.asleep.is_some() {
             return Ok(());
@@ -1033,6 +1038,8 @@ impl Server {
             .and_then(|(workspace, _)| Some(self.workspaces.get(&workspace)?.defaults.clone()))
             .unwrap_or_default();
         log::info!("pane {id}: woken");
+        // Its agent starts anew: how its last turn went is no matter.
+        self.asks.woke(id);
         self.reopen_pane(saved, &defaults, Some(id)).ok_or("it couldn't be started again")?;
         self.mark_dirty(id);
         self.save();
@@ -1062,7 +1069,8 @@ impl Server {
         }
     }
 
-    /// Text for a pane asleep: what to do instead.
+    /// Text for a pane asleep, for what's typed into it (an ask wakes it):
+    /// what to do instead.
     fn asleep_error(&self, id: PaneId) -> Option<String> {
         self.panes.get(&id)?.asleep.as_ref()?;
         Some(format!("tab {id} is asleep: wake it first (artty wake {id})"))
@@ -1098,6 +1106,15 @@ impl Server {
         let id = into.unwrap_or_else(|| {
             self.next_pane += 1;
             self.next_pane - 1
+        });
+        // In place of an earlier session: its events under an id of their
+        // own, so the earlier one's last (its end) aren't taken for its.
+        let events = into.map(|id| {
+            let events = self.next_pane;
+            self.next_pane += 1;
+            self.events_of.retain(|_, p| *p != id);
+            self.events_of.insert(events, id);
+            events
         });
         let explicit = spec.command.clone().filter(|c| !c.is_empty());
         let mut command =
@@ -1180,6 +1197,7 @@ impl Server {
             scrollback: Some(self.config.scrollback),
             initial_output,
             cursor_shape: self.cursor.shape(),
+            events,
         };
         let session = Session::spawn(id, options, size, self.theme.clone(), self.sink.clone())
             .map_err(|err| format!("failed to start: {err}"))?;
@@ -1421,6 +1439,7 @@ impl Server {
     /// its last tab, and its window with its last workspace.
     fn close_pane(&mut self, pane: PaneId) {
         self.panes.remove(&pane);
+        self.events_of.retain(|_, p| *p != pane);
         self.fail_runs(pane, "the pane closed");
         let Some((workspace, tab)) = self.place_of(pane) else { return };
         let tab_state = &mut self.workspaces.get_mut(&workspace).unwrap().tabs[tab];
@@ -1447,6 +1466,7 @@ impl Server {
     fn end_panes(&mut self, panes: Vec<PaneId>) {
         for pane in panes {
             self.panes.remove(&pane);
+            self.events_of.retain(|_, p| *p != pane);
             self.fail_runs(pane, "the pane closed");
         }
     }
@@ -2032,12 +2052,19 @@ impl Server {
     }
 
     /// A pane's events, merged while they waited.
-    pub(crate) fn handle_pane(&mut self, id: PaneId, events: PaneEvents) {
+    pub(crate) fn handle_pane(&mut self, id: u64, events: PaneEvents) {
+        let pane = self.events_of.get(&id).copied().unwrap_or(id);
         if events.dropped > 0 {
-            log::warn!("pane {id}: dropped {} events sent faster than handled", events.dropped);
+            log::warn!("pane {pane}: dropped {} events sent faster than handled", events.dropped);
         }
         for event in events.into_events() {
-            self.handle_event(id, event);
+            // A session since replaced (a woken pane's earlier one, telling
+            // of its end, maybe woken by the first of these): not the
+            // pane's any more.
+            if self.panes.get(&pane).is_some_and(|p| p.session.events() != id) {
+                return;
+            }
+            self.handle_event(pane, event);
         }
     }
 
@@ -3624,9 +3651,6 @@ impl Server {
             };
             artty_core::control::AskFrom { pane: id, title: pane.title(), agent }
         });
-        if let Some(asleep) = self.asleep_error(tab) {
-            return Err(asleep);
-        }
         let pane = self.panes.get(&tab).ok_or(format!("no pane {tab}"))?;
         let text = text.trim_end_matches(['\r', '\n']).to_owned();
         if text.trim().is_empty() {
@@ -3641,8 +3665,13 @@ impl Server {
         // An agent, or a pane just opened (its program not yet seen: maybe
         // one starting). Nothing's typed until it's an agent.
         let starting = pane.process.foreground.is_none();
-        if !matches!(pane.status, Status::Agent { .. }) && !starting {
+        // Asleep: woken for it (its agent starts again; the ask waits).
+        let asleep = pane.asleep.is_some();
+        if !matches!(pane.status, Status::Agent { .. }) && !starting && !asleep {
             return Err(format!("no agent is running in pane {tab}"));
+        }
+        if asleep {
+            self.wake_pane(tab)?;
         }
         let now = Instant::now();
         let id = self.asks.add_from(tab, text, from, now);
