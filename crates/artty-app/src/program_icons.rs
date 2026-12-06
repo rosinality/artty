@@ -1,0 +1,99 @@
+//! Icons for what runs in a pane (`assets/icons/programs`): brush glyphs
+//! kept as alpha masks, tinted in the ink color they're drawn in.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui::{RenderImage, Rgba};
+
+macro_rules! masks {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_bytes!(concat!("../../../assets/icons/programs/", $name, ".png")))),*]
+    };
+}
+
+const MASKS: &[(&str, &[u8])] = masks![
+    "shell", "claude", "codex", "gemini", "agent", "git", "editor", "node", "python", "remote",
+    "build", "program",
+];
+
+/// The icon for a pane: its agent's, else its foreground program's.
+pub fn program_icon(agent: Option<&str>, process: Option<&str>) -> &'static str {
+    if let Some(agent) = agent {
+        return match agent {
+            "claude" | "claude-acp" => "claude",
+            "codex" => "codex",
+            "gemini" | "agy" => "gemini",
+            _ => "agent",
+        };
+    }
+    let Some(process) = process else { return "shell" };
+    // `python3.12`, `-fish` (a login shell), `/usr/bin/git`.
+    let name = process.rsplit('/').next().unwrap_or(process).trim_start_matches('-');
+    match name {
+        "fish" | "zsh" | "bash" | "sh" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "elvish"
+        | "xonsh" | "login" => "shell",
+        "git" | "lazygit" | "tig" | "gitui" | "jj" | "lazyjj" | "gh" => "git",
+        "vim" | "nvim" | "vi" | "hx" | "helix" | "emacs" | "nano" | "micro" | "kak" => "editor",
+        "node" | "npm" | "npx" | "pnpm" | "yarn" | "bun" | "deno" | "vite" | "tsx" => "node",
+        "uv" | "ipython" | "pip" | "pip3" | "pytest" | "jupyter" => "python",
+        name if name.starts_with("python") => "python",
+        "ssh" | "mosh" | "mosh-client" | "autossh" | "et" => "remote",
+        "cargo" | "make" | "cmake" | "ninja" | "go" | "rustc" | "gcc" | "clang" | "bazel"
+        | "gradle" | "mvn" | "swift" | "xcodebuild" | "just" => "build",
+        _ => "program",
+    }
+}
+
+thread_local! {
+    static TINTED: RefCell<HashMap<(&'static str, u32), Arc<RenderImage>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// `name`'s glyph in `ink` (decoded and tinted once for each color).
+pub fn image(name: &'static str, ink: Rgba) -> Option<Arc<RenderImage>> {
+    let key = (name, u32::from(ink));
+    TINTED.with(|cache| {
+        if let Some(image) = cache.borrow().get(&key) {
+            return Some(image.clone());
+        }
+        let (_, bytes) = MASKS.iter().find(|(n, _)| *n == name)?;
+        let mask = ::image::load_from_memory(bytes).ok()?.into_luma8();
+        let [r, g, b] = [ink.r, ink.g, ink.b].map(|c| (c * 255.).round() as u8);
+        // BGRA, as GPUI draws.
+        let pixels = ::image::RgbaImage::from_fn(mask.width(), mask.height(), |x, y| {
+            let alpha = mask.get_pixel(x, y).0[0] as f32 * ink.a;
+            ::image::Rgba([b, g, r, alpha.round() as u8])
+        });
+        let image = Arc::new(RenderImage::new(vec![::image::Frame::new(pixels)]));
+        cache.borrow_mut().insert(key, image.clone());
+        Some(image)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panes_get_their_programs_icons() {
+        assert_eq!(program_icon(Some("claude"), Some("node")), "claude");
+        assert_eq!(program_icon(Some("agy"), None), "gemini");
+        assert_eq!(program_icon(Some("aider"), None), "agent");
+        assert_eq!(program_icon(None, Some("-fish")), "shell");
+        assert_eq!(program_icon(None, Some("/usr/bin/git")), "git");
+        assert_eq!(program_icon(None, Some("python3.12")), "python");
+        assert_eq!(program_icon(None, Some("nvim")), "editor");
+        assert_eq!(program_icon(None, Some("htop")), "program");
+        assert_eq!(program_icon(None, None), "shell");
+    }
+
+    #[test]
+    fn every_icon_decodes() {
+        for (name, _) in MASKS {
+            let image = image(name, gpui::rgba(0xffffffcc)).unwrap();
+            assert_eq!(image.size(0).width.0, 48, "{name}");
+        }
+    }
+}

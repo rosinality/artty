@@ -132,6 +132,10 @@ const TAB_LABEL_WIDTH: f32 = 22.;
 const TITLEBAR_HEIGHT: f32 = 32.;
 /// A sidebar row's line, and its sections' labels.
 const ROW_LINE: f32 = 26.;
+/// A sidebar row's program icon.
+const ICON: f32 = 16.;
+/// A split pane's header, at the top of its card.
+const HEADER: f32 = 22.;
 pub(crate) const SECTION_TEXT: f32 = 12.;
 /// Panes are cards on the window's (darker) background: this far from its
 /// edges and each other, their text this far in from their own edges.
@@ -543,7 +547,15 @@ fn layout_of(tab: &TabLayout, area: Rect) -> (Vec<(PaneId, Rect)>, Vec<Divider>)
     if tab.zoomed {
         (vec![(tab.focused, area)], Vec::new())
     } else {
-        tab.root.layout(area, SPLIT_GAP)
+        let (mut rects, dividers) = tab.root.layout(area, SPLIT_GAP);
+        // Split: each pane's card has its header above its text.
+        if rects.len() > 1 {
+            for (_, rect) in &mut rects {
+                rect.y += HEADER;
+                rect.height = (rect.height - HEADER).max(1.);
+            }
+        }
+        (rects, dividers)
     }
 }
 
@@ -2526,8 +2538,51 @@ impl WindowView {
 
     // Sidebar.
 
+    /// A pane's program icon, its state a badge on its corner (a working
+    /// one's pulsing).
     fn icon_cell(&self, state: Option<&PaneState>) -> gpui::Div {
-        self.icon(state.map_or("", |s| s.icon.as_str()))
+        let name = crate::program_icons::program_icon(
+            state.and_then(|s| s.agent.as_deref()),
+            state.and_then(|s| s.info.process.as_deref()),
+        );
+        let badge: Option<u32> = match state.map_or("", |s| s.icon.as_str()) {
+            "busy" => Some(0x8fb4ff00),
+            "waiting" | "attention" => Some(0xe0af6800),
+            "done" => Some(0x9ece6a00),
+            "failed" => Some(0xf7768e00),
+            _ => None,
+        };
+        let busy = state.is_some_and(|s| s.icon == "busy");
+        let pulse = {
+            let phase = self.spinner_frame as f32 / SPINNER.len() as f32 * std::f32::consts::TAU;
+            0.55 + 0.45 * phase.sin().abs()
+        };
+        let ink: gpui::Rgba = ui(0xffffffb8);
+        div()
+            .relative()
+            .size(px(ICON))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .children(
+                crate::program_icons::image(name, ink)
+                    .map(|image| gpui::img(image).size(px(ICON - 2.))),
+            )
+            .when_some(badge, |d, color| {
+                let alpha = if busy { (pulse * 255.) as u32 } else { 0xff };
+                d.child(
+                    div()
+                        .absolute()
+                        .right(px(-2.))
+                        .bottom(px(-2.))
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(ui(color | alpha))
+                        .border_1()
+                        .border_color(window_shade(hsla(self.theme.background))),
+                )
+            })
     }
 
     /// A status icon: `busy`, `waiting`, `attention`, `done`, `failed`.
@@ -2646,7 +2701,7 @@ impl WindowView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(8.))
                 .h(px(ROW_LINE))
                 .when(self.config.sidebar_icons, |d| d.child(self.icon_cell(summary)))
                 .child(match renaming {
@@ -4446,6 +4501,106 @@ impl WindowView {
 
     /// The find bar, at the top right of the focused pane. Positions are
     /// relative to the terminal area's container.
+    /// A split's panes' headers, at the tops of their cards: the program's
+    /// icon, its title and folder; zoom and close on hover. A click there
+    /// focuses the pane.
+    fn pane_headers(&self, origin: Point<Pixels>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        if self.pane_rects.len() < 2 {
+            return Vec::new();
+        }
+        let focused = self.focused_id();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        self.pane_rects
+            .iter()
+            .map(|&(id, r)| {
+                let state = self.pane_state(id, cx);
+                let title = state.map_or_else(|| "shell".to_owned(), |s| s.info.title.clone());
+                let folder = state.and_then(|s| s.info.cwd.as_ref()).map(|cwd| {
+                    match home.as_ref().and_then(|home| cwd.strip_prefix(home).ok()) {
+                        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+                        Some(rest) => format!("~/{}", rest.display()),
+                        None => cwd.display().to_string(),
+                    }
+                });
+                let icon = crate::program_icons::program_icon(
+                    state.and_then(|s| s.agent.as_deref()),
+                    state.and_then(|s| s.info.process.as_deref()),
+                );
+                let is_focused = focused == Some(id);
+                let group: SharedString = format!("pane-header-{id}").into();
+                let button = |name: &'static str, label: &'static str, tip: &'static str| {
+                    div()
+                        .id((name, id as usize))
+                        .opacity(0.)
+                        .group_hover(group.clone(), |s| s.opacity(1.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.))
+                        .rounded(px(4.))
+                        .text_color(ui(0xffffff90))
+                        .hover(|d| d.bg(ui(0xffffff14)).text_color(ui(0xffffffee)))
+                        .child(label)
+                        .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
+                };
+                div()
+                    .id(("pane-header", id as usize))
+                    .group(group.clone())
+                    .absolute()
+                    .left(px(r.x - CARD_PAD) - origin.x)
+                    .top(px(r.y - CARD_PAD - HEADER) - origin.y)
+                    .w(px(r.width + 2. * CARD_PAD))
+                    .h(px(HEADER + CARD_PAD / 2.))
+                    .pt(px(3.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.focus_pane(id, cx);
+                        cx.stop_propagation();
+                    }))
+                    .children(
+                        crate::program_icons::image(
+                            icon,
+                            ui(if is_focused { 0xffffffc8 } else { 0xffffff80 }),
+                        )
+                        .map(|image| gpui::img(image).size(px(13.)).flex_none()),
+                    )
+                    .child(
+                        Self::one_line(title)
+                            .flex_shrink()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui(if is_focused { 0xffffffdd } else { 0xffffff88 })),
+                    )
+                    .children(folder.map(|folder| {
+                        Self::one_line(folder).flex_shrink().min_w_0().text_color(ui(0xffffff55))
+                    }))
+                    // (Zoom and close at the right end.)
+                    .child(div().flex_1())
+                    .child(button("pane-zoom", "⤢", "Zoom Pane  ⇧⌘↩").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.focus_pane(id, cx);
+                            if let Some(window) = this.window {
+                                this.send(ClientMessage::ToggleZoom { window }, cx);
+                            }
+                            cx.stop_propagation();
+                        },
+                    )))
+                    .child(button("pane-close", "×", "Close Pane").text_size(px(14.)).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_pane_asking(id, cx);
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     fn search_bar(
         &self,
         origin: Point<Pixels>,
@@ -4735,6 +4890,7 @@ impl Render for WindowView {
 
         let focused_id = self.focused_id();
         let split = self.pane_rects.len() > 1;
+        let headed = split;
         let shared = cx.global::<Shared>();
         let views: Vec<PaneView> = self
             .pane_rects
@@ -5085,12 +5241,13 @@ impl Render for WindowView {
                                             }
                                             for view in &views {
                                                 let r = view.rect;
+                                                let top = if headed { HEADER } else { 0. };
                                                 window.paint_quad(quad(
                                                     bounds(Rect {
                                                         x: r.x - CARD_PAD,
-                                                        y: r.y - CARD_PAD,
+                                                        y: r.y - CARD_PAD - top,
                                                         width: r.width + 2. * CARD_PAD,
-                                                        height: r.height + 2. * CARD_PAD,
+                                                        height: r.height + 2. * CARD_PAD + top,
                                                     }),
                                                     px(CARD_RADIUS),
                                                     card,
@@ -5133,6 +5290,7 @@ impl Render for WindowView {
                                     )
                                     .size_full(),
                                 )
+                                .children(self.pane_headers(container, cx))
                                 .children(self.divider_handles(container, cx))
                                 .children(self.search_bar(container, cx))
                                 .children(self.copy_mode_badge())

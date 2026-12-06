@@ -44,6 +44,8 @@ mod notify;
 #[cfg(target_os = "macos")]
 mod profile;
 #[cfg(target_os = "macos")]
+mod program_icons;
+#[cfg(target_os = "macos")]
 mod secure_input;
 #[cfg(target_os = "macos")]
 mod settings;
