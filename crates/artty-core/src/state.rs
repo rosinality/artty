@@ -179,6 +179,9 @@ pub struct SavedPane {
     /// Put to sleep: it reopens asleep, to be woken.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub asleep: bool,
+    /// When it was put to sleep (Unix seconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slept_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -76,7 +76,7 @@ actions!(
         OpenWorkspace,
         ShowActivity,
         ShowAgents,
-        AgentsView,
+        ShowSessions,
         SendTo,
         GroupByAgent,
         ToggleThread,
@@ -492,7 +492,8 @@ pub struct WindowView {
     picker: Option<Picker>,
     /// The Activity view, when it's shown instead of the active tab.
     activity: Option<activity::Activity>,
-    /// The Agents view, while shown (instead of the terminal).
+    /// Sessions (what runs, what's asleep, past conversations), while
+    /// shown (instead of the terminal).
     agents: Option<agents_view::Agents>,
     /// The thread panel beside the terminal (⌘⇧J), when open.
     thread_panel: Option<thread_panel::ThreadPanel>,
@@ -502,7 +503,6 @@ pub struct WindowView {
     known: agent_sidebar::Known,
     /// The servers whose past conversations are open in the sidebar
     /// (`sidebar-past-open`, by name; `""` this Mac).
-    past_open: HashSet<String>,
     /// Agents' past conversations (Agents and the sidebar list them).
     past: agents_view::Past,
     /// What's being written to each agent (in Agents or the panel).
@@ -628,7 +628,6 @@ impl WindowView {
         let metrics = Metrics::measure(window, &config, font_size);
         let sidebar = (config.sidebar_width as f32).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         let grouped = config.sidebar_by_agent.then(agent_sidebar::Grouped::default);
-        let past_open: HashSet<String> = config.sidebar_past_open.iter().cloned().collect();
         let this = cx.entity();
         let sidebar_view = cx.new(|cx| SidebarView {
             parent: this.downgrade(),
@@ -698,7 +697,6 @@ impl WindowView {
             thread_panel: None,
             grouped,
             known: Default::default(),
-            past_open,
             past: Default::default(),
             drafts: Default::default(),
             peeking: None,
@@ -2047,7 +2045,6 @@ impl WindowView {
         if self.config.sidebar_by_agent != self.grouped.is_some() {
             self.grouped = self.config.sidebar_by_agent.then(Default::default);
         }
-        self.past_open = self.config.sidebar_past_open.iter().cloned().collect();
         // The active window follows the setting (inactive ones leave it be).
         if self.window_active {
             crate::secure_input::set(self.config.secure_keyboard_entry);
@@ -4172,7 +4169,7 @@ impl WindowView {
         }
     }
 
-    /// Back to the terminals, from Activity or Agents (at the tab of the
+    /// Back to the terminals, from Activity or Sessions (at the tab of the
     /// agent you were looking at).
     fn show_terminals(&mut self, cx: &mut Context<Self>) {
         if self.showing_agents() {
@@ -4222,10 +4219,9 @@ impl WindowView {
                 continue;
             }
             let server = ids::server_of(workspace.id);
-            // (A server's past conversations after its workspaces.)
+            // (A server's windows elsewhere after its workspaces.)
             if let Some(done) = past_of.filter(|&s| s != server) {
                 rows.extend(self.elsewhere_rows(done, cx));
-                rows.extend(self.server_past(done, cx));
             }
             past_of = Some(server).filter(|s| !(several && self.folded_servers.contains(s)));
             while let Some((id, name, status)) = headers.next_if(|(id, _, _)| *id <= server) {
@@ -4260,7 +4256,6 @@ impl WindowView {
         }
         if let Some(server) = past_of {
             rows.extend(self.elsewhere_rows(server, cx));
-            rows.extend(self.server_past(server, cx));
         }
         for (id, name, status) in headers {
             rows.push(self.server_header(id, name, status, cx).into_any_element());
@@ -4328,12 +4323,22 @@ impl WindowView {
                     .tooltip(|_, cx| cx.new(|_| Tooltip("Activity  ⇧⌘A".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_activity(cx))),
             )
+            // Sessions, in place of the terminal, and back (⇧⌘S): what runs,
+            // what's asleep, past conversations.
+            .child(
+                Self::icon_button("toggle-sessions", "sessions", self.showing_agents())
+                    .absolute()
+                    .top(px(5.))
+                    .right(px(SIDEBAR_INSET + 100.))
+                    .tooltip(|_, cx| cx.new(|_| Tooltip("Sessions  ⇧⌘S".into())).into())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_agents(cx))),
+            )
             .pl(px(MARGIN))
             .pr(px(SIDEBAR_INSET))
             .pb(px(6.))
             .text_size(px(13.5))
             .when_some(self.needs_you(cx), |d, section| d.child(section))
-            // With Agents shown, the sidebar lists the agents instead of tabs.
+            // With Sessions shown, the sidebar lists them instead of tabs.
             .when(self.showing_agents(), |d| d.child(self.agents_heading(cx)))
             .when(self.grouped.is_some() && !self.showing_agents(), |d| {
                 d.child(self.grouped_heading(cx))
@@ -5218,7 +5223,7 @@ impl Render for WindowView {
 
         let title = match (self.showing_activity(), self.showing_agents()) {
             (true, _) => "Activity".into(),
-            (_, true) => "Agents".into(),
+            (_, true) => "Sessions".into(),
             _ => self.tabs.get(self.active).map(|tab| self.tab_title(tab, cx)).unwrap_or_default(),
         };
         window.set_window_title(&title);
@@ -5260,8 +5265,8 @@ impl Render for WindowView {
             .on_action(cx.listener(|this, _: &OpenWorkspace, _, cx| this.open_picker(cx)))
             .on_action(cx.listener(|this, _: &ShowActivity, _, cx| this.toggle_activity(cx)))
             .on_action(cx.listener(|this, _: &ShowAgents, _, cx| this.show_agents_here(cx)))
-            // The full-screen Agents view, as it was (the palette's only).
-            .on_action(cx.listener(|this, _: &AgentsView, _, cx| this.toggle_agents(cx)))
+            // Sessions, in place of the terminal (⇧⌘S).
+            .on_action(cx.listener(|this, _: &ShowSessions, _, cx| this.toggle_agents(cx)))
             .on_action(cx.listener(|this, _: &SendTo, _, cx| this.send_to(cx)))
             .on_action(cx.listener(|this, _: &GroupByAgent, _, cx| this.toggle_grouping(cx)))
             .on_action(
@@ -5727,6 +5732,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-n", NewWorkspace, None),
         KeyBinding::new("cmd-shift-o", OpenWorkspace, None),
         KeyBinding::new("cmd-shift-a", ShowActivity, None),
+        KeyBinding::new("cmd-shift-s", ShowSessions, None),
         KeyBinding::new("cmd-shift-k", ShowAgents, None),
         KeyBinding::new("cmd-shift-j", ToggleThread, None),
         KeyBinding::new("cmd-shift-e", ToggleFiles, None),

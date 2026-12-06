@@ -5,7 +5,6 @@
 //! terminal is where you talk to an agent, this is where you see them all.
 
 use artty_core::control::{AgentInfo, AgentState};
-use artty_core::protocol::SessionHit;
 
 use super::*;
 
@@ -29,10 +28,9 @@ pub(super) struct Known {
 /// The sidebar, grouped by agent: what's folded in it.
 #[derive(Default)]
 pub(super) struct Grouped {
-    /// The tabs with no agent, folded away; the past conversations too;
-    /// and the places (machine · workspace) folded.
+    /// The tabs with no agent, folded away; and the places (machine ·
+    /// workspace) folded.
     others_folded: bool,
-    past_folded: bool,
     folded: HashSet<String>,
 }
 
@@ -87,10 +85,8 @@ impl WindowView {
         cx.notify();
     }
 
-    /// The agents asked for again (the sidebar shows who started whom),
-    /// and the past conversations when the sidebar shows them.
+    /// The agents asked for again (the sidebar shows who started whom).
     pub(super) fn refresh_known(&mut self, cx: &mut Context<Self>) {
-        self.refresh_past(false, cx);
         let known = &mut self.known;
         if known.loading {
             return;
@@ -221,7 +217,6 @@ impl WindowView {
                     .into_any_element(),
             );
         }
-        rows.extend(self.grouped_past(grouped, cx));
         // The tabs with no agent, in their workspaces' order.
         let agent_panes: HashSet<PaneId> = self.known.agents.iter().map(|(a, _)| a.pane).collect();
         let mut others = Vec::new();
@@ -377,84 +372,6 @@ impl WindowView {
             .into_any_element()
     }
 
-    /// Past conversations (not going on in a pane): one opens in the panel
-    /// beside the terminal, read-only, to ask a copy of or carry on.
-    fn grouped_past(&self, grouped: &Grouped, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        if self.past.list.is_empty() {
-            return Vec::new();
-        }
-        let folded = grouped.past_folded;
-        let mut rows = vec![
-            div()
-                .id("past-heading")
-                // (Never squeezed when what's below fills the sidebar.)
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .px_2()
-                .pt(px(10.))
-                .pb_1()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ui(0xffffff70))
-                .hover(|d| d.text_color(ui(0xffffffb0)))
-                .child(if folded { "▸" } else { "▾" })
-                .child("PAST CONVERSATIONS")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(grouped) = this.grouped.as_mut() {
-                        grouped.past_folded = !grouped.past_folded;
-                    }
-                    cx.notify();
-                }))
-                .into_any_element(),
-        ];
-        if folded {
-            return rows;
-        }
-        let shown = self.thread_panel.as_ref().filter(|_| self.panel_shown());
-        let open = shown.and_then(|p| p.agents.past_shown()).map(|(s, h)| (s, h.session.clone()));
-        for (i, (server, hit)) in self.past.list.iter().enumerate() {
-            let chosen = open.as_ref().is_some_and(|(s, id)| s == server && *id == hit.session);
-            let (mark, color) = search_view::agent_mark(&hit.agent);
-            let (server, hit) = (*server, hit.clone());
-            rows.push(
-                div()
-                    .id(("grouped-past", i))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(26.))
-                    .px(px(8.))
-                    .rounded(px(7.))
-                    .when(chosen, |d| d.bg(ui(0xffffff1c)))
-                    .hover(|d| d.bg(ui(0xffffff10)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.))
-                            .text_color(ui(color << 8 | 0xb0))
-                            .child(mark),
-                    )
-                    .child(
-                        Self::one_line(hit.title.clone())
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(if chosen { ui(0xffffffee) } else { ui(0xffffff90) }),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.showing_view() {
-                            this.show_terminals(cx);
-                        }
-                        this.show_past(agents_view::Shown::Panel, server, hit.clone(), cx)
-                    }))
-                    .into_any_element(),
-            );
-        }
-        rows
-    }
-
     /// A workspace's tabs in the sidebar's order: each followed by those
     /// under it (its agent started theirs, or they were put there), in
     /// this workspace, and how deep.
@@ -480,96 +397,6 @@ impl WindowView {
             true => agents_first(nest_order(&parents), &agent_tab),
             false => nest_order(&parents),
         }
-    }
-
-    /// Past conversations on `server` (folded unless opened: kept, by
-    /// server, as `sidebar-past-open`): one opens in the panel beside the
-    /// terminal.
-    pub(super) fn server_past(
-        &self,
-        server: ServerId,
-        cx: &mut Context<Self>,
-    ) -> Vec<gpui::AnyElement> {
-        let key = match server {
-            LOCAL => String::new(),
-            _ => app_state::servers(cx)
-                .into_iter()
-                .find(|(id, _, _)| *id == server)
-                .map(|(_, name, _)| name)
-                .unwrap_or_default(),
-        };
-        let list: Vec<&(ServerId, SessionHit)> =
-            self.past.list.iter().filter(|(s, _)| *s == server).collect();
-        if list.is_empty() {
-            return Vec::new();
-        }
-        let open = self.past_open.contains(&key);
-        let toggle = key.clone();
-        let mut rows = vec![
-            div()
-                .id(("server-past", server as usize))
-                // (Never squeezed when what's below fills the sidebar.)
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .h(px(24.))
-                .px_2()
-                .rounded(px(6.))
-                .text_size(px(11.5))
-                .text_color(ui(0xffffff60))
-                .hover(|d| d.bg(ui(0xffffff0a)).text_color(ui(0xffffffb0)))
-                .child(div().flex_none().text_size(px(9.)).child(if open { "▾" } else { "▸" }))
-                .child(format!("Past conversations · {}", list.len()))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_past(&toggle, cx)))
-                .into_any_element(),
-        ];
-        if !open {
-            return rows;
-        }
-        let shown = self.thread_panel.as_ref().filter(|_| self.panel_shown());
-        let chosen = shown.and_then(|p| p.agents.past_shown()).map(|(s, h)| (s, h.session.clone()));
-        for (i, (server, hit)) in list.into_iter().enumerate() {
-            let here = chosen.as_ref().is_some_and(|(s, id)| s == server && *id == hit.session);
-            let (mark, color) = search_view::agent_mark(&hit.agent);
-            let (server, hit) = (*server, hit.clone());
-            rows.push(
-                div()
-                    .id(SharedString::from(format!("server-past-{server}-{i}")))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(26.))
-                    .pl(px(18.))
-                    .pr(px(8.))
-                    .rounded(px(7.))
-                    .when(here, |d| d.bg(ui(0xffffff1c)))
-                    .hover(|d| d.bg(ui(0xffffff10)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.))
-                            .text_color(ui(color << 8 | 0xb0))
-                            .child(mark),
-                    )
-                    .child(
-                        Self::one_line(hit.title.clone()).flex_1().min_w_0().text_color(if here {
-                            ui(0xffffffee)
-                        } else {
-                            ui(0xffffff90)
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.showing_view() {
-                            this.show_terminals(cx);
-                        }
-                        this.show_past(agents_view::Shown::Panel, server, hit.clone(), cx)
-                    }))
-                    .into_any_element(),
-            );
-        }
-        rows
     }
 
     /// A tab's whens (`artty when` on one of its panes), as chips: what
@@ -628,24 +455,6 @@ impl WindowView {
                 .pb(px(2.))
                 .children(chips),
         )
-    }
-
-    /// Open (or fold) a server's past conversations, kept as the setting.
-    fn toggle_past(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.past_open.remove(key) {
-            self.past_open.insert(key.to_owned());
-        }
-        let mut open: Vec<String> = self.past_open.iter().cloned().collect();
-        open.sort();
-        let saved = artty_core::config_file::ConfigFile::open().and_then(|mut file| {
-            file.set_strings("sidebar-past-open", &open);
-            file.save()
-        });
-        if let Err(err) = saved {
-            self.show_toast(format!("Couldn't save the setting: {err}"), cx);
-        }
-        self.refresh_past(true, cx);
-        cx.notify();
     }
 
     /// To an agent's terminal: here, or (another window's) there.

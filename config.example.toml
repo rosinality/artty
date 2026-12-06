@@ -59,11 +59,6 @@ sidebar-icons = true
 # switches it.
 sidebar-by-agent = false
 
-# The servers whose past conversations are open in the sidebar, by name (""
-# for this Mac's); the rest are folded. The sidebar keeps this as you open
-# and fold them.
-sidebar-past-open = []
-
 # In the sidebar by workspace, list a workspace's agents' tabs first (each
 # with the tabs of agents it started under it), then its other tabs.
 sidebar-agents-first = false

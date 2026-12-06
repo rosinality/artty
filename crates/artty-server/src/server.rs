@@ -962,7 +962,18 @@ impl Server {
                 .ok()?;
         let mut pane =
             Pane::new(session, saved.title.clone(), saved.command.clone(), self.agents.clone());
-        pane.asleep = Some(Asleep { saved, exited: false, wake: false, since: Instant::now() });
+        // (Asleep since when it was put to sleep, not since this start.)
+        let since = saved
+            .slept_at
+            .and_then(|at| {
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()?
+                    .checked_sub(Duration::from_secs(at))
+            })
+            .and_then(|ago| Instant::now().checked_sub(ago))
+            .unwrap_or_else(Instant::now);
+        pane.asleep = Some(Asleep { saved, exited: false, wake: false, since });
         pane.refresh();
         self.panes.insert(id, pane);
         self.had_panes = true;
@@ -1020,6 +1031,8 @@ impl Server {
             });
         }
         saved.asleep = true;
+        saved.slept_at =
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_secs());
         let pane = self.panes.get_mut(&id).unwrap();
         pane.asleep = Some(Asleep { saved, exited: false, wake: false, since: Instant::now() });
         pane.refresh();
@@ -1028,6 +1041,89 @@ impl Server {
         self.mark_dirty(id);
         self.save();
         Ok(())
+    }
+
+    /// How a pane would be brought back, if it can be (without asking
+    /// whether it's idle): the command a program said (OSC 7577), else its
+    /// agent's conversation.
+    fn bring_back(&self, pane: &Pane) -> Option<Option<String>> {
+        if let Some(record) = pane.resume.as_ref().and_then(|r| r.best())
+            && self.config.resume_programs
+        {
+            return Some(Some(artty_core::resume::shown(&record.argv)));
+        }
+        let Status::Agent { name, .. } = &pane.status else { return None };
+        let resumes = self.config.resume.get(name).is_some_and(|r| r.session.is_some());
+        (self.config.resume_agents && resumes && pane.agent_session().is_some()).then_some(None)
+    }
+
+    /// The panes that can be put to sleep, and those asleep.
+    fn resumable(&self) -> Vec<artty_core::control::ResumableInfo> {
+        let mut tabs: Vec<_> = self
+            .panes
+            .iter()
+            .filter_map(|(&id, pane)| {
+                let (agent, command) = match &pane.asleep {
+                    Some(asleep) => (
+                        asleep.saved.agent.as_ref().map(|a| a.name.clone()),
+                        asleep.saved.resume.as_ref().map(|r| artty_core::resume::shown(&r.argv)),
+                    ),
+                    None => {
+                        let command = self.bring_back(pane)?;
+                        let agent = match &pane.status {
+                            Status::Agent { name, .. } => Some(name.clone()),
+                            _ => None,
+                        };
+                        (agent, command)
+                    },
+                };
+                let program = agent
+                    .clone()
+                    .or_else(|| pane.asleep_program())
+                    .or_else(|| pane.process.foreground.clone())
+                    .unwrap_or_default();
+                let workspace = self
+                    .place_of(id)
+                    .and_then(|(w, _)| self.workspaces.get(&w))
+                    .map(|w| w.name.clone().unwrap_or_else(|| w.title.clone()))
+                    .unwrap_or_default();
+                let title = self
+                    .place_of(id)
+                    .and_then(|(w, t)| self.workspaces.get(&w)?.tabs.get(t)?.title.clone())
+                    .unwrap_or_else(|| pane.title());
+                Some(artty_core::control::ResumableInfo {
+                    pane: id,
+                    title,
+                    workspace,
+                    program,
+                    agent,
+                    cwd: match &pane.asleep {
+                        Some(asleep) => asleep.saved.cwd.clone(),
+                        None => pane.session.cwd(),
+                    },
+                    command,
+                    asleep: pane.asleep.is_some(),
+                    idle_secs: pane.idle().as_secs(),
+                })
+            })
+            .collect();
+        tabs.sort_by_key(|t| t.pane);
+        tabs
+    }
+
+    /// Put to sleep what's been quiet `idle` or longer and can be, but
+    /// none on screen. The panes put to sleep.
+    fn sleep_idle(&mut self, idle: Duration) -> Vec<PaneId> {
+        let mut quiet: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| pane.asleep.is_none() && pane.idle() >= idle)
+            .filter(|(_, pane)| self.bring_back(pane).is_some())
+            .map(|(&id, _)| id)
+            .filter(|&id| !self.visible(id))
+            .collect();
+        quiet.sort_unstable();
+        quiet.into_iter().filter(|&id| self.sleep_pane(id).is_ok()).collect()
     }
 
     /// Wake a sleeping pane: brought back as a restart would, in place
@@ -2134,6 +2230,7 @@ impl Server {
     fn handle_event(&mut self, id: PaneId, event: Event) {
         let visible = self.visible(id);
         let Some(pane) = self.panes.get_mut(&id) else { return };
+        pane.active = Instant::now();
         let Some(notice) = pane.session.handle(event) else { return };
         // Output alone changes no status (and the status reads the terminal,
         // so waiting for its reader on every piece of output): poll() also
@@ -2428,8 +2525,9 @@ impl Server {
                         }
                         continue;
                     }
-                    if let Some(pane) = self.panes.get(&target) {
+                    if let Some(pane) = self.panes.get_mut(&target) {
                         pane.session.write(bytes.clone());
+                        pane.active = now;
                         self.asks.typed(target, now);
                     }
                 }
@@ -4575,6 +4673,10 @@ impl Server {
                 let id = self.resolve(Some(tab))?;
                 self.close_pane(id);
                 Response::Ok
+            },
+            Request::Resumable => Response::Resumable { tabs: self.resumable() },
+            Request::SleepIdle { secs } => {
+                Response::Slept { panes: self.sleep_idle(Duration::from_secs(secs)) }
             },
             Request::Sleep { tab } => {
                 let id = self.resolve(tab)?;

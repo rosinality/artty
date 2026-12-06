@@ -143,6 +143,8 @@ pub struct Pane {
     pub resume: Option<crate::resume::Records>,
     /// Put to sleep: what brings it back.
     pub asleep: Option<Asleep>,
+    /// When it last printed or was typed in.
+    pub active: Instant,
 }
 
 /// A pane put to sleep: its programs ended, its screen kept, till it's
@@ -219,6 +221,16 @@ impl Pane {
             reported_since: None,
             resume: None,
             asleep: None,
+            active: Instant::now(),
+        }
+    }
+
+    /// How long it's been quiet: since it was put to sleep, or last
+    /// printed or was typed in.
+    pub fn idle(&self) -> Duration {
+        match &self.asleep {
+            Some(asleep) => asleep.since.elapsed(),
+            None => self.active.elapsed(),
         }
     }
 
@@ -701,9 +713,22 @@ impl Pane {
     /// said how to resume it.
     pub fn asleep_program(&self) -> Option<String> {
         let saved = &self.asleep.as_ref()?.saved;
+        // (An interpreter's: the script's, as the running one's is named.)
         let program = || {
             let argv = &saved.resume.as_ref()?.argv;
-            Some(argv.first()?.rsplit('/').next()?.to_owned())
+            let name = |arg: &String| arg.rsplit('/').next().map(str::to_owned);
+            let first = name(argv.first()?)?;
+            let interpreter = ["node", "bun", "deno", "ruby", "perl"].contains(&first.as_str())
+                || first.starts_with("python");
+            match argv.get(1).filter(|arg| interpreter && !arg.starts_with('-')) {
+                Some(script) => {
+                    let script = name(script)?;
+                    Some(
+                        script.rsplit_once('.').map_or(script.clone(), |(stem, _)| stem.to_owned()),
+                    )
+                },
+                None => Some(first),
+            }
         };
         saved.agent.as_ref().map(|a| a.name.clone()).or_else(program)
     }
@@ -747,6 +772,7 @@ impl Pane {
             thread: None,
             resume: self.resume.as_ref().and_then(|r| r.best()).cloned(),
             asleep: false,
+            slept_at: None,
         }
     }
 

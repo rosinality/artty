@@ -20,7 +20,7 @@ const MASKS: &[(&str, &[u8])] = masks!["programs":
 
 /// The interface's own (`assets/icons/ui`, drawn by its `make.py`).
 const UI_MASKS: &[(&str, &[u8])] = masks!["ui":
-    "sidebar", "drawer", "activity", "thread", "plus", "workspace", "group",
+    "sidebar", "drawer", "activity", "thread", "plus", "workspace", "group", "sessions",
 ];
 
 /// The icon for a pane: its agent's, else its foreground program's.

@@ -404,6 +404,13 @@ pub enum Request {
     },
     /// Every pane running an agent, with what it's doing.
     Agents,
+    /// The panes that can be put to sleep (what runs in them can be
+    /// brought back) and those asleep.
+    Resumable,
+    /// Put to sleep every pane idle this long that can be (none on screen).
+    SleepIdle {
+        secs: u64,
+    },
     /// What a pane's agent and the user said and did, oldest first: its
     /// entries after `after` (an entry's `seq`), the last `limit` of them.
     Thread {
@@ -773,6 +780,28 @@ pub struct AgentInfo {
     /// the title its program sets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named: Option<String>,
+}
+
+/// A pane that can be put to sleep, or is asleep.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResumableInfo {
+    pub pane: SessionId,
+    /// Its tab's title, and its workspace's name.
+    pub title: String,
+    pub workspace: String,
+    /// What runs in it (wakes in it): its agent's name, else its program's.
+    pub program: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    /// The command it's brought back with, as a program said (OSC 7577),
+    /// fit to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub asleep: bool,
+    /// How long it's been quiet (asleep: since it was put to sleep).
+    pub idle_secs: u64,
 }
 
 /// The agent an ask came from: run in one of artty's panes. As it was when
@@ -1165,6 +1194,13 @@ pub enum Response {
         /// Posts about it, if asked for (see [`with_posts`]).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         posts: Vec<Post>,
+    },
+    Resumable {
+        tabs: Vec<ResumableInfo>,
+    },
+    /// The panes put to sleep.
+    Slept {
+        panes: Vec<SessionId>,
     },
     Agents {
         agents: Vec<AgentInfo>,

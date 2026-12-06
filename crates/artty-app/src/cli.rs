@@ -215,6 +215,10 @@ artty, your own pane is found automatically:
                                          brought back: its agent's conversation
                                          is known, or its program said how
                                          (OSC 7577)
+  artty sleep --idle TIME                every such pane quiet TIME (30m, 2h)
+                                         or longer, but none on screen
+  artty sleep --list [--json]            the panes that can sleep, and those
+                                         asleep (as in the app's Sessions)
   artty wake [N]                         bring it back, as a restart would (a
                                          key typed into it wakes it too)
   artty nest [--tab N] --under P | --none
@@ -407,6 +411,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             "--dismiss" => _ = flags.insert("dismiss", args.value("--dismiss")?),
             "--after" => _ = flags.insert("after", args.value("--after")?),
             "--under" => _ = flags.insert("under", args.value("--under")?),
+            "--idle" => _ = flags.insert("idle", args.value("--idle")?),
             "--none" => {
                 switches.insert("none");
             },
@@ -735,6 +740,13 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             Request::Nest { tab: tab.or_else(own_tab), under }
         },
         "rename" => Request::Rename { tab: tab.or_else(own_tab), title: rest.join(" ") },
+        "sleep" if switches.contains("list") => Request::Resumable,
+        "sleep" if flags.contains_key("idle") => {
+            let idle = &flags["idle"];
+            let idle = artty_core::parse_duration(idle)
+                .ok_or(format!("sleep --idle: {idle:?} isn't a time (as 30m, 2h)"))?;
+            Request::SleepIdle { secs: idle.as_secs() }
+        },
         "sleep" | "wake" => {
             let id = rest.first().and_then(|id| id.parse().ok()).or(tab).or_else(own_tab);
             let id = Some(id.ok_or(format!("{command}: which tab?"))?);
@@ -1247,6 +1259,35 @@ fn print_response(response: Response, json: bool) -> Result<i32, String> {
                 let text = item.text.lines().next().unwrap_or_default();
                 println!("{:>14}  pane {:<3} {:<10} {}", item.id, item.pane, kind, text);
             }
+            Ok(0)
+        },
+        Response::Resumable { tabs } if json => {
+            println!("{}", serde_json::to_string_pretty(&tabs).unwrap_or_default());
+            Ok(0)
+        },
+        Response::Resumable { tabs } => {
+            println!("    ID  STATE    QUIET  PROGRAM       TITLE");
+            for tab in tabs {
+                let quiet = match tab.idle_secs {
+                    s if s >= 86_400 => format!("{}d", s / 86_400),
+                    s if s >= 3_600 => format!("{}h", s / 3_600),
+                    s => format!("{}m", s / 60),
+                };
+                let state = if tab.asleep { "asleep" } else { "awake" };
+                println!(
+                    "{:>6}  {state:<7}  {quiet:>5}  {:<12}  {}",
+                    tab.pane, tab.program, tab.title
+                );
+            }
+            Ok(0)
+        },
+        Response::Slept { panes } if panes.is_empty() => {
+            println!("nothing quiet that long can be put to sleep");
+            Ok(0)
+        },
+        Response::Slept { panes } => {
+            let panes: Vec<String> = panes.iter().map(u64::to_string).collect();
+            println!("put to sleep: {}", panes.join(", "));
             Ok(0)
         },
         Response::Agents { agents, .. } if json => {

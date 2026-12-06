@@ -12,9 +12,9 @@ use crate::window_view::{
     NewWorkspace, NextPane, NextTab, NextWorkspace, OpenWorkspace, PaneToNewTab, Paste,
     PreviousPane, PreviousTab, PreviousWorkspace, RenameTab, ReopenClosedTab, ResetFontSize,
     ResizePaneDown, ResizePaneLeft, ResizePaneRight, ResizePaneUp, RunCommand, SearchEverything,
-    SendTo, ShowActivity, ShowAgents, SplitDown, SplitRight, SwapPaneDown, SwapPaneLeft,
-    SwapPaneRight, SwapPaneUp, ToggleBroadcast, ToggleFiles, ToggleSidebar, ToggleThread,
-    ToggleZoom,
+    SendTo, ShowActivity, ShowAgents, ShowSessions, SplitDown, SplitRight, SwapPaneDown,
+    SwapPaneLeft, SwapPaneRight, SwapPaneUp, ToggleBroadcast, ToggleFiles, ToggleSidebar,
+    ToggleThread, ToggleZoom,
 };
 
 actions!(
@@ -125,6 +125,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Show Previous Workspace", PreviousWorkspace),
                 MenuItem::action("Jump to Tab Needing Attention", JumpToAttention),
                 MenuItem::action("Activity", ShowActivity),
+                MenuItem::action("Sessions", ShowSessions),
                 MenuItem::action("Agents", ShowAgents),
                 MenuItem::action("Agent Thread", ToggleThread),
                 MenuItem::action("Send to Another Agent…", SendTo),

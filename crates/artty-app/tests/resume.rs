@@ -311,3 +311,40 @@ fn woken_at_once_it_still_comes_back() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(starts(&log).len(), 4);
 }
+
+#[test]
+fn what_can_sleep_is_listed_and_quiet_ones_sleep_together() {
+    let scratch = Scratch::new();
+    let log = scratch.dir.join("log");
+    let log_arg = log.display().to_string();
+    let new = |words: &str| {
+        let out =
+            scratch.artty(&["new", "--background", "--", "python3", RESUMABLE, &log_arg, words]);
+        stdout(&out)
+    };
+    let (one, two) = (new("one"), new("two"));
+    let shell = stdout(&scratch.artty(&["new", "--background"]));
+    wait_for("them to say how", || {
+        screen(&scratch, &one).contains("ready (token)")
+            && screen(&scratch, &two).contains("ready (token)")
+    });
+    let listed = |scratch: &Scratch| -> Vec<(String, bool)> {
+        let out = scratch.artty(&["sleep", "--list", "--json"]);
+        let tabs: Value = serde_json::from_str(&stdout(&out)).unwrap_or(Value::Null);
+        tabs.as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| (t["pane"].to_string(), t["asleep"].as_bool().unwrap_or_default()))
+            .collect()
+    };
+    // The two that can be brought back, awake; not the shell.
+    assert_eq!(listed(&scratch), [(one.clone(), false), (two.clone(), false)]);
+    assert!(!listed(&scratch).iter().any(|(p, _)| *p == shell));
+    // Quiet an hour: none. Quiet at all: both (no app shows them).
+    let out = scratch.artty(&["sleep", "--idle", "1h"]);
+    assert!(stdout(&out).contains("nothing quiet"), "{}", stdout(&out));
+    std::thread::sleep(Duration::from_millis(1100));
+    let out = scratch.artty(&["sleep", "--idle", "1s"]);
+    assert!(stdout(&out).contains(&format!("put to sleep: {one}, {two}")), "{}", stdout(&out));
+    wait_for("both asleep", || listed(&scratch) == [(one.clone(), true), (two.clone(), true)]);
+}

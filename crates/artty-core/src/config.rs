@@ -61,8 +61,8 @@ pub struct Config {
     /// In the sidebar by workspace: a workspace's agents' tabs first (each
     /// with those it started under it), then its other tabs.
     pub sidebar_agents_first: bool,
-    /// The servers whose past conversations are open in the sidebar (by
-    /// name; `""` for this Mac's): folded otherwise.
+    /// No longer used (past conversations are in Sessions now): still
+    /// read, so config files that set it load.
     pub sidebar_past_open: Vec<String>,
     /// Ask before pasting several lines into a program that would run them
     /// one by one (one that hasn't turned on bracketed paste).

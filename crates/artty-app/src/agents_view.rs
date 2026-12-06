@@ -1,10 +1,14 @@
-//! The Agents view: every agent on every connected server, the chosen one's
-//! thread (what it was given and said, its permission requests, its
-//! sessions), and what's known about it. Refreshed while on screen; like
-//! Activity, it belongs to no workspace and runs nothing itself. Its
-//! terminal is a click away.
+//! Sessions (⇧⌘S): what can be come back to, on every connected server.
+//! Running: agents (each chosen shows its thread: what it was given and
+//! said, its permission requests, its sessions), and other programs that
+//! said how to resume them (OSC 7577). Asleep: tabs put to sleep, to wake.
+//! Past conversations: agents' conversations no tab is in, to carry on.
+//! Like Activity, it belongs to no workspace and runs nothing itself. (Its
+//! code still says agents: it grew out of the Agents view.)
 
-use artty_core::control::{AgentInfo, AgentState, ApprovalState, Said, ThreadEntry, ThreadItem};
+use artty_core::control::{
+    AgentInfo, AgentState, ApprovalState, ResumableInfo, Said, ThreadEntry, ThreadItem,
+};
 use artty_core::protocol::{QueueKind, SessionHit};
 
 use super::*;
@@ -58,7 +62,10 @@ pub(super) struct Agents {
     /// Every connected server's agents, pane ids tagged (see `ids`), with
     /// their server's name.
     pub(super) agents: Vec<(AgentInfo, String)>,
-    /// The agent shown (its pane), and its thread.
+    /// The tabs that can be put to sleep, and those asleep (agents'
+    /// among them), pane ids tagged, with their server's name.
+    pub(super) tabs: Vec<(ResumableInfo, String)>,
+    /// The agent (or tab) shown (its pane), and its thread.
     pub(super) selected: Option<PaneId>,
     /// The chosen agent's asks not yet over (some still waiting to be
     /// given to it).
@@ -578,7 +585,10 @@ impl WindowView {
         let asks: Vec<_> = servers
             .into_iter()
             .map(|(server, name)| {
-                (server, name, app_state::control_on(server, Request::Agents, cx))
+                // (Sessions shows the tabs that sleep, and those asleep.)
+                let tabs = (which == Shown::View)
+                    .then(|| app_state::control_on(server, Request::Resumable, cx));
+                (server, name, app_state::control_on(server, Request::Agents, cx), tabs)
             })
             .collect();
         let thread = selected.map(|pane| {
@@ -598,13 +608,22 @@ impl WindowView {
             )
         });
         cx.spawn(async move |this, cx| {
-            let mut found = Vec::new();
-            for (server, name, answer) in asks {
+            let (mut found, mut tabs) = (Vec::new(), Vec::new());
+            for (server, name, answer, resumable) in asks {
                 if let Ok(Response::Agents { agents, .. }) = answer.await {
                     found.extend(agents.into_iter().map(|mut agent| {
                         agent.pane = ids::tag(server, agent.pane);
                         agent.parent = agent.parent.map(|p| ids::tag(server, p));
                         (agent, name.clone())
+                    }));
+                }
+                // (A server of an earlier build doesn't know it: none.)
+                if let Some(resumable) = resumable
+                    && let Ok(Response::Resumable { tabs: found }) = resumable.await
+                {
+                    tabs.extend(found.into_iter().map(|mut tab| {
+                        tab.pane = ids::tag(server, tab.pane);
+                        (tab, name.clone())
                     }));
                 }
             }
@@ -634,11 +653,16 @@ impl WindowView {
                 agents.loading = false;
                 agents.loaded = true;
                 agents.agents = found;
+                if which == Shown::View {
+                    agents.tabs = tabs;
+                }
                 // The first, if none is chosen (or the chosen one is gone);
                 // the panel's is the focused pane's, agent or not.
                 if which == Shown::View {
-                    let chosen =
-                        agents.selected.filter(|p| agents.agents.iter().any(|(a, _)| a.pane == *p));
+                    let chosen = agents.selected.filter(|p| {
+                        agents.agents.iter().any(|(a, _)| a.pane == *p)
+                            || agents.tabs.iter().any(|(t, _)| t.pane == *p)
+                    });
                     agents.selected = chosen.or_else(|| agents.agents.first().map(|(a, _)| a.pane));
                 }
                 // (Only the thread of the agent still chosen.)
@@ -793,18 +817,24 @@ impl WindowView {
         let Some(agents) = self.agents.as_ref() else { return false };
         let writing =
             agents.selected.and_then(|p| self.drafts.get(&p)).is_some_and(|d| !d.text.is_empty());
-        // The agents, then the past conversations, as the list has them.
-        let panes: Vec<PaneId> = agents.agents.iter().map(|(a, _)| a.pane).collect();
-        let count = panes.len() + self.past.list.len();
+        // The rows, as the list has them.
+        let order = self.session_order();
+        let count = order.len();
         let at = match &agents.archived {
             Some((server, hit)) => self
                 .past
                 .list
                 .iter()
                 .position(|(s, h)| s == server && h.session == hit.session)
-                .map(|i| panes.len() + i),
-            None => agents.selected.and_then(|p| panes.iter().position(|&q| q == p)),
+                .and_then(|i| order.iter().position(|r| *r == SessionRow::Past(i))),
+            None => {
+                agents.selected.and_then(|p| order.iter().position(|r| *r == SessionRow::Pane(p)))
+            },
         };
+        let chosen_asleep = agents
+            .selected
+            .and_then(|p| agents.tabs.iter().find(|(t, _)| t.pane == p))
+            .is_some_and(|(t, _)| t.asleep);
         match event.keystroke.key.as_str() {
             "escape" => self.leave_agents(cx),
             "up" | "down" if count > 0 && !writing => {
@@ -813,10 +843,10 @@ impl WindowView {
                     ("down", Some(i)) => (i + 1).min(count - 1),
                     _ => 0,
                 };
-                match panes.get(next) {
-                    Some(&pane) => self.select_agent(pane, cx),
-                    None => {
-                        let (server, hit) = self.past.list[next - panes.len()].clone();
+                match order[next] {
+                    SessionRow::Pane(pane) => self.select_agent(pane, cx),
+                    SessionRow::Past(i) => {
+                        let (server, hit) = self.past.list[i].clone();
                         self.show_past(Shown::View, server, hit, cx);
                     },
                 }
@@ -827,8 +857,12 @@ impl WindowView {
                     self.ask_copy(Shown::View, None, cx);
                 }
             },
+            // There, woken first if it's asleep.
             "enter" => {
                 if let Some(pane) = agents.selected {
+                    if chosen_asleep {
+                        self.sleep_session(pane, true, cx);
+                    }
                     self.show_agent_terminal(pane, cx);
                 }
             },
@@ -872,7 +906,11 @@ impl WindowView {
                 cx,
             ));
         }
-        if agents.loaded && agents.agents.is_empty() && self.past.list.is_empty() {
+        if agents.loaded
+            && agents.agents.is_empty()
+            && agents.tabs.is_empty()
+            && self.past.list.is_empty()
+        {
             return div().size_full().flex().items_center().justify_center().child(
                 div()
                     .max_w(px(420.))
@@ -884,12 +922,13 @@ impl WindowView {
                         div()
                             .text_size(px(15.))
                             .text_color(ui(0xffffffe0))
-                            .child("No agents running"),
+                            .child("No sessions yet"),
                     )
                     .child(
-                        "Start Claude Code, Codex, Gemini CLI or Antigravity CLI in a tab. With artty's hooks \
-                         installed (artty hooks install), each shows up here with what it was \
-                         asked, what it said, and what it needs from you.",
+                        "Start Claude Code, Codex, Gemini CLI or Antigravity CLI in a tab. With \
+                         artty's hooks installed (artty hooks install), each shows up here with \
+                         what it was asked, what it said, and what it needs from you; and once \
+                         it's done, among past conversations. Tabs put to sleep wait here too.",
                     ),
             );
         }
@@ -897,6 +936,19 @@ impl WindowView {
             agents.selected.and_then(|p| agents.agents.iter().find(|(a, _)| a.pane == p));
         // The list is the sidebar's; with the sidebar folded away, here.
         let list = self.sidebar_hidden.then(|| self.folded_list(cx));
+        // Another tab chosen (one asleep, a program that can be brought
+        // back): what it is, and what can be done with it.
+        let tab = agents.selected.and_then(|p| agents.tabs.iter().find(|(t, _)| t.pane == p));
+        if let (None, Some((tab, server))) = (selected, tab) {
+            let several =
+                agents.tabs.iter().map(|(_, server)| server).collect::<HashSet<_>>().len() > 1;
+            return div()
+                .size_full()
+                .flex()
+                .min_h_0()
+                .children(list)
+                .child(self.session_card(tab, server, several, cx));
+        }
         div()
             .size_full()
             .flex()
@@ -1384,20 +1436,47 @@ impl WindowView {
 
     /// AGENTS, over the sidebar's list of them (in place of its tabs).
     pub(super) fn agents_heading(&self, _cx: &mut Context<Self>) -> gpui::Div {
-        let count = self.agents.as_ref().map_or(0, |a| a.agents.len());
         div()
             .flex()
             .items_center()
             .px_2()
             .pb_1()
-            .text_size(px(10.5))
+            .text_size(px(SECTION_TEXT))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ui(0xffffff70))
-            .child(format!("AGENTS · {count}"))
+            .text_color(ui(0xffffff66))
+            .child("Sessions")
     }
 
-    /// The agents, as the sidebar lists tabs: its state's icon, its tab's
-    /// title, and what it has for you (else what it is) on the right.
+    /// What Sessions lists, in order: agents at work (or not), the other
+    /// programs that can be brought back, those asleep (longest first),
+    /// then past conversations.
+    pub(super) fn session_order(&self) -> Vec<SessionRow> {
+        let Some(agents) = self.agents.as_ref() else { return Vec::new() };
+        let mut rows: Vec<SessionRow> =
+            agents.agents.iter().map(|(a, _)| SessionRow::Pane(a.pane)).collect();
+        rows.extend(running_others(agents).map(|(t, _)| SessionRow::Pane(t.pane)));
+        rows.extend(asleep(agents).into_iter().map(|(t, _)| SessionRow::Pane(t.pane)));
+        rows.extend((0..self.past.list.len()).map(SessionRow::Past));
+        rows
+    }
+
+    /// A section's label in the list: RUNNING · 3.
+    fn section_label(label: &str, count: usize) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px_2()
+            .pt(px(10.))
+            .pb(px(3.))
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ui(0xffffff60))
+            .child(div().flex_1().child(format!("{} · {count}", label.to_uppercase())))
+    }
+
+    /// Sessions' list (in the sidebar's place): what runs, what's asleep,
+    /// past conversations.
     pub(super) fn sidebar_agents(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let Some(agents) = self.agents.as_ref() else { return Vec::new() };
         let several =
@@ -1409,8 +1488,41 @@ impl WindowView {
             false => agent.workspace.clone(),
         };
         let places: HashSet<String> = agents.agents.iter().map(|(a, s)| place(a, s)).collect();
-        let mut last_place = None;
+        let others: Vec<&(ResumableInfo, String)> = running_others(agents).collect();
+        let asleep = asleep(agents);
         let mut rows = Vec::new();
+        // Running, with a way to put what's been quiet a while to sleep.
+        let running = agents.agents.len() + others.len();
+        let sleepable = agents.tabs.iter().any(|(t, _)| !t.asleep);
+        rows.push(
+            Self::section_label("Running", running)
+                .pt(px(2.))
+                .when(sleepable, |d| {
+                    d.child(
+                        div()
+                            .id("sleep-quiet")
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(ui(0xffffff60))
+                            .hover(|d| d.text_color(ui(0xffffffc0)))
+                            .cursor_pointer()
+                            .child("Sleep quiet ≥ 1h")
+                            .tooltip(|_, cx| {
+                                cx.new(|_| {
+                                    Tooltip(
+                                        "Put to sleep what's been quiet an hour or more and can \
+                                         be brought back (none on screen)"
+                                            .into(),
+                                    )
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.sleep_quiet(cx))),
+                    )
+                })
+                .into_any_element(),
+        );
+        let mut last_place = None;
         for (agent, server) in &agents.agents {
             let here = place(agent, server);
             // (One started by another is under it, wherever its tab is.)
@@ -1432,17 +1544,29 @@ impl WindowView {
             }
             rows.push(self.sidebar_agent(agents, agent, cx));
         }
-        if !self.past.list.is_empty() {
+        for (tab, _) in others {
+            rows.push(self.session_row(agents, tab, cx));
+        }
+        if running == 0 {
             rows.push(
                 div()
                     .px_2()
-                    .pt(px(12.))
-                    .pb_1()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ui(0xffffff70))
-                    .child("PAST CONVERSATIONS")
+                    .py_1()
+                    .text_size(px(11.5))
+                    .text_color(ui(0xffffff50))
+                    .child("Nothing that can be brought back")
                     .into_any_element(),
+            );
+        }
+        if !asleep.is_empty() {
+            rows.push(Self::section_label("Asleep", asleep.len()).into_any_element());
+            for (tab, _) in &asleep {
+                rows.push(self.session_row(agents, tab, cx));
+            }
+        }
+        if !self.past.list.is_empty() {
+            rows.push(
+                Self::section_label("Past conversations", self.past.list.len()).into_any_element(),
             );
         }
         for (i, (server, hit)) in self.past.list.iter().enumerate() {
@@ -1483,25 +1607,257 @@ impl WindowView {
                     .into_any_element(),
             );
         }
-        if !self.past.list.is_empty() {
-            rows.push(
-                div()
-                    .id("past-search")
-                    .flex_none()
-                    .h(px(26.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(7.))
-                    .text_size(px(11.5))
-                    .text_color(ui(0xffffff60))
-                    .hover(|d| d.bg(ui(0xffffff10)).text_color(ui(0xffffffb0)))
-                    .child("Search conversations… ⌘⇧F")
-                    .on_click(cx.listener(|this, _, _, cx| this.open_search_all(cx)))
-                    .into_any_element(),
-            );
-        }
+        rows.push(
+            div()
+                .id("past-search")
+                .flex_none()
+                .mt(px(6.))
+                .h(px(26.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .text_size(px(11.5))
+                .text_color(ui(0xffffff60))
+                .hover(|d| d.bg(ui(0xffffff10)).text_color(ui(0xffffffb0)))
+                .child("Search sessions…  ⇧⌘F")
+                .on_click(cx.listener(|this, _, _, cx| this.open_search_all(cx)))
+                .into_any_element(),
+        );
         rows
+    }
+
+    /// A tab in Sessions that isn't an agent at work: another program that
+    /// can be brought back, or one asleep. Its program's icon (faded, with
+    /// a z, asleep), its title, and how long it's slept (else its program).
+    fn session_row(
+        &self,
+        agents: &Agents,
+        tab: &ResumableInfo,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let pane = tab.pane;
+        let chosen = agents.selected == Some(pane) && agents.archived.is_none();
+        let icon = self.icon_cell(cx.global::<Shared>().panes.get(&pane));
+        let end = match tab.asleep {
+            true => ago(tab.idle_secs),
+            false => tab.program.clone(),
+        };
+        let text = match (chosen, tab.asleep) {
+            (true, _) => ui(0xffffffee),
+            (false, true) => ui(0xffffff80),
+            (false, false) => ui(0xffffffb0),
+        };
+        div()
+            .id(SharedString::from(format!("session-{pane}")))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(32.))
+            .pl(px(6.))
+            .pr(px(8.))
+            .rounded(px(7.))
+            .when(chosen, |d| d.bg(ui(0xffffff1c)))
+            .hover(|d| d.bg(ui(0xffffff10)))
+            .child(icon)
+            .child(Self::one_line(tab.title.clone()).flex_1().min_w_0().text_color(text))
+            .child(div().flex_none().text_size(px(11.5)).text_color(ui(0xffffff60)).child(end))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_agent(pane, cx)))
+            .into_any_element()
+    }
+
+    /// A tab chosen in Sessions that isn't an agent at work: what it is,
+    /// where, and what can be done with it.
+    fn session_card(
+        &self,
+        tab: &ResumableInfo,
+        server: &str,
+        several: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let pane = tab.pane;
+        let icon = self.icon_cell(cx.global::<Shared>().panes.get(&pane));
+        let row = |label: &str, value: gpui::Div| {
+            div()
+                .flex()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .w(px(84.))
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(ui(0xffffff60))
+                        .child(label.to_owned()),
+                )
+                .child(value.flex_1().min_w_0().text_size(px(12.5)).text_color(ui(0xffffffd8)))
+        };
+        let text = |value: String| div().child(value);
+        // (Home as ~, in the command too.)
+        let home = std::env::var("HOME").ok().filter(|h| h.len() > 1);
+        let tilde = |text: &str| match &home {
+            Some(home) => text.replace(home.as_str(), "~"),
+            None => text.to_owned(),
+        };
+        let what = match (&tab.agent, &tab.command) {
+            (_, Some(command)) => div()
+                .font_family(self.metrics.font.family.clone())
+                .text_size(px(11.5))
+                .child(tilde(command)),
+            (Some(agent), None) => text(format!("{agent}, in its conversation")),
+            (None, None) => text(tab.program.clone()),
+        };
+        let state = match (tab.asleep, tab.idle_secs) {
+            (true, s) if s < 60 => "Just put to sleep".to_owned(),
+            (true, s) => format!("Asleep for {}", ago(s)),
+            (false, s) if s >= 60 => format!("Quiet for {}", ago(s)),
+            (false, _) => "Running".to_owned(),
+        };
+        let place = match several {
+            true => format!("{server} · {}", tab.workspace),
+            false => tab.workspace.clone(),
+        };
+        let (toggle, label) = match tab.asleep {
+            true => ("wake", "Wake"),
+            false => ("sleep", "Sleep"),
+        };
+        let asleep = tab.asleep;
+        div().size_full().flex().justify_center().pt(px(56.)).child(
+            div()
+                .w(px(520.))
+                .max_w_full()
+                .px(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(
+                    div().flex().items_center().gap(px(10.)).child(icon).child(
+                        Self::one_line(tab.title.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(17.))
+                            .text_color(ui(0xffffffee)),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(row(if asleep { "Wakes as" } else { "Comes back as" }, what))
+                        .child(row("State", text(state)))
+                        .children(tab.cwd.as_ref().map(|cwd| row("Folder", text(short_home(cwd)))))
+                        .child(row("Workspace", text(place))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .pt(px(4.))
+                        .child(
+                            Self::small_button(
+                                format!("{toggle}-{pane}"),
+                                label,
+                                0xffffffe0,
+                                0x8fb4ff2e,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| this.sleep_session(pane, asleep, cx),
+                            )),
+                        )
+                        .child(
+                            Self::small_button(
+                                format!("go-{pane}"),
+                                "Go to Tab",
+                                0xffffffc0,
+                                0xffffff14,
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.show_agent_terminal(pane, cx)
+                                }),
+                            ),
+                        )
+                        .child(
+                            Self::small_button(
+                                format!("close-{pane}"),
+                                "Close Tab",
+                                0xffffffa0,
+                                0xffffff0c,
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.close_session(pane, cx)),
+                            ),
+                        ),
+                )
+                .child(
+                    div().text_size(px(11.5)).text_color(ui(0xffffff50)).child(match asleep {
+                        true => "Its programs ended; its screen is kept. Waking it brings \
+                                     it back as a restart would (a key typed in it does too)."
+                            .to_owned(),
+                        false => "Sleep ends its programs (and what they started), keeping \
+                                      its screen, to free their memory; waking it brings it \
+                                      back."
+                            .to_owned(),
+                    }),
+                ),
+        )
+    }
+
+    /// Put a tab to sleep, or wake it (`wake`); why not, if it can't be.
+    pub(super) fn sleep_session(&mut self, pane: PaneId, wake: bool, cx: &mut Context<Self>) {
+        let tab = Some(ids::local_id(pane));
+        let request = if wake { Request::Wake { tab } } else { Request::Sleep { tab } };
+        let answer = app_state::control_on(ids::server_of(pane), request, cx);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Response::Error { message }) = answer {
+                    this.show_toast(message, cx);
+                }
+                this.refresh_in(Shown::View, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn close_session(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        let request = Request::Close { tab: ids::local_id(pane) };
+        let answer = app_state::control_on(ids::server_of(pane), request, cx);
+        cx.spawn(async move |this, cx| {
+            let _ = answer.await;
+            let _ = this.update(cx, |this, cx| this.refresh_in(Shown::View, cx));
+        })
+        .detach();
+    }
+
+    /// Put to sleep what's been quiet an hour or more, on every machine.
+    fn sleep_quiet(&mut self, cx: &mut Context<Self>) {
+        let answers: Vec<_> = app_state::servers(cx)
+            .into_iter()
+            .filter(|(_, _, status)| *status == app_state::Status::Connected)
+            .map(|(server, _, _)| {
+                app_state::control_on(server, Request::SleepIdle { secs: 3600 }, cx)
+            })
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let mut slept = 0;
+            for answer in answers {
+                if let Ok(Response::Slept { panes }) = answer.await {
+                    slept += panes.len();
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                let message = match slept {
+                    0 => "Nothing quiet an hour or more can sleep".to_owned(),
+                    1 => "Put 1 tab to sleep".to_owned(),
+                    n => format!("Put {n} tabs to sleep"),
+                };
+                this.show_toast(message, cx);
+                this.refresh_in(Shown::View, cx);
+            });
+        })
+        .detach();
     }
 
     fn sidebar_agent(
@@ -1526,20 +1882,26 @@ impl WindowView {
         let title = agent.title.clone();
         let text = if chosen { ui(0xffffffee) } else { ui(0xffffffb0) };
         let depth = depth(&agents.agents, agent);
+        // Its program's icon with its state's badge, as the tabs have it
+        // (its state's glyph, for one whose tab isn't known here).
+        let icon = match cx.global::<Shared>().panes.get(&pane) {
+            Some(state) => self.icon_cell(Some(state)),
+            None => self.icon(icon),
+        };
         div()
             .id(SharedString::from(format!("agent-{pane}")))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(8.))
             .h(px(32.))
-            .pl(px(4. + 14. * depth as f32))
+            .pl(px(6. + 14. * depth as f32))
             .pr(px(8.))
             .rounded(px(7.))
             .when(chosen, |d| d.bg(ui(0xffffff1c)))
             .when(!chosen && agent.state == AgentState::Waiting, |d| d.bg(ui(0xe0af6814)))
             .hover(|d| d.bg(ui(0xffffff10)))
-            .child(self.icon(icon))
+            .child(icon)
             .child(
                 Self::one_line(title)
                     .flex_1()
@@ -2234,6 +2596,17 @@ impl WindowView {
             .child({
                 let pane = agent.pane;
                 div()
+                    .id("sleep-agent")
+                    .text_size(px(11.))
+                    .text_color(ui(0xffffff70))
+                    .hover(|d| d.text_color(ui(0xffffffc0)))
+                    .cursor_pointer()
+                    .child("Sleep (end it, to bring back later)")
+                    .on_click(cx.listener(move |this, _, _, cx| this.sleep_session(pane, false, cx)))
+            })
+            .child({
+                let pane = agent.pane;
+                div()
                     .id("clear-thread")
                     .text_size(px(11.))
                     .text_color(ui(0xffffff50))
@@ -2306,6 +2679,37 @@ impl WindowView {
             .text_color(ui(fg))
             .hover(|d| d.bg(ui(0xffffff28)))
             .child(label.to_owned())
+    }
+}
+
+/// A row of Sessions' list: a tab (an agent's, or another that can be
+/// brought back, or one asleep), or a past conversation (its index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionRow {
+    Pane(PaneId),
+    Past(usize),
+}
+
+/// The tabs running something other than an agent that can be brought
+/// back (agents are listed as agents).
+fn running_others(agents: &Agents) -> impl Iterator<Item = &(ResumableInfo, String)> {
+    agents.tabs.iter().filter(|(t, _)| !t.asleep && t.agent.is_none())
+}
+
+/// The tabs asleep, longest asleep first.
+fn asleep(agents: &Agents) -> Vec<&(ResumableInfo, String)> {
+    let mut asleep: Vec<_> = agents.tabs.iter().filter(|(t, _)| t.asleep).collect();
+    asleep.sort_by_key(|(t, _)| std::cmp::Reverse(t.idle_secs));
+    asleep
+}
+
+/// A while, roughly: 12m, 3h, 2d.
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s >= 86_400 => format!("{}d", s / 86_400),
+        s if s >= 3_600 => format!("{}h", s / 3_600),
+        s if s >= 60 => format!("{}m", s / 60),
+        _ => "now".to_owned(),
     }
 }
 
