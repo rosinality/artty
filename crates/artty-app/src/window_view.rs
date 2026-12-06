@@ -152,6 +152,8 @@ const ROW_LINE: f32 = 26.;
 const ICON: f32 = 16.;
 /// A split pane's header, at the top of its card.
 const HEADER: f32 = 22.;
+/// The program icon in a pane's header.
+const HEADER_ICON: f32 = 13.;
 pub(crate) const SECTION_TEXT: f32 = 12.;
 /// Panes are cards on the window's (darker) background: this far from its
 /// edges and each other, their text this far in from their own edges.
@@ -4819,7 +4821,10 @@ impl WindowView {
                     // (Its middle MARGIN + 12 from the window's top when the
                     // cards are there: the top row's.)
                     .h(px(2. * (TOP_ROW - MARGIN)))
-                    .px(px(10.))
+                    // Its icon as far in from the card's left edge as from
+                    // its top.
+                    .pl(px(TOP_ROW - MARGIN - HEADER_ICON / 2.))
+                    .pr(px(10.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -4842,7 +4847,7 @@ impl WindowView {
                                     | if is_focused { 0xf0 } else { 0x99 },
                             ),
                         )
-                        .map(|image| gpui::img(image).size(px(13.)).flex_none()),
+                        .map(|image| gpui::img(image).size(px(HEADER_ICON)).flex_none()),
                     )
                     .child(
                         Self::one_line(title)
