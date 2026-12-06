@@ -186,11 +186,15 @@ pub enum Request {
         tab: Option<SessionId>,
         source: ReadSource,
     },
-    /// Type text into a tab.
+    /// Type text into a tab: lines (but one at its end) pasted whole if
+    /// the program takes pastes, the Enter after. Or press `keys` (named, as
+    /// `ctrl-c`), instead.
     Send {
         tab: Option<SessionId>,
         text: String,
         enter: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keys: Vec<String>,
     },
     /// Open a tab running the shell, or `command`; with `split`, open a pane
     /// next to `target` (default: the focused pane) instead.

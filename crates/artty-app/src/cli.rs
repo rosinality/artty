@@ -82,7 +82,13 @@ artty, your own pane is found automatically:
                                          print a tab's text: the last N lines
                                          (default 100), the screen, or the last
                                          command's output (needs shell integration)
-  artty send [--tab N] [--no-enter] TEXT type TEXT into a tab, then Enter
+  artty send [--tab N] [--no-enter] TEXT | -
+                                         type TEXT (- reads it from stdin) into
+                                         a tab, then Enter; lines are pasted
+                                         whole (where the program takes pastes),
+                                         not run one by one
+  artty send [--tab N] --keys KEY...     press keys: enter, esc, tab, up,
+                                         ctrl-c, shift-tab, f5, q, ...
   artty run [--tab N] [--timeout S] -- COMMAND
                                          run COMMAND in a tab's shell, print its
                                          output, and exit with its exit code
@@ -408,8 +414,9 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 switches.insert("pane");
             },
             "--screen" | "--last" | "--no-enter" | "--background" | "--json" | "--hook"
-            | "--clear" => {
+            | "--clear" | "--keys" => {
                 switches.insert(match arg.as_str() {
+                    "--keys" => "keys",
                     "--screen" => "screen",
                     "--last" => "last",
                     "--no-enter" => "no-enter",
@@ -517,7 +524,21 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             if rest.is_empty() {
                 return Err("send: nothing to send".into());
             }
-            Request::Send { tab, text: rest.join(" "), enter: !switches.contains("no-enter") }
+            if switches.contains("keys") {
+                // (No text, nor Enter: a server too old for keys does nothing.)
+                Request::Send { tab, text: String::new(), enter: false, keys: rest }
+            } else {
+                let text = if rest == ["-"] {
+                    let mut text = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut text)
+                        .map_err(|e| format!("stdin: {e}"))?;
+                    text
+                } else {
+                    rest.join(" ")
+                };
+                Request::Send { tab, text, enter: !switches.contains("no-enter"), keys: Vec::new() }
+            }
         },
         "run" => {
             if rest.is_empty() {

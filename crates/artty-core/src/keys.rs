@@ -117,6 +117,34 @@ pub fn to_esc(keystroke: &Key, mode: TermMode, option_as_meta: bool) -> Option<V
     Some(bytes)
 }
 
+/// Bytes for a key named as people write it (`enter`, `esc`, `ctrl-c`,
+/// `ctrl+c`, `shift-tab`, `up`, `f5`, `q`), in the program's `mode`; `None`
+/// for a name that's no key.
+pub fn named(name: &str, mode: TermMode) -> Option<Vec<u8>> {
+    let name = name.to_ascii_lowercase();
+    // `ctrl+c` as `ctrl-c` (but `+` and `-` themselves stay keys).
+    let name = if name.chars().count() > 1 { name.replace('+', "-") } else { name };
+    let mut key = Key::parse(&name);
+    key.key = match key.key {
+        "esc" => "escape",
+        "return" => "enter",
+        "pgup" => "pageup",
+        "pgdn" => "pagedown",
+        "del" => "delete",
+        other => other,
+    };
+    if key.platform {
+        return None;
+    }
+    to_esc(&key, mode, true).or_else(|| {
+        // A plain character types itself.
+        let mut chars = key.key.chars();
+        let c = chars.next().filter(|_| chars.next().is_none() && !key.control && !key.alt)?;
+        let c = if key.shift { c.to_ascii_uppercase() } else { c };
+        Some(c.to_string().into_bytes())
+    })
+}
+
 /// Bytes for pasting `text`: whole, between markers, for a program that
 /// asked for pastes so (bracketed paste); else its lines as if typed, each
 /// ending in Enter.
@@ -274,5 +302,21 @@ mod tests {
     fn text_and_shortcuts_pass_through() {
         assert_eq!(esc("a"), None);
         assert_eq!(esc("cmd-t"), None);
+    }
+
+    #[test]
+    fn keys_named_as_people_write_them() {
+        let plain = |name| named(name, TermMode::empty());
+        assert_eq!(plain("ctrl-c").as_deref(), Some(&b"\x03"[..]));
+        assert_eq!(plain("ctrl+c").as_deref(), Some(&b"\x03"[..]));
+        assert_eq!(plain("Esc").as_deref(), Some(&b"\x1b"[..]));
+        assert_eq!(plain("return").as_deref(), Some(&b"\r"[..]));
+        assert_eq!(plain("shift-tab").as_deref(), Some(&b"\x1b[Z"[..]));
+        assert_eq!(plain("q").as_deref(), Some(&b"q"[..]));
+        assert_eq!(plain("+").as_deref(), Some(&b"+"[..]));
+        // In the program's mode.
+        assert_eq!(named("up", TermMode::APP_CURSOR).as_deref(), Some(&b"\x1bOA"[..]));
+        assert_eq!(plain("nokey"), None);
+        assert_eq!(plain("cmd-c"), None);
     }
 }

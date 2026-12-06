@@ -286,7 +286,9 @@ artty new --workspace blog --cwd ~/blog     # a tab in workspace "blog" (made if
 artty run --tab 3 -- cargo test             # prints output, exits with its code
 artty read --tab 3 --lines 50               # last 50 lines
 artty read --tab 3 --last                   # last command's output
-artty send --tab 3 "q"                      # type into a tab
+artty send --tab 3 "q"                      # type into a tab, then Enter
+artty send --tab 4 - < prompt.md           # lines pasted whole, then Enter
+artty send --tab 3 --keys ctrl-c up enter  # press keys
 artty ask --tab 4 "Review the diff in api/"  # the agent's reply, once its turn ends
 artty ask --tab 4 --no-wait - < task.md     # prints the ask's id; carries on
 artty ask --result 7 --timeout 60           # wait for ask 7's reply

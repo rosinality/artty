@@ -3826,15 +3826,43 @@ impl Server {
                 };
                 Response::Text { text }
             },
-            Request::Send { tab, text, enter } => {
+            Request::Send { tab, text, enter, keys } => {
                 let id = self.resolve(tab)?;
-                self.asks.typed(id, Instant::now());
                 let session = &self.panes[&id].session;
-                let mut bytes = text.into_bytes();
-                if enter {
-                    bytes.push(b'\r');
+                let mode = session.mode();
+                if !keys.is_empty() {
+                    let mut bytes = Vec::new();
+                    for name in &keys {
+                        bytes.extend(artty_core::keys::named(name, mode).ok_or_else(|| {
+                            format!("no key {name:?} (as enter, esc, ctrl-c, up, f5)")
+                        })?);
+                    }
+                    self.asks.typed(id, Instant::now());
+                    session.write(bytes);
+                    return Ok(Response::Ok);
                 }
-                session.write(bytes);
+                self.asks.typed(id, Instant::now());
+                // (A line piped in ends in a newline: it's sent once.)
+                let text = text.strip_suffix('\n').unwrap_or(&text);
+                let text = text.strip_suffix('\r').unwrap_or(text);
+                let bracketed = mode.contains(artty_core::vt::term::TermMode::BRACKETED_PASTE);
+                if text.contains(['\n', '\r']) && bracketed {
+                    // Lines into a shell or an agent: pasted whole, so they
+                    // don't run (or go in) one by one; the Enter a moment
+                    // after, as for an ask.
+                    session.write(artty_core::keys::paste(text, true));
+                    if enter {
+                        session.write_after(b"\r", Duration::from_millis(150));
+                    }
+                } else {
+                    // One line typed, as by hand (a pasted `dd` in vim would
+                    // be text, not a command).
+                    let mut bytes = artty_core::keys::paste(text, false);
+                    if enter {
+                        bytes.push(b'\r');
+                    }
+                    session.write(bytes);
+                }
                 Response::Ok
             },
             Request::New {

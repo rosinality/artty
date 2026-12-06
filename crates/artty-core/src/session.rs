@@ -363,6 +363,17 @@ impl Session {
     }
 
     /// Send input (keystrokes, pasted text) to the program.
+    /// [`Session::write`] `after` a while, without holding anything up (an
+    /// Enter after a paste: some programs take one right with it as part
+    /// of it).
+    pub fn write_after(&self, bytes: &'static [u8], after: std::time::Duration) {
+        let pty = self.pty.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            let _ = pty.send(Msg::Input(bytes.into()));
+        });
+    }
+
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         let bytes = bytes.into();
         if bytes.is_empty() {
