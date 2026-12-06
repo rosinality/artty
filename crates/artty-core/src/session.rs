@@ -923,13 +923,67 @@ fn url_at(line: &[char], column: usize) -> Option<(String, Range<usize>)> {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // Hang up its process group now: its reader thread drops the PTY
+        // (and hangs up) only later, and a server exiting doesn't wait for
+        // it. A shell left starting up without a terminal waits for ever.
+        // (A restart hands sessions over by `exec`, without dropping them.)
+        if let Some(pid) = self.shell_pid() {
+            hang_up(pid);
+        }
         let _ = self.pty.send(Msg::Shutdown);
     }
+}
+
+/// Hang up the process group a pane's child leads. macOS's `login`
+/// ignores SIGHUP: one closed before it started the shell would start it
+/// anyway, on a terminal gone, where it waits for ever. With no shell yet
+/// there's nothing to lose: it's killed, and its group hung up again for a
+/// shell started meanwhile. (One with a shell exits after it, as it should.)
+fn hang_up(pid: i32) {
+    // SAFETY: plain syscalls. The child leads a group of its own and isn't
+    // reaped yet, so its pid can't be another's.
+    unsafe { libc::killpg(pid, libc::SIGHUP) };
+    #[cfg(target_os = "macos")]
+    if !has_children(pid) {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::killpg(pid, libc::SIGHUP);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn has_children(pid: i32) -> bool {
+    let mut pids = [0 as libc::pid_t; 8];
+    let size = std::mem::size_of_val(&pids) as libc::c_int;
+    // SAFETY: the buffer is as large as said.
+    unsafe { libc::proc_listchildpids(pid, pids.as_mut_ptr().cast(), size) > 0 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tells_a_process_with_children() {
+        use std::os::unix::process::CommandExt;
+        let mut parent = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5 & wait"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut lone = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(has_children(parent.id() as i32));
+        assert!(!has_children(lone.id() as i32));
+        // (Its sleep too.)
+        unsafe { libc::killpg(parent.id() as i32, libc::SIGKILL) };
+        for child in [&mut parent, &mut lone] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 
     fn url(text: &str, column: usize) -> Option<String> {
         url_at(&text.chars().collect::<Vec<_>>(), column).map(|(url, _)| url)

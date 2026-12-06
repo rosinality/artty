@@ -343,9 +343,13 @@ pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Make sure the PTY is terminated properly.
+        // Make sure the PTY is terminated properly: hang up its process
+        // group, as the terminal going away does. Not just the child: macOS's
+        // `login` ignores SIGHUP, and its shell, if still starting up, missed
+        // the hangup of the terminal and waits on it for ever (holding a
+        // pty). (The child leads a session of its own: its group is its pid.)
         unsafe {
-            libc::kill(self.pid as i32, libc::SIGHUP);
+            libc::killpg(self.pid as i32, libc::SIGHUP);
         }
 
         // Clear signal-hook handler.
