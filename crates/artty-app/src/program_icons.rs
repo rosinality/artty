@@ -8,14 +8,19 @@ use std::sync::Arc;
 use gpui::{RenderImage, Rgba};
 
 macro_rules! masks {
-    ($($name:literal),* $(,)?) => {
-        &[$(($name, include_bytes!(concat!("../../../assets/icons/programs/", $name, ".png")))),*]
+    ($dir:literal: $($name:literal),* $(,)?) => {
+        &[$(($name, include_bytes!(concat!("../../../assets/icons/", $dir, "/", $name, ".png")))),*]
     };
 }
 
-const MASKS: &[(&str, &[u8])] = masks![
+const MASKS: &[(&str, &[u8])] = masks!["programs":
     "shell", "claude", "codex", "gemini", "agent", "git", "editor", "node", "python", "remote",
     "build", "program",
+];
+
+/// The interface's own (`assets/icons/ui`, drawn by its `make.py`).
+const UI_MASKS: &[(&str, &[u8])] = masks!["ui":
+    "sidebar", "drawer", "activity", "thread", "plus", "workspace", "group",
 ];
 
 /// The icon for a pane: its agent's, else its foreground program's.
@@ -79,7 +84,7 @@ pub fn image(name: &'static str, ink: Rgba) -> Option<Arc<RenderImage>> {
         if let Some(image) = cache.borrow().get(&key) {
             return Some(image.clone());
         }
-        let (_, bytes) = MASKS.iter().find(|(n, _)| *n == name)?;
+        let (_, bytes) = MASKS.iter().chain(UI_MASKS).find(|(n, _)| *n == name)?;
         let mask = ::image::load_from_memory(bytes).ok()?.into_luma8();
         let [r, g, b] = [ink.r, ink.g, ink.b].map(|c| (c * 255.).round() as u8);
         // BGRA, as GPUI draws.
@@ -114,7 +119,7 @@ mod tests {
 
     #[test]
     fn every_icon_decodes() {
-        for (name, _) in MASKS {
+        for (name, _) in MASKS.iter().chain(UI_MASKS) {
             let image = image(name, gpui::rgba(0xffffffcc)).unwrap();
             assert_eq!(image.size(0).width.0, 48, "{name}");
         }

@@ -2621,6 +2621,26 @@ impl WindowView {
         })
     }
 
+    /// An interface icon (`assets/icons/ui`) in `ink`, `size` square.
+    fn ui_icon(name: &'static str, ink: u32, size: f32) -> Option<gpui::Img> {
+        crate::program_icons::image(name, ui(ink)).map(|image| gpui::img(image).size(px(size)))
+    }
+
+    /// A title bar's or sidebar's button: its icon, lit while `on`.
+    fn icon_button(id: &'static str, name: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(22.))
+            .rounded(px(5.))
+            .when(on, |d| d.bg(ui(0xffffff14)))
+            .hover(|d| d.bg(ui(0xffffff14)))
+            .children(Self::ui_icon(name, if on { 0x8fb4ffff } else { 0xffffff99 }, 15.))
+    }
+
     fn one_line(text: impl Into<SharedString>) -> gpui::Div {
         // GPUI 0.2 caches the first measurement of `nowrap` text, which happens
         // before the width is known, so `.truncate()` only clips. A one-line
@@ -2685,7 +2705,9 @@ impl WindowView {
         let detail = if list {
             None
         } else {
-            focused.and_then(|state| state.short_detail(&self.tab_title(tab, cx)))
+            focused.and_then(|state| {
+                without_agent_name(state, state.short_detail(&self.tab_title(tab, cx)))
+            })
         };
         // An agent at work: what it says it's doing, on the right in place of
         // what runs there, so the row stays one line.
@@ -2743,7 +2765,8 @@ impl WindowView {
                     let is_focused = id == tab.focused;
                     let title =
                         state.map(|s| s.info.title.clone()).unwrap_or_else(|| "shell".into());
-                    let detail = state.and_then(|state| state.short_detail(&title));
+                    let detail =
+                        state.and_then(|state| without_agent_name(state, state.short_detail(&title)));
                     let pane_attention = state.is_some_and(|s| s.info.needs_attention);
                     // Without the tab's own line, the first pane's line has its
                     // ⌘N label and close button.
@@ -2752,7 +2775,7 @@ impl WindowView {
                         .id(("pane", id as usize))
                         .flex()
                         .items_center()
-                        .gap(px(4.))
+                        .gap(px(8.))
                         .rounded(px(5.))
                         .hover(|d| d.bg(ui(0xffffff0c)))
                         // Under the tab's own line, indented and smaller;
@@ -3201,7 +3224,7 @@ impl WindowView {
                     // A workspace there; with only one (its header left
                     // out), ⊞ for another and + for a tab in it.
                     .when(connected, |d| {
-                        let button = |id: &'static str, label: &'static str, tip: &'static str| {
+                        let button = |id: &'static str, icon: &'static str, tip: &'static str| {
                             div()
                                 .id((id, server as usize))
                                 .opacity(0.)
@@ -3209,12 +3232,10 @@ impl WindowView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .min_w(px(18.))
-                                .h(px(18.))
+                                .size(px(20.))
                                 .rounded(px(4.))
                                 .hover(|d| d.bg(ui(0xffffff14)))
-                                .text_size(px(14.))
-                                .child(label)
+                                .children(Self::ui_icon(icon, 0xffffffa0, 13.))
                                 .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
                         };
                         let new_workspace = cx.listener(move |this, _, _, cx| {
@@ -3224,18 +3245,17 @@ impl WindowView {
                         match lone.filter(|_| !folded) {
                             Some(workspace) => d
                                 .child(
-                                    button("new-workspace-on", "⊞", "New Workspace")
-                                        .text_size(px(12.))
+                                    button("new-workspace-on", "workspace", "New Workspace")
                                         .on_click(new_workspace),
                                 )
-                                .child(button("new-tab-on", "+", "New Tab").on_click(cx.listener(
+                                .child(button("new-tab-on", "plus", "New Tab").on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.open_tab_in(Some(workspace), cx);
                                         cx.stop_propagation();
                                     },
                                 ))),
                             None => d.child(
-                                button("new-workspace-on", "+", "New Workspace")
+                                button("new-workspace-on", "plus", "New Workspace")
                                     .on_click(new_workspace),
                             ),
                         }
@@ -3590,14 +3610,15 @@ impl WindowView {
         button: &'static str,
         action: fn(&mut App),
     ) -> gpui::Div {
+        // A card as the queue's, its button a soft accent.
         div()
             .mt_2()
-            .mx_1()
-            .p_2()
+            .px(px(10.))
+            .py(px(8.))
             .rounded(px(8.))
-            .bg(ui(0x3478f626))
+            .bg(ui(0xffffff0a))
             .border_1()
-            .border_color(ui(0x3478f666))
+            .border_color(ui(0xffffff12))
             .flex()
             .items_center()
             .justify_between()
@@ -3607,21 +3628,23 @@ impl WindowView {
                 div()
                     .flex()
                     .flex_col()
+                    .gap(px(1.))
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_color(ui(0xffffffee)).child(title))
-                    .child(div().text_size(px(11.)).text_color(ui(0xffffff80)).child(hint)),
+                    .child(div().text_size(px(12.5)).text_color(ui(0xffffffdd)).child(title))
+                    .child(div().text_size(px(11.5)).text_color(ui(0xffffff70)).child(hint)),
             )
             .child(
                 div()
                     .id(id)
                     .flex_none()
-                    .px_2()
+                    .px(px(9.))
                     .py(px(3.))
                     .rounded(px(6.))
-                    .bg(ui(0x3478f6ff))
-                    .hover(|d| d.bg(ui(0x4a88ffff)))
-                    .text_color(ui(0xffffffff))
+                    .bg(ui(0x8fb4ff24))
+                    .hover(|d| d.bg(ui(0x8fb4ff3a)))
+                    .text_size(px(12.5))
+                    .text_color(ui(0x8fb4ffff))
                     .child(button)
                     .on_click(move |_, _, cx| action(cx)),
             )
@@ -3641,13 +3664,8 @@ impl WindowView {
             .gap(px(8.))
             .text_size(px(11.5))
             .child(
-                div()
-                    .id("show-sidebar")
-                    .px(px(5.))
-                    .rounded(px(4.))
-                    .text_color(ui(0xffffff90))
-                    .hover(|d| d.bg(ui(0xffffff14)).text_color(ui(0xffffffee)))
-                    .child("⇥")
+                Self::icon_button("show-sidebar", "sidebar", false)
+                    .tooltip(|_, cx| cx.new(|_| Tooltip("Show Sidebar  ⌘B".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
             .when(need > 0, |d| {
@@ -3881,7 +3899,7 @@ impl WindowView {
     fn sidebar_heading(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Without other machines', every workspace is this Mac's.
         let lone = self.lone_workspace(LOCAL);
-        let button = |id: &'static str, label: &'static str, tip: &'static str| {
+        let button = |id: &'static str, icon: &'static str, tip: &'static str| {
             div()
                 .id(id)
                 // Shown on hover, like the sections' own +.
@@ -3890,12 +3908,10 @@ impl WindowView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .min_w(px(18.))
-                .h(px(18.))
+                .size(px(20.))
                 .rounded(px(4.))
-                .hover(|d| d.bg(ui(0xffffff14)).text_color(ui(0xffffffd0)))
-                .text_size(px(14.))
-                .child(label)
+                .hover(|d| d.bg(ui(0xffffff14)))
+                .children(Self::ui_icon(icon, 0xffffffa0, 13.))
                 .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
         };
         div()
@@ -3911,23 +3927,21 @@ impl WindowView {
             .text_color(ui(0xffffff66))
             .child(div().flex_1().child(if lone.is_some() { "Tabs" } else { "Workspaces" }))
             .child(
-                button("group-by-agent", "◆", "Group by agent")
-                    .text_size(px(10.))
+                button("group-by-agent", "group", "Group by agent")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_grouping(cx))),
             )
             .when_some(lone, |d, workspace| {
                 d.child(
-                    button("new-workspace", "⊞", "New Workspace  ⇧⌘N")
-                        .text_size(px(12.))
+                    button("new-workspace", "workspace", "New Workspace  ⇧⌘N")
                         .on_click(cx.listener(|this, _, _, cx| this.new_workspace(cx))),
                 )
-                .child(button("new-tab-here", "+", "New Tab  ⌘T").on_click(
+                .child(button("new-tab-here", "plus", "New Tab  ⌘T").on_click(
                     cx.listener(move |this, _, _, cx| this.open_tab_in(Some(workspace), cx)),
                 ))
             })
             .when(lone.is_none(), |d| {
                 d.child(
-                    button("new-workspace", "+", "New Workspace  ⇧⌘N")
+                    button("new-workspace", "plus", "New Workspace  ⇧⌘N")
                         .on_click(cx.listener(|this, _, _, cx| this.new_workspace(cx))),
                 )
             })
@@ -4087,33 +4101,19 @@ impl WindowView {
             .child(Self::titlebar("sidebar-titlebar").absolute().top_0().left_0().right_0().h(px(TITLEBAR_HEIGHT)))
             .child(self.sidebar_edge(cx))
             .child(
-                div()
-                    .id("hide-sidebar")
+                Self::icon_button("hide-sidebar", "sidebar", false)
                     .absolute()
-                    .top(px(7.))
+                    .top(px(5.))
                     .right(px(8.))
-                    .px(px(5.))
-                    .rounded(px(4.))
-                    .text_size(px(11.5))
-                    .text_color(ui(0xffffff70))
-                    .hover(|d| d.bg(ui(0xffffff14)).text_color(ui(0xffffffee)))
-                    .child("⇤")
+                    .tooltip(|_, cx| cx.new(|_| Tooltip("Hide Sidebar  ⌘B".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
             // Activity, in place of the terminal, and back (⇧⌘A).
             .child(
-                div()
-                    .id("toggle-activity")
+                Self::icon_button("toggle-activity", "activity", self.showing_activity())
                     .absolute()
-                    .top(px(7.))
-                    .right(px(30.))
-                    .px(px(5.))
-                    .rounded(px(4.))
-                    .text_size(px(11.5))
-                    .text_color(if self.showing_activity() { ui(0x8fb4ffff) } else { ui(0xffffff70) })
-                    .when(self.showing_activity(), |d| d.bg(ui(0xffffff14)))
-                    .hover(|d| d.bg(ui(0xffffff14)).text_color(ui(0xffffffee)))
-                    .child("◔")
+                    .top(px(5.))
+                    .right(px(34.))
                     .tooltip(|_, cx| cx.new(|_| Tooltip("Activity  ⇧⌘A".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_activity(cx))),
             )
@@ -4151,8 +4151,8 @@ impl WindowView {
             .when(mismatch, |d| {
                 d.child(Self::banner(
                     "restart-server",
-                    "Server is a different build",
-                    "Restarting it reopens your tabs",
+                    "Server on another build",
+                    "Your tabs reopen",
                     "Restart",
                     app_state::restart_server,
                 ))
@@ -4515,13 +4515,9 @@ impl WindowView {
             .map(|&(id, r)| {
                 let state = self.pane_state(id, cx);
                 let title = state.map_or_else(|| "shell".to_owned(), |s| s.info.title.clone());
-                let folder = state.and_then(|s| s.info.cwd.as_ref()).map(|cwd| {
-                    match home.as_ref().and_then(|home| cwd.strip_prefix(home).ok()) {
-                        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
-                        Some(rest) => format!("~/{}", rest.display()),
-                        None => cwd.display().to_string(),
-                    }
-                });
+                let folder = state
+                    .and_then(|s| s.info.cwd.as_ref())
+                    .map(|cwd| short_folder(cwd, home.as_deref()));
                 let icon = crate::program_icons::program_icon(
                     state.and_then(|s| s.agent.as_deref()),
                     state.and_then(|s| s.info.process.as_deref()),
@@ -4574,13 +4570,14 @@ impl WindowView {
                     )
                     .child(
                         Self::one_line(title)
-                            .flex_shrink()
-                            .min_w_0()
+                            .flex_none()
+                            .max_w(gpui::relative(0.6))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ui(if is_focused { 0xffffffdd } else { 0xffffff88 })),
                     )
                     .children(folder.map(|folder| {
                         Self::one_line(folder).flex_shrink().min_w_0().text_color(ui(0xffffff55))
+                            .whitespace_nowrap()
                     }))
                     // (Zoom and close at the right end.)
                     .child(div().flex_1())
@@ -4774,6 +4771,40 @@ pub fn window_bounds(saved: &SavedWindow) -> WindowBounds {
         WindowBounds::Maximized(rect)
     } else {
         WindowBounds::Windowed(rect)
+    }
+}
+
+/// What a sidebar row says beside its title, less the agent's own name:
+/// its icon says that.
+fn without_agent_name(state: &PaneState, detail: Option<String>) -> Option<String> {
+    detail.filter(|detail| state.agent.as_deref() != Some(detail.as_str()))
+}
+
+/// A pane's folder for its header: from home as `~`, and only its last
+/// two parts (`…/github/artty`), the end being what tells it apart.
+fn short_folder(cwd: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    let (prefix, rest) = match home.and_then(|home| cwd.strip_prefix(home).ok()) {
+        Some(rest) => ("~", rest),
+        None => ("", cwd),
+    };
+    let parts: Vec<String> = rest
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    match parts.len() {
+        0 => {
+            if prefix.is_empty() {
+                "/".to_owned()
+            } else {
+                "~".to_owned()
+            }
+        },
+        1 | 2 if !prefix.is_empty() => format!("~/{}", parts.join("/")),
+        1 | 2 => format!("/{}", parts.join("/")),
+        n => format!("…/{}", parts[n - 2..].join("/")),
     }
 }
 
@@ -5167,22 +5198,10 @@ impl Render for WindowView {
                             .children(self.sidebar_hidden.then(|| self.folded_sidebar_bar(cx)))
                             // The agent's thread beside the terminal (⇧⌘J).
                             .child(
-                                div()
-                                    .id("show-thread")
+                                Self::icon_button("show-thread", "thread", self.panel_shown())
                                     .absolute()
-                                    .right(px(32.))
-                                    .top(px(7.))
-                                    .px(px(5.))
-                                    .rounded(px(4.))
-                                    .text_size(px(10.5))
-                                    .text_color(if self.panel_shown() {
-                                        ui(0x9ece6aff)
-                                    } else {
-                                        ui(0xffffff70)
-                                    })
-                                    .when(self.panel_shown(), |d| d.bg(ui(0xffffff14)))
-                                    .hover(|d| d.bg(ui(0xffffff14)).text_color(ui(0xffffffee)))
-                                    .child("◆")
+                                    .right(px(34.))
+                                    .top(px(5.))
                                     .tooltip(|_, cx| {
                                         cx.new(|_| Tooltip("Agent thread  ⇧⌘J".into())).into()
                                     })
@@ -5195,20 +5214,19 @@ impl Render for WindowView {
                             )
                             // The files drawer's way in (⌘⇧E), as the sidebar's.
                             .child(
-                                div()
-                                    .id("show-files")
+                                Self::icon_button("show-files", "drawer", false)
                                     .absolute()
                                     .right(px(8.))
-                                    .top(px(7.))
-                                    .px(px(5.))
-                                    .rounded(px(4.))
-                                    .text_size(px(11.5))
-                                    .text_color(ui(0xffffff70))
-                                    .hover(|d| d.bg(ui(0xffffff14)).text_color(ui(0xffffffee)))
-                                    .child("⇤")
+                                    .top(px(5.))
+                                    .tooltip(|_, cx| {
+                                        cx.new(|_| Tooltip("Files  ⇧⌘E".into())).into()
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx))),
                             )
-                            .child(Self::one_line(title).min_w_0()),
+                            // (A split's panes' headers have their titles.)
+                            .when(!headed || self.showing_view(), |d| {
+                                d.child(Self::one_line(title).min_w_0())
+                            }),
                     )
                     .when(self.showing_activity(), |d| {
                         d.child(div().flex_1().min_h_0().child(self.activity_view(cx)))
@@ -5518,4 +5536,22 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-i", ToggleBroadcast, None),
         KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_shortened_from_their_start() {
+        let home = std::path::Path::new("/Users/me");
+        let short = |path: &str| short_folder(std::path::Path::new(path), Some(home));
+        assert_eq!(short("/Users/me"), "~");
+        assert_eq!(short("/Users/me/notes"), "~/notes");
+        assert_eq!(short("/Users/me/dev/artty"), "~/dev/artty");
+        assert_eq!(short("/Users/me/Documents/github/artty"), "…/github/artty");
+        assert_eq!(short("/srv/app"), "/srv/app");
+        assert_eq!(short("/home/other/src/web"), "…/src/web");
+        assert_eq!(short("/"), "/");
+    }
 }
