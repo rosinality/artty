@@ -126,8 +126,10 @@ actions!(
 
 /// How narrow and wide dragging the sidebar's edge makes it.
 const SIDEBAR_MIN: f32 = 184.;
-/// Between the sidebar's rows and its edge (the cards are `MARGIN` past it).
-const SIDEBAR_INSET: f32 = 4.;
+/// Between the sidebar's rows and its edge (the cards are `MARGIN` past it):
+/// none, so every gap is `MARGIN` (the window's edge to the rows, the rows
+/// to the cards, a card to the next and to the window's edge).
+const SIDEBAR_INSET: f32 = 0.;
 const SIDEBAR_MAX: f32 = 480.;
 /// The last column of a tab row: its ⌘N label, or the close button.
 const TAB_LABEL_WIDTH: f32 = 22.;
@@ -141,7 +143,7 @@ const HEADER: f32 = 22.;
 pub(crate) const SECTION_TEXT: f32 = 12.;
 /// Panes are cards on the window's (darker) background: this far from its
 /// edges and each other, their text this far in from their own edges.
-const MARGIN: f32 = 6.;
+const MARGIN: f32 = 8.;
 const CARD_PAD: f32 = 9.;
 const CARD_RADIUS: f32 = 10.;
 /// From a pane's text to the window's edge.
@@ -4131,27 +4133,28 @@ impl WindowView {
             // The titlebar goes on above the sidebar, behind the window buttons.
             .child(Self::titlebar("sidebar-titlebar").absolute().top_0().left_0().right_0().h(px(TITLEBAR_HEIGHT)))
             .child(
+                // (Their right end lines up with the rows'.)
                 Self::icon_button("hide-sidebar", "sidebar", false)
                     .absolute()
                     .top(px(5.))
-                    .right(px(8.))
+                    .right(px(SIDEBAR_INSET))
                     .tooltip(|_, cx| cx.new(|_| Tooltip("Hide Sidebar  ⌘B".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
             // Activity, in place of the terminal, and back (⇧⌘A).
             .child(
-                self.thread_button(cx).absolute().top(px(5.)).right(px(58.)),
+                self.thread_button(cx).absolute().top(px(5.)).right(px(SIDEBAR_INSET + 50.)),
             )
-            .child(self.files_button(cx).absolute().top(px(5.)).right(px(33.)))
+            .child(self.files_button(cx).absolute().top(px(5.)).right(px(SIDEBAR_INSET + 25.)))
             .child(
                 Self::icon_button("toggle-activity", "activity", self.showing_activity())
                     .absolute()
                     .top(px(5.))
-                    .right(px(83.))
+                    .right(px(SIDEBAR_INSET + 75.))
                     .tooltip(|_, cx| cx.new(|_| Tooltip("Activity  ⇧⌘A".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_activity(cx))),
             )
-            .pl(px(6.))
+            .pl(px(MARGIN))
             .pr(px(SIDEBAR_INSET))
             .pb(px(6.))
             .text_size(px(13.5))
