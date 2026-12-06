@@ -2557,7 +2557,7 @@ impl WindowView {
             let phase = self.spinner_frame as f32 / SPINNER.len() as f32 * std::f32::consts::TAU;
             0.55 + 0.45 * phase.sin().abs()
         };
-        let ink: gpui::Rgba = ui(0xffffffb8);
+        let ink = gpui::rgba(crate::program_icons::color(name, crate::chrome::light()) << 8 | 0xf0);
         div()
             .relative()
             .size(px(ICON))
@@ -4565,7 +4565,10 @@ impl WindowView {
                     .children(
                         crate::program_icons::image(
                             icon,
-                            ui(if is_focused { 0xffffffc8 } else { 0xffffff80 }),
+                            gpui::rgba(
+                                crate::program_icons::color(icon, crate::chrome::light()) << 8
+                                    | if is_focused { 0xf0 } else { 0x99 },
+                            ),
                         )
                         .map(|image| gpui::img(image).size(px(13.)).flex_none()),
                     )

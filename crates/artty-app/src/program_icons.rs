@@ -30,8 +30,9 @@ pub fn program_icon(agent: Option<&str>, process: Option<&str>) -> &'static str 
     }
     let Some(process) = process else { return "shell" };
     // `python3.12`, `-fish` (a login shell), `/usr/bin/git`.
-    let name = process.rsplit('/').next().unwrap_or(process).trim_start_matches('-');
-    match name {
+    let name =
+        process.rsplit('/').next().unwrap_or(process).trim_start_matches('-').to_ascii_lowercase();
+    match name.as_str() {
         "fish" | "zsh" | "bash" | "sh" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "elvish"
         | "xonsh" | "login" => "shell",
         "git" | "lazygit" | "tig" | "gitui" | "jj" | "lazyjj" | "gh" => "git",
@@ -44,6 +45,26 @@ pub fn program_icon(agent: Option<&str>, process: Option<&str>) -> &'static str 
         | "gradle" | "mvn" | "swift" | "xcodebuild" | "just" => "build",
         _ => "program",
     }
+}
+
+/// `name`'s ink: its own color, muted to sit on the theme (deeper on a
+/// light one), as `0xRRGGBB`.
+pub fn color(name: &str, light: bool) -> u32 {
+    let (dark, on_light) = match name {
+        "claude" => (0xe08a63, 0xb85a33),
+        "codex" => (0x9fd8c8, 0x2f7f6c),
+        "gemini" => (0x8fa8ff, 0x3f5fd6),
+        "agent" => (0xc4a6ff, 0x7350c8),
+        "shell" => (0x9ece6a, 0x3f7f2a),
+        "git" => (0xf0835a, 0xc0482a),
+        "editor" => (0x7dcf8e, 0x2f8a46),
+        "node" => (0x8fd16a, 0x4a8a24),
+        "python" => (0xf2cc60, 0x9a7400),
+        "remote" => (0x7dcfff, 0x1f7fae),
+        "build" => (0xe0af68, 0x9a6400),
+        _ => (0xb4bac6, 0x5b6170),
+    };
+    if light { on_light } else { dark }
 }
 
 thread_local! {
@@ -84,6 +105,8 @@ mod tests {
         assert_eq!(program_icon(None, Some("-fish")), "shell");
         assert_eq!(program_icon(None, Some("/usr/bin/git")), "git");
         assert_eq!(program_icon(None, Some("python3.12")), "python");
+        // (Xcode's, as macOS names it.)
+        assert_eq!(program_icon(None, Some("Python")), "python");
         assert_eq!(program_icon(None, Some("nvim")), "editor");
         assert_eq!(program_icon(None, Some("htop")), "program");
         assert_eq!(program_icon(None, None), "shell");
