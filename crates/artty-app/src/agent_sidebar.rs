@@ -21,6 +21,9 @@ pub(super) struct Known {
     away: HashSet<String>,
     /// Commands' finishing handed to agents (`artty when`), panes tagged.
     pub(super) whens: Vec<artty_core::control::WhenInfo>,
+    /// Every pane under another (its tab nests under that pane's tab),
+    /// panes tagged: as its server says (`Response::Agents`'s `under`).
+    pub(super) under: HashMap<PaneId, PaneId>,
 }
 
 /// The sidebar, grouped by agent: what's folded in it.
@@ -102,6 +105,17 @@ impl WindowView {
             .collect();
         let kept: Vec<(AgentInfo, String)> =
             known.agents.iter().filter(|(_, s)| away.contains(s)).cloned().collect();
+        let away_ids: HashSet<ServerId> = servers
+            .iter()
+            .filter(|(_, name, _)| away.contains(name))
+            .map(|(id, _, _)| *id)
+            .collect();
+        let kept_under: HashMap<PaneId, PaneId> = known
+            .under
+            .iter()
+            .filter(|(pane, _)| away_ids.contains(&ids::server_of(**pane)))
+            .map(|(&p, &u)| (p, u))
+            .collect();
         let asks: Vec<_> = servers
             .into_iter()
             .filter(|(_, _, status)| *status == app_state::Status::Connected)
@@ -112,6 +126,7 @@ impl WindowView {
             .collect();
         cx.spawn(async move |this, cx| {
             let mut found = kept;
+            let mut under = kept_under;
             let mut whens = Vec::new();
             for (server, name, answer, set) in asks {
                 if let Ok(Response::Whens { whens: theirs }) = set.await {
@@ -121,7 +136,10 @@ impl WindowView {
                         when
                     }));
                 }
-                if let Ok(Response::Agents { agents }) = answer.await {
+                if let Ok(Response::Agents { agents, under: theirs }) = answer.await {
+                    under.extend(
+                        theirs.into_iter().map(|(p, u)| (ids::tag(server, p), ids::tag(server, u))),
+                    );
                     found.extend(agents.into_iter().map(|mut agent| {
                         agent.pane = ids::tag(server, agent.pane);
                         agent.parent = agent.parent.map(|p| ids::tag(server, p));
@@ -134,10 +152,15 @@ impl WindowView {
                 let found = agents_view::nested(found);
                 let known = &mut this.known;
                 known.loading = false;
-                if known.agents != found || known.away != away || known.whens != whens {
+                if known.agents != found
+                    || known.away != away
+                    || known.whens != whens
+                    || known.under != under
+                {
                     known.agents = found;
                     known.away = away;
                     known.whens = whens;
+                    known.under = under;
                     cx.notify();
                 }
             });
@@ -433,10 +456,13 @@ impl WindowView {
     }
 
     /// A workspace's tabs in the sidebar's order: each followed by those
-    /// whose agent its agent started (in this workspace), and how deep.
+    /// under it (its agent started theirs, or they were put there), in
+    /// this workspace, and how deep.
     pub(super) fn nested_tabs(&self, tabs: &[TabLayout]) -> Vec<(usize, usize)> {
-        let parent_of: HashMap<PaneId, PaneId> =
+        // (A server from before `under` names only its agents' parents.)
+        let mut parent_of: HashMap<PaneId, PaneId> =
             self.known.agents.iter().filter_map(|(a, _)| Some((a.pane, a.parent?))).collect();
+        parent_of.extend(self.known.under.iter().map(|(&p, &u)| (p, u)));
         let tab_of = |pane: PaneId| tabs.iter().position(|t| t.root.panes().contains(&pane));
         let parents: Vec<Option<usize>> = tabs
             .iter()

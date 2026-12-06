@@ -602,6 +602,12 @@ impl Client {
         self.send(&ClientMessage::NewTab { window, workspace, spec: PaneSpec::default() })
     }
 
+    /// Move a tab into a new workspace after its own (with the tabs under
+    /// it in the sidebar).
+    pub fn tab_to_new_workspace(&self, workspace: WorkspaceId, tab: usize) -> Result<(), String> {
+        self.send(&ClientMessage::TabToNewWorkspace { workspace, tab })
+    }
+
     /// Close a tab: its programs stop.
     pub fn close_tab(&self, workspace: WorkspaceId, tab: usize) -> Result<(), String> {
         self.send(&ClientMessage::CloseTab { workspace, tab })

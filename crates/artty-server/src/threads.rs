@@ -268,6 +268,23 @@ impl Threads {
         }
     }
 
+    /// Handoff `id`'s card: whether it's answered a turn but its agent's
+    /// yet to say it's done.
+    pub fn handoff_not_done(&mut self, id: u64, now: bool) {
+        for (pane, thread) in &mut self.panes {
+            for entry in thread {
+                let ThreadItem::Handoff { ask, not_done, .. } = &mut entry.item else { continue };
+                if *ask != id || *not_done == now {
+                    continue;
+                }
+                *not_done = now;
+                if let Some(&key) = self.keys.get(pane) {
+                    self.store.put_entry(key, entry);
+                }
+            }
+        }
+    }
+
     /// The agent's conversation as it stands, back from `prompt` (its
     /// turn's): `kept`, the prompts still in it. Those before `prompt` that
     /// aren't were rewound past, with what followed each (replies, edits):

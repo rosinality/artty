@@ -441,7 +441,10 @@ impl Asks {
             warning: ask.warning.clone(),
             text,
             back: ask.handoff.is_some_and(|h| h.back),
-            owed: ask.handoff.is_some_and(|h| h.owed()) && ask.done.is_none(),
+            // (Answered a turn: one still at work isn't "not done" yet.)
+            owed: ask.state == AskState::Answered
+                && ask.handoff.is_some_and(|h| h.owed())
+                && ask.done.is_none(),
             done: ask.done.as_ref().map(|(_, text)| text.clone()),
             done_failed: ask.done.as_ref().is_some_and(|(failed, _)| *failed),
         })
@@ -500,10 +503,12 @@ impl Asks {
         }
     }
 
-    /// `pane`'s agent owes an `artty done` (it mustn't be put to sleep:
-    /// nothing would wake it to say so).
+    /// `pane`'s agent answered a turn of work handed to it but owes an
+    /// `artty done` (it mustn't be put to sleep: nothing would wake it to
+    /// say so; one at work is an ask pending).
     pub fn owes_done(&self, pane: PaneId) -> bool {
-        self.asks.values().any(|a| a.pane == pane && a.handoff.is_some_and(|h| h.owed()))
+        let owes = |a: &Ask| a.state == AskState::Answered && a.handoff.is_some_and(|h| h.owed());
+        self.asks.values().any(|a| a.pane == pane && owes(a))
     }
 
     /// `pane`'s agent's session ended (it quit), as its hooks said.

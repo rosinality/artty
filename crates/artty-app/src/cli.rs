@@ -38,6 +38,7 @@ pub const COMMANDS: &[&str] = &[
     "focus",
     "close",
     "rename",
+    "nest",
     "sleep",
     "wake",
     "settings",
@@ -216,6 +217,12 @@ artty, your own pane is found automatically:
                                          (OSC 7577)
   artty wake [N]                         bring it back, as a restart would (a
                                          key typed into it wakes it too)
+  artty nest [--tab N] --under P | --none
+                                         put the tab holding pane N under the tab
+                                         holding pane P in the sidebar (a group,
+                                         in one workspace; an agent's tab is
+                                         under the agent's that started it
+                                         already), or under none
   artty rename [--tab N] TITLE           name the tab holding pane N (empty
                                          title: back to automatic)
   artty notify [--tab N] [--title T] BODY
@@ -399,6 +406,10 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             "--always" => _ = flags.insert("always", args.value("--always")?),
             "--dismiss" => _ = flags.insert("dismiss", args.value("--dismiss")?),
             "--after" => _ = flags.insert("after", args.value("--after")?),
+            "--under" => _ = flags.insert("under", args.value("--under")?),
+            "--none" => {
+                switches.insert("none");
+            },
             "--raw" | "--no-wait" | "--list" | "--abandon" | "--all" | "--follow" | "--text"
             | "--keep-running" | "--new" | "--done" | "--failed" | "--every" | "--back"
             | "--wait" => {
@@ -709,6 +720,19 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 .or(tab)
                 .ok_or(format!("{command}: which tab?"))?;
             if command == "focus" { Request::Focus { tab: id } } else { Request::Close { tab: id } }
+        },
+        "nest" => {
+            let under = flags
+                .get("under")
+                .map(|u| u.parse().map_err(|_| format!("--under: {u} isn't a pane's id")))
+                .transpose()?;
+            match (under, switches.contains("none")) {
+                (Some(_), true) | (None, false) => {
+                    return Err("nest: --under P (a pane's id), or --none".into());
+                },
+                _ => {},
+            }
+            Request::Nest { tab: tab.or_else(own_tab), under }
         },
         "rename" => Request::Rename { tab: tab.or_else(own_tab), title: rest.join(" ") },
         "sleep" | "wake" => {
@@ -1225,11 +1249,11 @@ fn print_response(response: Response, json: bool) -> Result<i32, String> {
             }
             Ok(0)
         },
-        Response::Agents { agents } if json => {
+        Response::Agents { agents, .. } if json => {
             println!("{}", serde_json::to_string_pretty(&agents).unwrap_or_default());
             Ok(0)
         },
-        Response::Agents { agents } => {
+        Response::Agents { agents, .. } => {
             for agent in &agents {
                 let state = serde_json::to_value(agent.state).unwrap_or_default();
                 let mut notes = Vec::new();
@@ -2041,7 +2065,7 @@ fn events(
         // Each pane's agent, by name (asked again for one not yet known).
         if text
             && found.iter().any(|e| !names.contains_key(&e.pane))
-            && let Ok(Response::Agents { agents }) =
+            && let Ok(Response::Agents { agents, .. }) =
                 send(&Request::Agents, Some(Duration::from_secs(5)))
         {
             names.extend(agents.into_iter().map(|a| (a.pane, a.agent)));

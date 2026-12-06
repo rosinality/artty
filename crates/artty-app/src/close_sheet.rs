@@ -10,6 +10,8 @@ pub enum Closing {
     /// The tab with this pane (found again then, should tabs have moved).
     Tab(PaneId),
     Pane(PaneId),
+    /// A tab and those under it in the sidebar: every pane of theirs.
+    Group(Vec<PaneId>),
 }
 
 /// What's asked.
@@ -51,6 +53,29 @@ impl WindowView {
         }
     }
 
+    /// Close the tab at `index` and those under it, asking first if
+    /// something runs in any.
+    pub(super) fn close_group_asking(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mut panes = self.tab_panes(index);
+        for under in self.group_under(index) {
+            panes.extend(self.tab_panes(under));
+        }
+        let running = self.running_in(&panes, cx);
+        match running.is_empty() {
+            true => self.close_panes(panes, cx),
+            false => {
+                self.close_sheet = Some(CloseSheet { closing: Closing::Group(panes), running });
+                cx.notify();
+            },
+        }
+    }
+
+    fn close_panes(&mut self, panes: Vec<PaneId>, cx: &mut Context<Self>) {
+        for pane in panes {
+            self.send(ClientMessage::ClosePane { pane }, cx);
+        }
+    }
+
     /// Close `pane`, asking first if something runs in it.
     pub(super) fn close_pane_asking(&mut self, pane: PaneId, cx: &mut Context<Self>) {
         let running = self.running_in(&[pane], cx);
@@ -66,6 +91,7 @@ impl WindowView {
         let Some(sheet) = self.close_sheet.take() else { return };
         match sheet.closing {
             Closing::Pane(pane) => self.send(ClientMessage::ClosePane { pane }, cx),
+            Closing::Group(panes) => self.close_panes(panes, cx),
             Closing::Tab(pane) => {
                 if let Some(index) =
                     (0..self.places.len()).find(|&i| self.tab_panes(i).contains(&pane))
@@ -105,6 +131,7 @@ impl WindowView {
         let title = match sheet.closing {
             Closing::Tab(_) => "Close this tab?",
             Closing::Pane(_) => "Close this pane?",
+            Closing::Group(_) => "Close this tab and those under it?",
         };
         let note = match sheet.running.as_slice() {
             [one] => format!("{one} is running in it, and will end."),

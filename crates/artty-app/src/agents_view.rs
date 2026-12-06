@@ -600,7 +600,7 @@ impl WindowView {
         cx.spawn(async move |this, cx| {
             let mut found = Vec::new();
             for (server, name, answer) in asks {
-                if let Ok(Response::Agents { agents }) = answer.await {
+                if let Ok(Response::Agents { agents, .. }) = answer.await {
                     found.extend(agents.into_iter().map(|mut agent| {
                         agent.pane = ids::tag(server, agent.pane);
                         agent.parent = agent.parent.map(|p| ids::tag(server, p));
@@ -1742,9 +1742,12 @@ impl WindowView {
                 error,
                 forwarded,
                 back,
+                not_done,
             } => {
                 use artty_core::control::AskState;
                 let (word, color) = match state {
+                    // A turn's reply, but not said done: the answer's to come.
+                    AskState::Answered if *not_done => ("answered a turn · not done yet", WAITING),
                     AskState::Queued => ("waiting for its turn", 0xffffff80),
                     AskState::Delivering => ("being given to it", BUSY),
                     AskState::Running => ("working on it", BUSY),
@@ -1786,8 +1789,17 @@ impl WindowView {
                             .text_color(ui(color))
                             .child(format!("{} {word}", to.title)),
                     )
+                    .when(*not_done, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(ui(0xffffff70))
+                                .child("its last turn's reply:"),
+                        )
+                    })
                     .children(reply.as_ref().map(|reply| {
                         div()
+                            .when(*not_done, |d| d.opacity(0.7))
                             .px(px(9.))
                             .py(px(6.))
                             .rounded(px(7.))
@@ -1811,7 +1823,13 @@ impl WindowView {
                             div()
                                 .text_size(px(11.))
                                 .text_color(ui(0xffffff70))
-                                .child(format!("↩ its answer comes back to {here}")),
+                                .child(match not_done {
+                                    true => format!(
+                                        "↩ its answer comes back to {here} once it says it's \
+                                         done (artty done)"
+                                    ),
+                                    false => format!("↩ its answer comes back to {here}"),
+                                }),
                         )
                     })
                     .when(offer, |d| {

@@ -227,10 +227,21 @@ fn an_agent_hands_work_on_and_hears_once_its_done() {
     assert!(stdout(&out).contains("not done"), "{}", stdout(&out));
     let (text, _) = wait_for_prompt(&scratch, &asker, &format!("[artty ask {id} not done: "));
     assert!(text.contains(&format!("echo: {reminder}")), "its last reply: {text}");
+    // The asker's card says so, till it's done.
+    let card = |id: &str| {
+        handoffs(&scratch, &asker)
+            .into_iter()
+            .find(|c| c["ask"].as_u64() == id.parse().ok())
+            .unwrap()
+    };
+    assert_eq!(card(&id)["not_done"], true, "{}", card(&id));
     let out = scratch.artty(&["done", &id, "all of them, in logout_test.rs"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let (text, _) = wait_for_prompt(&scratch, &asker, &format!("[artty ask {id} done by "));
     assert!(text.ends_with("all of them, in logout_test.rs"), "{text}");
+    let done = card(&id);
+    assert!(done["not_done"].is_null(), "{done}");
+    assert_eq!(done["reply"], "all of them, in logout_test.rs", "{done}");
     let again = scratch.artty(&["done", &id, "again"]);
     assert!(stderr(&again).contains("already said done"), "{}", stderr(&again));
 

@@ -235,6 +235,13 @@ pub enum Request {
     Focus {
         tab: SessionId,
     },
+    /// Put the tab holding pane `tab` under the tab holding pane `under`
+    /// in the sidebar (a group, in the same workspace), or, `None`, under
+    /// none (out of the one it was in, even one its agent's starter's).
+    Nest {
+        tab: Option<SessionId>,
+        under: Option<SessionId>,
+    },
     /// Name the tab holding pane `tab`; an empty title goes back to automatic.
     Rename {
         tab: Option<SessionId>,
@@ -754,9 +761,14 @@ pub struct AgentInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     /// The pane of the agent that started it (or whose conversation it's a
-    /// copy of), while that's open.
+    /// copy of), while that's open; or the pane its tab was put under
+    /// (`artty nest`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<SessionId>,
+    /// It owes another agent an `artty done` (work handed to it, answered
+    /// a turn but not said done).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owes: bool,
     /// The name given its tab (`artty rename`, the app's Rename Tab), not
     /// the title its program sets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -855,6 +867,10 @@ pub enum ThreadItem {
         /// It was sent to be brought back once answered.
         #[serde(default)]
         back: bool,
+        /// Answered a turn, but its agent hasn't said it's done (`artty
+        /// done`): the answer comes back once it does.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        not_done: bool,
     },
     /// Files it changed in a turn (its edit tools', as its hooks report).
     Edited { files: Vec<FileEdit> },
@@ -989,6 +1005,10 @@ impl HookEvent {
 /// `[artty ask N done by NAME]` (or `N answered by`, `N failed:`, `N not
 /// done:`).
 pub const ANSWER_BACK: &str = "[artty ask ";
+
+/// How artty's reminder to an agent that ended a turn of handed-on work
+/// without saying it's done (`artty done`) starts.
+pub const DONE_REMINDER: &str = "[artty: ask ";
 
 /// An ask, as `artty ask` reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1148,6 +1168,12 @@ pub enum Response {
     },
     Agents {
         agents: Vec<AgentInfo>,
+        /// Every pane under another (its tab nests under that pane's tab in
+        /// the sidebar, in the same workspace): an agent's under the one
+        /// that started it, or as put (`artty nest`). Pane, then the pane
+        /// it's under.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        under: Vec<(SessionId, SessionId)>,
     },
     ThreadHits {
         hits: Vec<ThreadHit>,

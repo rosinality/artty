@@ -329,7 +329,7 @@ impl Conn {
 
     fn agents(&self) -> Result<Vec<AgentInfo>, String> {
         match self.ask(&Request::Agents, Duration::from_secs(10))? {
-            Response::Agents { agents } => Ok(agents),
+            Response::Agents { agents, .. } => Ok(agents),
             _ => Err("unexpected answer".into()),
         }
     }
@@ -784,7 +784,7 @@ fn local_agent(name: &str, what: &str) -> Result<SessionId, String> {
         return Ok(pane);
     }
     let agents = match send(&Request::Agents, Some(Duration::from_secs(10)))? {
-        Response::Agents { agents } => agents,
+        Response::Agents { agents, .. } => agents,
         Response::Error { message } => return Err(message),
         _ => return Err(format!("{what}: unexpected answer")),
     };

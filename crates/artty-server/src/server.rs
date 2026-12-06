@@ -395,6 +395,10 @@ pub(crate) struct Server {
     /// a pane copies (listed under it; not started by it, so not counted
     /// in how deep agents start agents).
     copied_from: HashMap<PaneId, PaneId>,
+    /// Tabs put under another's in the sidebar, or under none (`artty
+    /// nest`), by pane: over `parents` and `copied_from`.
+    nests: HashMap<PaneId, Option<PaneId>>,
+    last_kept_nests: Option<String>,
     /// Commands' finishing handed to agents (`artty when`), and the next's id.
     whens: Vec<crate::when::When>,
     routes: Vec<crate::routes::Route>,
@@ -721,6 +725,8 @@ impl Server {
             edits: crate::edits::Edits::default(),
             parents: HashMap::new(),
             copied_from: HashMap::new(),
+            nests: HashMap::new(),
+            last_kept_nests: None,
             whens: Vec::new(),
             routes: Vec::new(),
             last_kept_routes: None,
@@ -1653,13 +1659,61 @@ impl Server {
             return;
         }
         let before = self.focused_pane();
+        let group = self.group_below(workspace, from);
         let Some(tab) = self.take_tab(workspace, from) else { return };
         // The source may have closed (and with it, a window), but not the target.
         let target = self.workspaces.get_mut(&to_workspace).unwrap();
         let to = to.min(target.tabs.len());
         target.tabs.insert(to, tab);
+        // Those under it go with it, after it.
+        self.bring_group(&group, workspace, to_workspace, to + 1);
         self.select_tab(to_workspace, to);
         self.report_focus_change(before);
+    }
+
+    /// The tabs under the tab at `tab` in `workspace` in the sidebar (its
+    /// group, and theirs, in order), each by its first pane.
+    fn group_below(&self, workspace: WorkspaceId, tab: usize) -> Vec<PaneId> {
+        let Some(state) = self.workspaces.get(&workspace) else { return Vec::new() };
+        let panes: Vec<Vec<PaneId>> = state.tabs.iter().map(|t| t.root.panes()).collect();
+        let tab_of = |pane: PaneId| panes.iter().position(|ps| ps.contains(&pane));
+        // Each tab's: the first of its panes under another tab's.
+        let parent: Vec<Option<usize>> = panes
+            .iter()
+            .enumerate()
+            .map(|(i, ps)| ps.iter().filter_map(|&p| tab_of(self.under(p)?)).find(|&t| t != i))
+            .collect();
+        let mut group = Vec::new();
+        let mut seen = HashSet::from([tab]);
+        let mut next = vec![tab];
+        while let Some(at) = next.pop() {
+            for (i, p) in parent.iter().enumerate() {
+                if *p == Some(at) && seen.insert(i) {
+                    group.push(i);
+                    next.push(i);
+                }
+            }
+        }
+        group.sort_unstable();
+        group.into_iter().filter_map(|i| panes[i].first().copied()).collect()
+    }
+
+    /// Move the tabs `group` names (by a pane) from `from` into `to`, at
+    /// `at` on, in order.
+    fn bring_group(&mut self, group: &[PaneId], from: WorkspaceId, to: WorkspaceId, at: usize) {
+        for (k, &pane) in group.iter().enumerate() {
+            let Some(index) = self
+                .workspaces
+                .get(&from)
+                .and_then(|w| w.tabs.iter().position(|t| t.root.contains(pane)))
+            else {
+                continue;
+            };
+            let Some(tab) = self.take_tab(from, index) else { continue };
+            let Some(target) = self.workspaces.get_mut(&to) else { return };
+            let at = (at + k).min(target.tabs.len());
+            target.tabs.insert(at, tab);
+        }
     }
 
     /// Move a workspace to index `to` among `window`'s, closing the window it
@@ -1696,8 +1750,15 @@ impl Server {
             return;
         }
         let before = self.focused_pane();
+        let group = self.group_below(workspace, tab);
+        // (Not the whole workspace: that would change nothing.)
+        if group.len() + 1 >= self.workspaces[&workspace].tabs.len() {
+            return;
+        }
         let Some(moved) = self.take_tab(workspace, tab) else { return };
         let new = self.add_workspace(Workspace::new(None, vec![moved], 0));
+        // Those under it go with it.
+        self.bring_group(&group, workspace, new, 1);
         let state = self.windows.get_mut(&window).unwrap();
         state.workspaces.insert(index + 1, new);
         state.active = index + 1;
@@ -1853,6 +1914,7 @@ impl Server {
         self.edits.pane_closed(pane);
         self.parents.remove(&pane);
         self.copied_from.remove(&pane);
+        self.nests.remove(&pane);
         // (What watched it goes; one handled by its agent is kept: said
         // when it fires.)
         self.whens.retain(|w| w.pane != pane);
@@ -3330,6 +3392,7 @@ impl Server {
             error: None,
             forwarded: None,
             back,
+            not_done: false,
         };
         self.threads.add(here, card);
         if back && until_done {
@@ -3337,6 +3400,56 @@ impl Server {
             self.asks.append(ask, &done_note(ask, &asker));
         }
         self.keep(Instant::now());
+    }
+
+    /// The pane `pane`'s tab is under in the sidebar, if one: where it was
+    /// put (`artty nest`), else the agent that started it, or whose
+    /// conversation it's a copy of.
+    fn under(&self, pane: PaneId) -> Option<PaneId> {
+        let auto = || self.parents.get(&pane).or(self.copied_from.get(&pane)).copied();
+        let under = match self.nests.get(&pane) {
+            Some(put) => *put,
+            None => auto(),
+        };
+        under.filter(|p| self.panes.contains_key(p))
+    }
+
+    /// Put `tab`'s tab (all its panes) under `under`'s, or under none.
+    fn nest(&mut self, tab: PaneId, under: Option<PaneId>) -> Result<(), String> {
+        let (workspace, index) = self.place_of(tab).ok_or(format!("no pane {tab}"))?;
+        let panes = self.workspaces[&workspace].tabs[index].root.panes();
+        if let Some(under) = under {
+            let (theirs, _) = self.place_of(under).ok_or(format!("no pane {under}"))?;
+            if panes.contains(&under) {
+                return Err("nest: a tab can't go under itself".into());
+            }
+            if theirs != workspace {
+                return Err(format!(
+                    "nest: pane {under} is in another workspace (a tab goes under one in its own)"
+                ));
+            }
+            // Not under one of its own (a loop).
+            let mut at = Some(under);
+            let mut seen = HashSet::new();
+            while let Some(pane) = at.filter(|&p| seen.insert(p)) {
+                let tab_panes =
+                    self.place_of(pane).map(|(w, t)| self.workspaces[&w].tabs[t].root.panes());
+                if tab_panes.as_ref().is_some_and(|ps| ps.iter().any(|p| panes.contains(p))) {
+                    return Err(format!(
+                        "nest: pane {under}'s tab is under this one: take it out first"
+                    ));
+                }
+                let tab_panes = tab_panes.unwrap_or_default();
+                at = tab_panes
+                    .iter()
+                    .find_map(|&p| self.under(p).filter(|u| !tab_panes.contains(u)));
+            }
+        }
+        for pane in panes {
+            self.nests.insert(pane, under);
+        }
+        self.keep(Instant::now());
+        Ok(())
     }
 
     /// Whether an agent runs in `pane` (one its asks' answers can be given).
@@ -3408,6 +3521,7 @@ impl Server {
         // Nobody to tell any more.
         if !self.panes.contains_key(&h.pane) {
             self.asks.update_handoff(id, |h| (h.settled, h.synced) = (true, true));
+            self.threads.handoff_not_done(id, false);
             self.keep(now);
             return;
         }
@@ -3437,6 +3551,7 @@ impl Server {
             },
             AskState::Cancelled => {
                 self.asks.update_handoff(id, |h| (h.settled, h.synced) = (true, true));
+                self.threads.handoff_not_done(id, false);
                 self.keep(now);
                 return;
             },
@@ -3453,15 +3568,17 @@ impl Server {
             self.settle(id, message, info.state, None, Some("its agent quit".into()));
             return;
         }
+        self.threads.handoff_not_done(id, true);
         match h.reminder {
             None => {
                 let asker = self.agent_name(h.pane);
                 let text = format!(
-                    "[artty: ask {id}, from {asker}] You ended a turn without saying it's done. \
+                    "{}{id}, from {asker}] You ended a turn without saying it's done. \
                      If it's finished, run `artty done {id} \"what you did or found\"` now \
                      (`--failed \"why\"` if it can't be done). If you're still at it (a \
                      background task, waiting on something), say what's left and carry on; run \
-                     it once it's finished."
+                     it once it's finished.",
+                    artty_core::control::DONE_REMINDER
                 );
                 match self.add_ask(info.pane, text, false, Some(h.pane)) {
                     Ok(reminder) => self.asks.update_handoff(id, |h| h.reminder = Some(reminder)),
@@ -3501,6 +3618,7 @@ impl Server {
         error: Option<String>,
     ) {
         let Some(h) = self.asks.handoff(id) else { return };
+        self.threads.handoff_not_done(id, false);
         let asked = self.asks.info(id).map(|i| i.pane);
         let forwarded = match self.add_ask(h.pane, message, false, asked) {
             Ok(ask) => Some(ask),
@@ -4492,6 +4610,11 @@ impl Server {
             | Request::ThreadClear { .. }
             | Request::Sessions { .. }
             | Request::Conversation { .. } => unreachable!("handled before"),
+            Request::Nest { tab, under } => {
+                let tab = self.resolve(tab)?;
+                self.nest(tab, under)?;
+                Response::Ok
+            },
             Request::AskForward { id } => {
                 let ask = self.forward(id)?;
                 self.pump_asks(Instant::now());
@@ -4552,12 +4675,8 @@ impl Server {
                             unread: self.replies.unread_in(id),
                             ask: self.asks.running_in(id),
                             session: pane.agent_session().map(str::to_owned),
-                            parent: self
-                                .parents
-                                .get(&id)
-                                .or(self.copied_from.get(&id))
-                                .copied()
-                                .filter(|p| self.panes.contains_key(p)),
+                            parent: self.under(id),
+                            owes: self.asks.owes_done(id),
                             named: self
                                 .place_of(id)
                                 .and_then(|(w, t)| self.workspaces.get(&w)?.tabs.get(t))
@@ -4566,7 +4685,10 @@ impl Server {
                     })
                     .collect();
                 agents.sort_by_key(|a| a.pane);
-                Response::Agents { agents }
+                let mut under: Vec<(PaneId, PaneId)> =
+                    self.panes.keys().filter_map(|&p| Some((p, self.under(p)?))).collect();
+                under.sort_unstable();
+                Response::Agents { agents, under }
             },
             Request::When { tab, failed, every, ask, agent, note } => {
                 use crate::when::{Handler, When};
@@ -4704,6 +4826,7 @@ impl Server {
             },
             Request::AskCancel { id, abandon } => {
                 self.asks.cancel(id, abandon, Instant::now())?;
+                self.threads.handoff_not_done(id, false);
                 Response::Ask { ask: self.asks.info(id).ok_or("no such ask")? }
             },
             Request::Notify { tab, title, body } => {
@@ -5786,6 +5909,23 @@ impl Server {
         // Which agent started which, by their threads' keys (panes' ids
         // change in a restart).
         // (`true`: a copy, listed under the agent it copies.)
+        // Tabs put under others (or under none), likewise.
+        let mut nests: Vec<(u64, Option<u64>)> = self
+            .nests
+            .iter()
+            .filter(|(pane, _)| self.panes.contains_key(pane))
+            .map(|(&pane, under)| {
+                let under = under.filter(|u| self.panes.contains_key(u));
+                (self.threads.key(pane), under.map(|u| self.threads.key(u)))
+            })
+            .collect();
+        nests.sort_unstable();
+        if let Ok(json) = serde_json::to_string(&nests)
+            && self.last_kept_nests.as_ref() != Some(&json)
+        {
+            self.threads.store().set_record("nests", &json);
+            self.last_kept_nests = Some(json);
+        }
         let mut parents: Vec<(PaneId, PaneId, bool)> = self
             .parents
             .iter()
@@ -5892,6 +6032,23 @@ impl Server {
             .record("parents")
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
+        let nests: Vec<(u64, Option<u64>)> = self
+            .threads
+            .store()
+            .record("nests")
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        for (pane, under) in nests {
+            let Some(pane) = self.threads.pane_of(pane) else { continue };
+            match under {
+                None => _ = self.nests.insert(pane, None),
+                Some(under) => {
+                    if let Some(under) = self.threads.pane_of(under) {
+                        self.nests.insert(pane, Some(under));
+                    }
+                },
+            }
+        }
         let kept: Vec<crate::when::Kept> = self
             .threads
             .store()

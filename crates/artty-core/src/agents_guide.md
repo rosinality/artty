@@ -80,7 +80,9 @@ own pane's id is in `$ARTTY_SESSION_ID`.
   agent (codex, gemini, agy too) in a new tab with that task; it prints the new
   pane's id, and the task's ask id on stderr. As with `artty ask`, the task
   ends with the note on saying it's done, and its `artty done` comes to you
-  as a message: don't check on it. With `--worktree BRANCH`, it
+  as a message: don't check on it. Its tab is under yours in the
+  sidebar (a group the user can fold); `artty nest --tab N --under P` puts
+  tab N under tab P (`--none`: out of its group). With `--worktree BRANCH`, it
   runs in a git worktree of the repository, `REPO.worktrees/BRANCH` on that
   branch; the worktree is removed when its tab closes if it has no changes
   (the branch stays). How deep agents may start agents is the user's

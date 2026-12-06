@@ -209,6 +209,11 @@ enum MenuCommand {
     /// wake it.
     Sleep(PaneId),
     Wake(PaneId),
+    /// The tab's group: folded or unfolded (by its first pane), the tab
+    /// taken out of the one it's in, the tab closed with those under it.
+    ToggleGroup(PaneId),
+    TakeOutOfGroup,
+    CloseGroup,
 }
 
 /// The pane a menu is for, if a pane's.
@@ -481,6 +486,9 @@ pub struct WindowView {
     /// its place in the sidebar and a pane of it (so a tab that moved meanwhile
     /// isn't taken for it). It asks Yes or No in the button's place.
     closing_tab: Option<(usize, PaneId)>,
+    /// Groups folded in the sidebar (those under a tab hidden), by the
+    /// tab's first pane.
+    folded_groups: HashSet<PaneId>,
     picker: Option<Picker>,
     /// The Activity view, when it's shown instead of the active tab.
     activity: Option<activity::Activity>,
@@ -683,6 +691,7 @@ impl WindowView {
             naming_new_workspace: false,
             closing_workspace: None,
             closing_tab: None,
+            folded_groups: HashSet::new(),
             picker: None,
             activity: None,
             agents: None,
@@ -1833,6 +1842,9 @@ impl WindowView {
             MenuTarget::Tab(index) => {
                 match (command, place(index)) {
                     (MenuCommand::RenameTab, _) => self.start_rename(index, cx),
+                    (MenuCommand::ToggleGroup(key), _) => self.toggle_tab_group(key, cx),
+                    (MenuCommand::TakeOutOfGroup, _) => self.nest_tab(index, None, cx),
+                    (MenuCommand::CloseGroup, Some(_)) => self.close_group_asking(index, cx),
                     (MenuCommand::CloseTab, Some(_)) => self.close_tab_asking(index, cx),
                     (MenuCommand::TabToNewWorkspace, Some((workspace, tab))) => {
                         self.send(ClientMessage::TabToNewWorkspace { workspace, tab }, cx)
@@ -2719,22 +2731,143 @@ impl WindowView {
 
     /// A workspace's tab rows (its first tab being `first` of all), each
     /// followed by those its agent started, indented under it.
+    /// A group folded, those under it hide behind a line saying how many
+    /// and how they're doing (the selected one stays).
     fn nested_rows(
         &self,
         first: usize,
         tabs: &[TabLayout],
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
-        self.nested_tabs(tabs)
-            .into_iter()
-            .map(|(i, depth)| {
-                let row = self.tab_row(first + i, &tabs[i], cx);
-                match depth {
-                    0 => row.into_any_element(),
-                    _ => div().pl(px(14. * depth as f32)).child(row).into_any_element(),
+        let order = self.nested_tabs(tabs);
+        let indent = |depth: usize, row: gpui::AnyElement| match depth {
+            0 => row,
+            _ => div().pl(px(14. * depth as f32)).child(row).into_any_element(),
+        };
+        let mut rows = Vec::new();
+        let mut at = 0;
+        while at < order.len() {
+            let (i, depth) = order[at];
+            rows.push(indent(depth, self.tab_row(first + i, &tabs[i], cx).into_any_element()));
+            // Those under it: the run after it, deeper.
+            let end = (at + 1..order.len()).find(|&j| order[j].1 <= depth).unwrap_or(order.len());
+            let under = &order[at + 1..end];
+            let key = tabs[i].root.panes().first().copied();
+            if under.is_empty() || !key.is_some_and(|k| self.folded_groups.contains(&k)) {
+                at += 1;
+                continue;
+            }
+            rows.push(indent(depth + 1, self.group_summary(key.unwrap(), under, tabs, cx)));
+            // (The selected tab stays in sight.)
+            for &(j, d) in under {
+                if first + j == self.active {
+                    rows.push(indent(d, self.tab_row(first + j, &tabs[j], cx).into_any_element()));
                 }
-            })
-            .collect()
+            }
+            at = end;
+        }
+        rows
+    }
+
+    /// A folded group's line: how many tabs are under it, and the most
+    /// pressing of what they're doing; a click unfolds it.
+    fn group_summary(
+        &self,
+        key: PaneId,
+        under: &[(usize, usize)],
+        tabs: &[TabLayout],
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let panes: Vec<PaneId> = under.iter().flat_map(|&(j, _)| tabs[j].root.panes()).collect();
+        let states: Vec<&PaneState> =
+            panes.iter().filter_map(|&p| self.pane_state(p, cx)).collect();
+        let count = |icon: &str| states.iter().filter(|s| s.icon == icon).count();
+        let owing = panes.iter().filter(|&&p| self.known_agent(p).is_some_and(|a| a.owes)).count();
+        let mut said = vec![format!("{} under it", under.len())];
+        let attention = states.iter().filter(|s| s.info.needs_attention).count();
+        let needs = count("waiting").max(attention);
+        for (n, what) in [
+            (needs, if needs == 1 { "needs you" } else { "need you" }),
+            (count("busy"), "at work"),
+            (count("failed"), "failed"),
+            (owing, "not done"),
+        ] {
+            if n > 0 {
+                said.push(format!("{n} {what}"));
+            }
+        }
+        let urgent = states.iter().map(|s| s.urgency()).max().unwrap_or(0);
+        let color = match urgent {
+            5 => 0xe0af68d0,
+            4 => 0x8fb4ffd0,
+            3 => 0xf7768ed0,
+            _ => 0xffffff70,
+        };
+        div()
+            .id(("group-summary", key as usize))
+            .flex_none()
+            .flex()
+            .items_start()
+            .gap(px(4.))
+            .py(px(3.))
+            .pl(px(8.))
+            .rounded(px(6.))
+            .text_size(px(11.5))
+            .text_color(ui(color))
+            .hover(|d| d.bg(ui(0xffffff0a)))
+            .child(div().flex_none().text_size(px(9.)).pt(px(2.)).child("▸"))
+            // (Two lines at most: all of it, in a narrow sidebar.)
+            .child(div().flex_1().min_w_0().line_clamp(2).child(said.join(" · ")))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_tab_group(key, cx)))
+            .into_any_element()
+    }
+
+    /// Fold the group under the tab whose first pane is `key`, or unfold it.
+    fn toggle_tab_group(&mut self, key: PaneId, cx: &mut Context<Self>) {
+        if !self.folded_groups.remove(&key) {
+            self.folded_groups.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// The tabs under the tab at `index` (its group, and theirs), by index.
+    fn group_under(&self, index: usize) -> Vec<usize> {
+        let Some(&(workspace, tab)) = self.places.get(index) else { return Vec::new() };
+        let first = index - tab;
+        let Some(tabs) = self.layout.workspaces.iter().find(|w| w.id == workspace).map(|w| &w.tabs)
+        else {
+            return Vec::new();
+        };
+        let order = self.nested_tabs(tabs);
+        let Some(at) = order.iter().position(|&(i, _)| i == tab) else { return Vec::new() };
+        let depth = order[at].1;
+        order[at + 1..].iter().take_while(|&&(_, d)| d > depth).map(|&(i, _)| first + i).collect()
+    }
+
+    /// Put the tab at `index` under the tab at `under` (or, `None`, under
+    /// none), on their server.
+    fn nest_tab(&mut self, index: usize, under: Option<usize>, cx: &mut Context<Self>) {
+        let Some(&pane) = self.tab_panes(index).first() else { return };
+        let under = match under {
+            Some(under) => match self.tab_panes(under).first() {
+                Some(&u) if ids::server_of(u) == ids::server_of(pane) => Some(u),
+                _ => return,
+            },
+            None => None,
+        };
+        let request =
+            Request::Nest { tab: Some(ids::local_id(pane)), under: under.map(ids::local_id) };
+        let answer = app_state::control_on(ids::server_of(pane), request, cx);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Response::Error { message }) = answer {
+                    this.show_toast(message, cx);
+                }
+                this.refresh_known(cx);
+            });
+        })
+        .detach();
     }
 
     fn tab_row(
@@ -2917,8 +3050,13 @@ impl WindowView {
                 cx.new(|_| dragged.clone())
             })
             .drag_over::<DraggedTab>(|style, _, _, _| style.bg(ui(0x8fb4ff26)))
-            .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
-                this.move_tab(dragged.index, index, cx)
+            // (With ⌥ held: put under it, a group.)
+            .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                match window.modifiers().alt {
+                    true if dragged.index != index => this.nest_tab(dragged.index, Some(index), cx),
+                    true => {},
+                    false => this.move_tab(dragged.index, index, cx),
+                }
             }))
             .drag_over::<DraggedPane>(|style, _, _, _| style.bg(ui(0x8fb4ff26)))
             .on_drop(cx.listener(move |this, dragged: &DraggedPane, _, cx| {
@@ -4422,12 +4560,36 @@ impl WindowView {
                         items.extend([Some(sleep), None]);
                     }
                 }
+                // Its group: those under it, and whether it's under one.
+                let under = self.group_under(index);
+                let key = self.tab_panes(index).first().copied();
+                let panes = self.tab_panes(index);
+                let nested = panes.iter().any(|p| {
+                    let up = self.known.under.get(p).copied();
+                    let up = up.or_else(|| self.known_agent(*p).and_then(|a| a.parent));
+                    up.is_some_and(|u| !panes.contains(&u))
+                });
+                if let Some(key) = key.filter(|_| !under.is_empty()) {
+                    let folded = self.folded_groups.contains(&key);
+                    let label = if folded { "Unfold Group" } else { "Fold Group" };
+                    items.push(item(label, "", true, MenuCommand::ToggleGroup(key)));
+                }
+                if nested {
+                    items.push(item("Take Out of Group", "", true, MenuCommand::TakeOutOfGroup));
+                }
+                if !under.is_empty() || nested {
+                    items.push(None);
+                }
                 items.extend([
                     item("Rename Tab…", "", true, MenuCommand::RenameTab),
                     item("Move to New Workspace", "", !alone, MenuCommand::TabToNewWorkspace),
                     None,
                     item("Close Tab", "⇧⌘W", true, MenuCommand::CloseTab),
                 ]);
+                if !under.is_empty() {
+                    let label = format!("Close Group ({} tabs)", under.len() + 1);
+                    items.push(Some((label.into(), "", true, MenuCommand::CloseGroup)));
+                }
                 items
             },
             MenuTarget::Workspace(workspace) => {
