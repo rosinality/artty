@@ -99,22 +99,25 @@ pub fn descends_from(pid: i32, ancestors: &std::collections::HashSet<i32>) -> bo
 }
 
 #[cfg(target_os = "macos")]
-fn parent_pid(pid: i32) -> Option<i32> {
+pub(crate) fn parent_pid(pid: i32) -> Option<i32> {
     use std::mem::{MaybeUninit, size_of};
-    let mut bsd = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    // The short info: the full one is refused for a process running as
+    // root, as `login` (setuid) does, between a pane's server and its shell.
+    let mut bsd = MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdshortinfo>() as i32;
     // SAFETY: `bsd` is valid for `size` bytes.
-    if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, bsd.as_mut_ptr().cast(), size) }
-        != size
+    if unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0, bsd.as_mut_ptr().cast(), size)
+    } != size
     {
         return None;
     }
     // SAFETY: filled by the kernel.
-    Some(unsafe { bsd.assume_init() }.pbi_ppid as i32)
+    Some(unsafe { bsd.assume_init() }.pbsi_ppid as i32)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn parent_pid(pid: i32) -> Option<i32> {
+pub(crate) fn parent_pid(pid: i32) -> Option<i32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
 }

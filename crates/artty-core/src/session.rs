@@ -939,9 +939,14 @@ impl Drop for Session {
 /// anyway, on a terminal gone, where it waits for ever. With no shell yet
 /// there's nothing to lose: it's killed, and its group hung up again for a
 /// shell started meanwhile. (One with a shell exits after it, as it should.)
+///
+/// Only while the child is still ours: one that exited was reaped by its
+/// reader thread, and its pid may be another process's by now.
 fn hang_up(pid: i32) {
-    // SAFETY: plain syscalls. The child leads a group of its own and isn't
-    // reaped yet, so its pid can't be another's.
+    if crate::process::parent_pid(pid) != Some(std::process::id() as i32) {
+        return;
+    }
+    // SAFETY: plain syscalls. The child leads a group of its own.
     unsafe { libc::killpg(pid, libc::SIGHUP) };
     #[cfg(target_os = "macos")]
     if !has_children(pid) {
@@ -983,6 +988,19 @@ mod tests {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    #[test]
+    fn hangs_up_only_its_own_children() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let mut ours =
+            std::process::Command::new("sleep").arg("5").process_group(0).spawn().unwrap();
+        // Not ours (launchd's): left alone.
+        hang_up(1);
+        hang_up(ours.id() as i32);
+        assert!(ours.wait().unwrap().signal().is_some());
+        // Reaped: its pid is no one's (or another's), left alone.
+        hang_up(ours.id() as i32);
     }
 
     fn url(text: &str, column: usize) -> Option<String> {
