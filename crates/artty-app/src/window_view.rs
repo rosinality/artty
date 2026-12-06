@@ -152,8 +152,10 @@ const ROW_LINE: f32 = 26.;
 const ICON: f32 = 16.;
 /// A split pane's header, at the top of its card.
 const HEADER: f32 = 22.;
-/// The program icon in a pane's header.
+/// The program icon in a pane's header, and its buttons' icons.
 const HEADER_ICON: f32 = 13.;
+/// A button in a pane's header (split, zoom, close).
+const HEADER_BUTTON: f32 = 18.;
 pub(crate) const SECTION_TEXT: f32 = 12.;
 /// Panes are cards on the window's (darker) background: this far from its
 /// edges and each other, their text this far in from their own edges.
@@ -4777,7 +4779,7 @@ impl WindowView {
     /// The find bar, at the top right of the focused pane. Positions are
     /// relative to the terminal area's container.
     /// The panes' headers, at the tops of their cards: the program's icon,
-    /// its title and folder; split, zoom and close on hover. A click there focuses
+    /// its title and folder; split, zoom and close. A click there focuses
     /// the pane (a double click is the title bar's, in its place).
     fn pane_headers(&self, origin: Point<Pixels>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let focused = self.focused_id();
@@ -4796,19 +4798,20 @@ impl WindowView {
                 );
                 let is_focused = focused == Some(id);
                 let group: SharedString = format!("pane-header-{id}").into();
-                let button = |name: &'static str, label: &'static str, tip: &'static str| {
+                // A button's icon, as far from the card's right edge (the
+                // last one's) as the program's icon is from its left and
+                // top: dimmer in a pane not focused.
+                let ink = if is_focused { 0xffffffa0 } else { 0xffffff60 };
+                let button = |name: &'static str, icon: &'static str, tip: &'static str| {
                     div()
                         .id((name, id as usize))
-                        .opacity(0.)
-                        .group_hover(group.clone(), |s| s.opacity(1.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(18.))
+                        .size(px(HEADER_BUTTON))
                         .rounded(px(4.))
-                        .text_color(ui(0xffffff90))
-                        .hover(|d| d.bg(ui(0xffffff14)).text_color(ui(0xffffffee)))
-                        .child(label)
+                        .hover(|d| d.bg(ui(0xffffff14)))
+                        .children(Self::ui_icon(icon, ink, HEADER_ICON))
                         .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
                 };
                 div()
@@ -4824,7 +4827,7 @@ impl WindowView {
                     // Its icon as far in from the card's left edge as from
                     // its top.
                     .pl(px(TOP_ROW - MARGIN - HEADER_ICON / 2.))
-                    .pr(px(10.))
+                    .pr(px(TOP_ROW - MARGIN - HEADER_BUTTON / 2.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -4863,38 +4866,41 @@ impl WindowView {
                     // (Split, zoom and close at the right end.)
                     .child(div().flex_1())
                     .child(
-                        button("pane-split-right", "", "Split Right  ⌘D")
-                            .children(Self::ui_icon("split-right", 0xffffffa0, 13.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.focus_pane(id, cx);
-                                this.split(Some(id), Axis::Horizontal, cx);
-                                cx.stop_propagation();
-                            })),
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(1.))
+                            .child(button("pane-split-right", "split-right", "Split Right  ⌘D").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.focus_pane(id, cx);
+                                    this.split(Some(id), Axis::Horizontal, cx);
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(button("pane-split-down", "split-down", "Split Down  ⇧⌘D").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.focus_pane(id, cx);
+                                    this.split(Some(id), Axis::Vertical, cx);
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(button("pane-zoom", "zoom", "Zoom Pane  ⇧⌘↩").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.focus_pane(id, cx);
+                                    if let Some(window) = this.window {
+                                        this.send(ClientMessage::ToggleZoom { window }, cx);
+                                    }
+                                    cx.stop_propagation();
+                                },
+                            )))
+                            .child(button("pane-close", "close", "Close Pane").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.close_pane_asking(id, cx);
+                                    cx.stop_propagation();
+                                },
+                            ))),
                     )
-                    .child(
-                        button("pane-split-down", "", "Split Down  ⇧⌘D")
-                            .children(Self::ui_icon("split-down", 0xffffffa0, 13.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.focus_pane(id, cx);
-                                this.split(Some(id), Axis::Vertical, cx);
-                                cx.stop_propagation();
-                            })),
-                    )
-                    .child(button("pane-zoom", "⤢", "Zoom Pane  ⇧⌘↩").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.focus_pane(id, cx);
-                            if let Some(window) = this.window {
-                                this.send(ClientMessage::ToggleZoom { window }, cx);
-                            }
-                            cx.stop_propagation();
-                        },
-                    )))
-                    .child(button("pane-close", "×", "Close Pane").text_size(px(14.)).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.close_pane_asking(id, cx);
-                            cx.stop_propagation();
-                        }),
-                    ))
                     .into_any_element()
             })
             .collect()

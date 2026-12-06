@@ -93,4 +93,17 @@ im, d = canvas()
 box(d, 26, 38, 166, 154, 24)
 line(d, [(30, 96), (162, 96)])
 save("split-down", im)
+# Zoom: arrows out to two corners.
+im, d = canvas()
+line(d, [(108, 84), (152, 40)])
+line(d, [(112, 40), (152, 40), (152, 80)])
+line(d, [(84, 108), (40, 152)])
+line(d, [(40, 112), (40, 152), (80, 152)])
+save("zoom", im)
+
+# Close: a cross.
+im, d = canvas()
+line(d, [(52, 52), (140, 140)])
+line(d, [(140, 52), (52, 140)])
+save("close", im)
 print("icons in", OUT)
