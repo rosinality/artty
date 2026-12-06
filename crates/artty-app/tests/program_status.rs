@@ -132,12 +132,18 @@ fn antigravity_cli_turns() {
     assert_eq!(done["session"], "e6435c3c-f9c0-4e70-ad66-7a3281033fa7", "{done}");
     assert_eq!(done["title"], "Build Fix", "{done}");
 
-    // A turn whose Stop leaves a task running: at work still.
+    // A turn whose Stop leaves a task running in the background (which
+    // may run for hours, while it waits at its prompt, saying it's at
+    // work): over, its reply taken, and said so.
     scratch.artty(&["send", "--tab", &pane, "bg"]);
     wait_for("the turn's end", || {
         stdout(&scratch.artty(&["read", "--tab", &pane, "--screen"])).matches("turn over").count()
             == 2
     });
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(agent(&scratch, &pane).unwrap()["state"], "working");
+    let done = agent(&scratch, &pane).unwrap();
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["message"], "tasks still running in the background", "{done}");
+    let thread = stdout(&scratch.artty(&["thread", "--tab", &pane, "--json"]));
+    assert!(thread.contains("Answered: bg"), "the reply: {thread}");
 }

@@ -4,7 +4,8 @@ artty's hooks (`artty status ... --hook --agent agy`).
 
 It asks to be trusted (blocked), then on each line read: a turn, its
 first model call to its Stop, the reply in its transcript; a line `bg`
-ends the turn with a task left in the background. The first turn's
+ends the turn with a task left in the background (its Stop's `fullyIdle`
+false, and it says it's at work, as agy does while one runs). The first turn's
 conversation gets a title in its list (in $HOME) while it runs, as
 Antigravity CLI makes one up. Stays up till killed.
 """

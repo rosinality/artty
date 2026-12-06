@@ -1856,7 +1856,10 @@ fn hook_event() -> (Option<String>, Option<String>, Option<HookEvent>, Option<Ag
     // Antigravity CLI's, camelCase.
     if event.get("hookEventName").is_some() {
         let (session, hook, state) = antigravity_event(&event);
-        return (None, session, hook, state);
+        // Its turn over, with tasks still at work in the background: said so.
+        let background = event.get("fullyIdle").and_then(Value::as_bool) == Some(false);
+        let message = background.then(|| "tasks still running in the background".to_owned());
+        return (message, session, hook, state);
     }
     let text = |key: &str| event.get(key).and_then(Value::as_str).map(str::to_owned);
     let used = text("hook_event_name").as_deref() == Some("PostToolUse");
@@ -1877,12 +1880,13 @@ fn hook_event() -> (Option<String>, Option<String>, Option<HookEvent>, Option<Ag
 
 /// Antigravity CLI's hook event as the events artty knows: its session is
 /// its conversation; a turn begins at its first model call (`invocationNum`
-/// 0, again each turn), with the prompt it was given, and ends at a `Stop`
-/// with nothing left running (`fullyIdle`), the transcript's last response
-/// its reply. A `Stop` with tasks still running in the background is a turn
-/// still at work, and the model calls that start when such a task finishes
-/// (`invocationNum` 0 again, after a system message saying so) go on with
-/// it: no new prompt. (No event says it waits for you: it says so itself,
+/// 0, again each turn), with the prompt it was given, and ends at a `Stop`,
+/// the transcript's last response its reply: tasks it left running in the
+/// background (`fullyIdle` false) or not, as Claude Code's does. (Such tasks
+/// can run for hours, while it waits at its prompt.) The model calls that
+/// start when one finishes (`invocationNum` 0 again, after a system message
+/// saying so) are it at work again, with no new prompt; their `Stop` says
+/// what it made of it. (No event says it waits for you: it says so itself,
 /// OSC 7501.)
 fn antigravity_event(event: &Value) -> (Option<String>, Option<HookEvent>, Option<AgentState>) {
     let text = |key: &str| event.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -1895,9 +1899,6 @@ fn antigravity_event(event: &Value) -> (Option<String>, Option<HookEvent>, Optio
                 && !text("transcriptPath").is_some_and(|path| woken_by_system(path.as_ref())) =>
         {
             HookEvent { prompt: text("lastUserInput"), ..named("UserPromptSubmit") }
-        },
-        "Stop" if event.get("fullyIdle").and_then(Value::as_bool) == Some(false) => {
-            return (session, None, Some(AgentState::Working));
         },
         "Stop" => {
             let reply = text("transcriptPath").and_then(|path| last_response(path.as_ref()));
@@ -2625,15 +2626,12 @@ mod tests {
         let hook = hook.unwrap();
         assert_eq!((hook.turn(), state), (Some(false), None));
         assert_eq!(hook.reply.as_deref(), Some("It's\n- a\n- b"));
-        // Something still running in the background: at work still.
-        assert_eq!(
-            event("Stop", json!({"fullyIdle": false})),
-            (
-                Some("e6435c3c-f9c0-4e70-ad66-7a3281033fa7".to_owned()),
-                None,
-                Some(AgentState::Working)
-            )
-        );
+        // Something left running in the background: the turn's over all
+        // the same, its reply what it said.
+        let (_, hook, state) = event("Stop", json!({"fullyIdle": false}));
+        let hook = hook.unwrap();
+        assert_eq!((hook.turn(), state), (Some(false), None));
+        assert_eq!(hook.reply.as_deref(), Some("It's\n- a\n- b"));
         let (_, hook, _) = event("SessionStart", json!({}));
         assert_eq!(hook.unwrap().turn(), Some(false));
 

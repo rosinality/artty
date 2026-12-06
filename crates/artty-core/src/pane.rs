@@ -279,6 +279,9 @@ impl Pane {
                 ProgramState::Working | ProgramState::Blocked if status.msg.is_some() => {
                     self.message = status.msg
                 },
+                // (At work in the background after a turn its hooks said is
+                // over: what they said of it stays.)
+                ProgramState::Working if self.reported == Some(AgentState::Done) => {},
                 ProgramState::Working => self.message = None,
                 _ => {},
             }
