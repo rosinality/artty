@@ -136,7 +136,7 @@ const TAB_LABEL_WIDTH: f32 = 22.;
 /// The window's top row, where the traffic lights are: its buttons, the
 /// title strip's contents, and the cards' headers are centered this far
 /// down (the lights as far in from the left: see `TRAFFIC_LIGHTS`).
-pub(crate) const TOP_ROW: f32 = 20.;
+pub(crate) const TOP_ROW: f32 = 23.;
 /// Where the traffic lights go (their frame's corner, as macOS takes it),
 /// for the red one's center to be `TOP_ROW` from the top and the left
 /// (measured: the frame's corner is 6.75 pt up and left of it).
@@ -151,11 +151,11 @@ const ROW_LINE: f32 = 26.;
 /// A sidebar row's program icon.
 const ICON: f32 = 16.;
 /// A split pane's header, at the top of its card.
-const HEADER: f32 = 22.;
+const HEADER: f32 = 28.;
 /// The program icon in a pane's header, and its buttons' icons.
-const HEADER_ICON: f32 = 13.;
+const HEADER_ICON: f32 = 15.;
 /// A button in a pane's header (split, zoom, close).
-const HEADER_BUTTON: f32 = 18.;
+const HEADER_BUTTON: f32 = 24.;
 pub(crate) const SECTION_TEXT: f32 = 12.;
 /// Panes are cards on the window's (darker) background: this far from its
 /// edges and each other, their text this far in from their own edges.
@@ -4821,7 +4821,7 @@ impl WindowView {
                     .left(px(r.x - CARD_PAD) - origin.x)
                     .top(px(r.y - CARD_PAD - HEADER) - origin.y)
                     .w(px(r.width + 2. * CARD_PAD))
-                    // (Its middle MARGIN + 12 from the window's top when the
+                    // (Its middle TOP_ROW from the window's top when the
                     // cards are there: the top row's.)
                     .h(px(2. * (TOP_ROW - MARGIN)))
                     // Its icon as far in from the card's left edge as from
@@ -4830,8 +4830,8 @@ impl WindowView {
                     .pr(px(TOP_ROW - MARGIN - HEADER_BUTTON / 2.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .text_size(px(12.))
+                    .gap(px(8.))
+                    .text_size(px(13.))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         // In the title strip's place: a double click does what
@@ -4870,7 +4870,7 @@ impl WindowView {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(px(1.))
+                            .gap(px(4.))
                             .child(button("pane-split-right", "split-right", "Split Right  ⌘D").on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.focus_pane(id, cx);
