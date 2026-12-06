@@ -111,6 +111,8 @@ struct Ask {
     reply: Option<String>,
     error: Option<String>,
     finished: Option<Instant>,
+    /// What its agent said with `artty done` (and whether it failed).
+    done: Option<(bool, String)>,
 }
 
 #[derive(Default)]
@@ -136,6 +138,35 @@ pub struct Handoff {
     pub forwarded: Option<u64>,
     /// The card has it as it ended.
     pub synced: bool,
+    /// Brought back once its agent says it's done (`artty done`), not when
+    /// its turn ends: an agent's ask of another, handing it work.
+    pub until_done: bool,
+    /// The reminder its agent was sent, a turn ended without `artty done`.
+    pub reminder: Option<u64>,
+    /// The asker was told it's not done (two turns without saying so).
+    pub told_not_done: bool,
+    /// Nothing more to bring back: done and told, failed, or given up.
+    pub settled: bool,
+}
+
+impl Handoff {
+    fn new(pane: PaneId, back: bool, until_done: bool) -> Self {
+        Handoff {
+            pane,
+            back,
+            forwarded: None,
+            synced: false,
+            until_done: back && until_done,
+            reminder: None,
+            told_not_done: false,
+            settled: false,
+        }
+    }
+
+    /// Waiting for its agent to say it's done.
+    pub fn owed(&self) -> bool {
+        self.until_done && !self.settled
+    }
 }
 
 /// A handoff as kept on disk: its pane by thread key.
@@ -148,6 +179,14 @@ pub struct SavedHandoff {
     pub forwarded: Option<u64>,
     #[serde(default)]
     pub synced: bool,
+    #[serde(default)]
+    pub until_done: bool,
+    #[serde(default)]
+    pub reminder: Option<u64>,
+    #[serde(default)]
+    pub told_not_done: bool,
+    #[serde(default)]
+    pub settled: bool,
 }
 
 /// An ask as kept on disk, across a restart or a hand-over (see
@@ -175,6 +214,11 @@ pub struct SavedAsk {
     pub error: Option<String>,
     #[serde(default)]
     pub finished_ms: Option<u64>,
+    /// What its agent said with `artty done`.
+    #[serde(default)]
+    pub done: Option<String>,
+    #[serde(default)]
+    pub done_failed: bool,
 }
 
 /// How a kept ask's pane came back, if it did.
@@ -250,9 +294,18 @@ impl Asks {
             reply: None,
             error: None,
             finished: None,
+            done: None,
         };
         self.asks.insert(id, ask);
         id
+    }
+
+    /// Add `note` to a message not yet typed (one telling its agent how to
+    /// say it's done, which needs the ask's id).
+    pub fn append(&mut self, id: u64, note: &str) {
+        if let Some(ask) = self.asks.get_mut(&id).filter(|a| a.state == AskState::Queued) {
+            ask.text.push_str(note);
+        }
     }
 
     /// Every ask, to keep on disk (`key`: a pane's thread's key, given
@@ -261,10 +314,14 @@ impl Asks {
         let mut handoffs: Vec<Option<SavedHandoff>> = Vec::new();
         for ask in self.asks.values() {
             handoffs.push(ask.handoff.map(|h| SavedHandoff {
-                thread: key(h.pane, ask.state.finished() && h.synced),
+                thread: key(h.pane, ask.state.finished() && h.synced && !h.owed()),
                 back: h.back,
                 forwarded: h.forwarded,
                 synced: h.synced,
+                until_done: h.until_done,
+                reminder: h.reminder,
+                told_not_done: h.told_not_done,
+                settled: h.settled,
             }));
         }
         let mut handoffs = handoffs.into_iter();
@@ -285,6 +342,8 @@ impl Asks {
                 reply: ask.reply.clone(),
                 error: ask.error.clone(),
                 finished_ms: ask.finished.map(wall),
+                done: ask.done.as_ref().map(|(_, text)| text.clone()),
+                done_failed: ask.done.as_ref().is_some_and(|(failed, _)| *failed),
             })
             .collect()
     }
@@ -303,10 +362,11 @@ impl Asks {
         let now_ms = crate::queue::now_ms();
         for saved in saved {
             crate::queue::seen_id(saved.id);
+            let owed = saved.handoff.is_some_and(|h| h.until_done && h.back && !h.settled);
             let finished = match saved.finished_ms {
                 Some(at) => {
                     let ago = Duration::from_millis(now_ms.saturating_sub(at));
-                    if ago >= KEEP {
+                    if ago >= KEEP && !owed {
                         continue;
                     }
                     Some(now.checked_sub(ago).unwrap_or(now))
@@ -315,7 +375,16 @@ impl Asks {
             };
             let handoff = saved.handoff.and_then(|h| {
                 let (Back::Running(pane) | Back::Reopened(pane)) = back(h.thread)?;
-                Some(Handoff { pane, back: h.back, forwarded: h.forwarded, synced: h.synced })
+                Some(Handoff {
+                    pane,
+                    back: h.back,
+                    forwarded: h.forwarded,
+                    synced: h.synced,
+                    until_done: h.until_done,
+                    reminder: h.reminder,
+                    told_not_done: h.told_not_done,
+                    settled: h.settled,
+                })
             });
             let back = back(saved.thread);
             let pane = match back {
@@ -336,6 +405,7 @@ impl Asks {
                 reply: saved.reply,
                 error: saved.error,
                 finished,
+                done: saved.done.map(|text| (saved.done_failed, text)),
             };
             match (saved.state, back) {
                 (state, _) if state.finished() => {},
@@ -370,14 +440,82 @@ impl Asks {
             error: ask.error.clone(),
             warning: ask.warning.clone(),
             text,
+            back: ask.handoff.is_some_and(|h| h.back),
+            owed: ask.handoff.is_some_and(|h| h.owed()) && ask.done.is_none(),
+            done: ask.done.as_ref().map(|(_, text)| text.clone()),
+            done_failed: ask.done.as_ref().is_some_and(|(failed, _)| *failed),
         })
     }
 
-    /// `id` is written in `pane`'s thread (see [`Handoff`]).
-    pub fn set_handoff(&mut self, id: u64, pane: PaneId, back: bool) {
+    /// `id` is written in `pane`'s thread (see [`Handoff`]); `back`: its
+    /// answer goes there too, once its agent says it's done if
+    /// `until_done`, else once its turn ends.
+    pub fn set_handoff(&mut self, id: u64, pane: PaneId, back: bool, until_done: bool) {
         if let Some(ask) = self.asks.get_mut(&id) {
-            ask.handoff = Some(Handoff { pane, back, forwarded: None, synced: false });
+            ask.handoff = Some(Handoff::new(pane, back, until_done));
         }
+    }
+
+    /// Bring `id`'s answer (its turn's reply) back after all: an ask its
+    /// asker stopped waiting for.
+    pub fn bring_back(&mut self, id: u64) -> Result<(), String> {
+        let ask = self.asks.get_mut(&id).ok_or(format!("no ask {id}"))?;
+        let h = ask.handoff.as_mut().ok_or("it isn't written in another agent's thread")?;
+        if h.forwarded.is_some() {
+            return Err(format!("ask {id} was already brought back"));
+        }
+        h.back = true;
+        h.synced = false;
+        Ok(())
+    }
+
+    /// The agent asked says it's done: `text` goes back to the asker.
+    pub fn done(&mut self, id: u64, failed: bool, text: String) -> Result<(), String> {
+        let ask = self.asks.get_mut(&id).ok_or(format!("no ask {id}"))?;
+        let h = ask.handoff.as_mut().filter(|h| h.until_done);
+        let h = h.ok_or(format!("ask {id} isn't waiting for artty done"))?;
+        if ask.done.is_some() {
+            return Err(format!("ask {id}: already said done"));
+        }
+        if h.settled {
+            return Err(format!("ask {id} isn't waiting any more (it's over, or was given up)"));
+        }
+        if ask.state == AskState::Cancelled {
+            return Err(format!("ask {id} was cancelled"));
+        }
+        ask.done = Some((failed, text));
+        h.synced = false;
+        Ok(())
+    }
+
+    /// What `id`'s agent said with `artty done`, and whether it failed.
+    pub fn done_of(&self, id: u64) -> Option<(bool, String)> {
+        self.asks.get(&id)?.done.clone()
+    }
+
+    /// Change `id`'s handoff (`settled`, a reminder, told not done).
+    pub fn update_handoff(&mut self, id: u64, change: impl FnOnce(&mut Handoff)) {
+        if let Some(h) = self.asks.get_mut(&id).and_then(|a| a.handoff.as_mut()) {
+            change(h);
+        }
+    }
+
+    /// `pane`'s agent owes an `artty done` (it mustn't be put to sleep:
+    /// nothing would wake it to say so).
+    pub fn owes_done(&self, pane: PaneId) -> bool {
+        self.asks.values().any(|a| a.pane == pane && a.handoff.is_some_and(|h| h.owed()))
+    }
+
+    /// `pane`'s agent's session ended (it quit), as its hooks said.
+    pub fn ended(&self, pane: PaneId) -> bool {
+        self.turns.get(&pane).is_some_and(|(turn, _)| *turn == Turn::Ended)
+    }
+
+    /// Answered asks whose agent hasn't said it's done: all, or `pane`'s.
+    pub fn owed_ids(&self, pane: Option<PaneId>) -> Vec<u64> {
+        let mine = |ask: &Ask| pane.is_none_or(|pane| ask.pane == pane);
+        let owed = |ask: &Ask| ask.state.finished() && ask.handoff.is_some_and(|h| h.owed());
+        self.asks.iter().filter(|(_, a)| owed(a) && mine(a)).map(|(&id, _)| id).collect()
     }
 
     pub fn handoff(&self, id: u64) -> Option<Handoff> {
@@ -386,7 +524,7 @@ impl Asks {
 
     /// Handoffs whose cards may be behind: not yet seen as they ended.
     pub fn handoffs_due(&self) -> Vec<u64> {
-        let due = |a: &Ask| a.handoff.is_some_and(|h| !h.synced);
+        let due = |a: &Ask| a.handoff.is_some_and(|h| !h.synced || h.owed());
         self.asks.iter().filter(|(_, a)| due(a)).map(|(&id, _)| id).collect()
     }
 
@@ -439,7 +577,13 @@ impl Asks {
                 ask.finished = Some(now);
                 Ok(())
             },
-            state if state.finished() => Ok(()),
+            // Answered, its agent yet to say it's done: stop waiting for that.
+            state if state.finished() => {
+                if let Some(h) = ask.handoff.as_mut().filter(|h| h.owed()) {
+                    h.settled = true;
+                }
+                Ok(())
+            },
             // With its agent: stop waiting for its reply (what the agent
             // does with it goes on).
             AskState::Running | AskState::Delivering if abandon => {
@@ -668,7 +812,10 @@ impl Asks {
             ask.due = Some(now + ENTER_DELAY);
             started.push(pane);
         }
-        let old = |ask: &Ask| ask.finished.is_some_and(|at| now.duration_since(at) >= KEEP);
+        let old = |ask: &Ask| {
+            ask.finished.is_some_and(|at| now.duration_since(at) >= KEEP)
+                && !ask.handoff.is_some_and(|h| h.owed())
+        };
         self.asks.retain(|_, ask| !old(ask));
         writes
     }
@@ -875,6 +1022,38 @@ mod tests {
         asks.hook(PANE, &event("Stop", Some("p2"), Some("there")), now);
         assert_eq!(state(&asks, id), AskState::Answered);
         assert_eq!(asks.info(id).unwrap().reply.as_deref(), Some("there"));
+    }
+
+    #[test]
+    fn an_ask_owed_its_done_is_kept_past_the_hour_and_a_restart() {
+        let mut asks = Asks::default();
+        let now = Instant::now();
+        let id = asks.add(PANE, "hi".into(), now);
+        asks.set_handoff(id, 7, true, true);
+        let now = deliver(&mut asks, id, now);
+        asks.hook(PANE, &event("Stop", Some("p1"), Some("a turn")), now);
+        assert!(asks.info(id).unwrap().owed);
+        assert_eq!(asks.owed_ids(Some(PANE)), vec![id]);
+        assert!(asks.owes_done(PANE));
+        let later = now + KEEP * 2;
+        asks.pump(later, ready);
+        assert!(asks.info(id).is_some(), "kept while owed");
+
+        let saved = asks.saved(later, |pane, _| pane);
+        let mut again = Asks::default();
+        again.restore(saved, later, |key| Some(Back::Running(key)));
+        assert!(again.info(id).unwrap().owed, "kept across a restart");
+        again.done(id, false, "all done".into()).unwrap();
+        assert!(again.done(id, false, "again".into()).is_err());
+        assert_eq!(again.done_of(id), Some((false, "all done".into())));
+        // Told: it goes with the hour, as any other.
+        again.update_handoff(id, |h| h.settled = true);
+        again.pump(later, ready);
+        assert!(again.info(id).is_none());
+
+        // Not handed on (a plain ask): nothing to say done to.
+        let plain = asks.add(PANE, "hi".into(), later);
+        assert!(asks.done(plain, false, "x".into()).is_err());
     }
 
     #[test]

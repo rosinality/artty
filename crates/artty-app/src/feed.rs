@@ -1080,6 +1080,7 @@ fn deliver(server: &Server, pane: SessionId, message: &str) -> Result<u64, Strin
         timeout_secs: None,
         thread: None,
         back: false,
+        auto: false,
     };
     match Conn::open(server)?.ask(&request, Duration::from_secs(10))? {
         Response::Ask { ask } => Ok(ask.id),

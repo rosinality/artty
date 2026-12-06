@@ -24,6 +24,7 @@ pub const COMMANDS: &[&str] = &[
     "new",
     "run",
     "ask",
+    "done",
     "sessions",
     "when",
     "approve",
@@ -101,11 +102,18 @@ artty, your own pane is found automatically:
                                          hooks (artty hooks install). After
                                          --timeout or with --no-wait, prints the
                                          ask's id (exit 3 if not over); --raw allows
-                                         text it takes as a command (/, !, #)
-  artty ask --tab N --back TEXT          (from an agent's pane) don't wait: its
-                                         answer comes to you as a message once
-                                         its turn ends (\"[artty ask ID answered
-                                         by ...]\"; failed ones too)
+                                         text it takes as a command (/, !, #).
+                                         From an agent's pane it doesn't wait: the
+                                         agent asked is told to run artty done ID
+                                         once finished, and that comes to you as a
+                                         message (\"[artty ask ID done by ...]\")
+  artty ask --tab N --wait [--timeout S] TEXT
+                                         (from an agent's pane) wait for its turn's
+                                         reply, as from anywhere else; not in time
+                                         (default 90 s), it comes to you as a
+                                         message instead
+  artty done ID [--failed] TEXT | -      (the agent asked) say ask ID is done:
+                                         TEXT goes to the agent that asked
   artty ask --result ID [--timeout S]    wait for that ask's reply (--timeout 0:
                                          say where it is now)
   artty ask --cancel ID                  take back an ask not yet given to its agent
@@ -392,9 +400,11 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             "--dismiss" => _ = flags.insert("dismiss", args.value("--dismiss")?),
             "--after" => _ = flags.insert("after", args.value("--after")?),
             "--raw" | "--no-wait" | "--list" | "--abandon" | "--all" | "--follow" | "--text"
-            | "--keep-running" | "--new" | "--done" | "--failed" | "--every" | "--back" => {
+            | "--keep-running" | "--new" | "--done" | "--failed" | "--every" | "--back"
+            | "--wait" => {
                 switches.insert(match arg.as_str() {
                     "--raw" => "raw",
+                    "--wait" => "wait",
                     "--back" => "back",
                     "--keep-running" => "keep-running",
                     "--new" => "new",
@@ -570,7 +580,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     .map(|v| v.parse().map_err(|_| format!("--{name}: not a number")))
                     .transpose()
             };
-            let timeout_secs = number("timeout")?;
+            let mut timeout_secs = number("timeout")?;
             if switches.contains("list") {
                 Request::AskList { tab }
             } else if flags.get("cancel").map(String::as_str) == Some("all") {
@@ -597,21 +607,45 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     rest.join(" ")
                 };
                 let back = switches.contains("back");
+                let (wait, no_wait) = (switches.contains("wait"), switches.contains("no-wait"));
                 if back && own_tab().is_none() {
                     return Err("ask --back: the answer comes back to the agent asking, so \
                                 it's for agents in artty's panes (here, ask and wait)"
                         .into());
                 }
+                if [back, wait, no_wait].iter().filter(|&&on| on).count() > 1 {
+                    return Err("ask: one of --back, --wait and --no-wait".into());
+                }
+                // An agent waiting: given the answer as a message if it's
+                // not in time, before its shell tool gives up (Claude
+                // Code's: after 2 minutes).
+                if wait && own_tab().is_some() && timeout_secs.is_none() {
+                    timeout_secs = Some(WAIT_SECS);
+                }
                 Request::Ask {
                     tab,
                     text,
                     raw: switches.contains("raw"),
-                    wait: !back && !switches.contains("no-wait"),
+                    wait: !back && !no_wait,
                     timeout_secs,
                     thread: None,
                     back,
+                    // (The server says whether this is an agent's pane.)
+                    auto: !back && !wait && !no_wait && own_tab().is_some(),
                 }
             }
+        },
+        "done" => {
+            let id = rest.first().ok_or("done: which ask? (artty done ID TEXT)")?;
+            let id = id.parse().map_err(|_| format!("done: {id} isn't an ask's id"))?;
+            let text = if rest[1..] == ["-"] {
+                let mut text = String::new();
+                std::io::stdin().read_to_string(&mut text).map_err(|err| err.to_string())?;
+                text
+            } else {
+                rest[1..].join(" ")
+            };
+            Request::AskDone { id, text, failed: switches.contains("failed") }
         },
         "new" => {
             let split = match flags.get("split").map(String::as_str) {
@@ -915,7 +949,9 @@ fn run(args: Vec<String>) -> Result<i32, String> {
     };
     // A waiting ask: first its id, on stderr, so a caller cut short (a shell
     // tool's timeout) can pick the reply up rather than ask again.
-    if let Request::Ask { tab, text, raw, wait: true, timeout_secs, thread, back } = &request {
+    if let Request::Ask { tab, text, raw, wait: true, timeout_secs, thread, back, auto } = &request
+    {
+        let json = switches.contains("json");
         let add = Request::Ask {
             tab: *tab,
             text: text.clone(),
@@ -924,17 +960,41 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             timeout_secs: None,
             thread: *thread,
             back: *back,
+            auto: *auto,
         };
         let response = send(&add, Some(Duration::from_secs(10)))?;
         let Response::Ask { ask } = &response else {
-            return print_response(response, switches.contains("json"));
+            return print_response(response, json);
         };
+        // From an agent's pane: handed on, the answer to come to it.
+        if ask.back && !ask.state.finished() {
+            return print_handed_on(ask, json);
+        }
         if ask.state.finished() {
-            return print_response(response, switches.contains("json"));
+            return print_response(response, json);
         }
         eprintln!("artty: ask {} (artty ask --result {} if this is cut short)", ask.id, ask.id);
         let response = wait_for_ask(ask.id, *timeout_secs)?;
-        return print_response(response, switches.contains("json"));
+        // Not in time, from an agent's pane: its reply comes to it instead.
+        if let Response::Ask { ask } = &response
+            && !ask.state.finished()
+            && own_tab().is_some()
+            && let Ok(Response::Ask { ask }) =
+                send(&Request::AskBack { id: ask.id }, Some(Duration::from_secs(10)))
+        {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&ask).unwrap_or_default());
+            } else {
+                println!("{}", ask.id);
+            }
+            eprintln!(
+                "artty: ask {}: not answered in time; its reply comes to you as a message \
+                 (\"[artty ask {} answered by ...]\") once its turn ends. No need to check on it",
+                ask.id, ask.id
+            );
+            return Ok(0);
+        }
+        return print_response(response, json);
     }
     // `--back`: nothing to wait for, the answer comes as a message.
     if let Request::Ask { back: true, .. } = &request {
@@ -942,19 +1002,23 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         if let Response::Ask { ask } = &response
             && !ask.state.finished()
         {
-            if switches.contains("json") {
-                println!("{}", serde_json::to_string_pretty(ask).unwrap_or_default());
-            } else {
-                println!("{}", ask.id);
-            }
-            eprintln!(
-                "artty: ask {}: its answer comes to you as a message (\"[artty ask {} answered \
-                 by ...]\") once its turn ends; no need to check on it",
-                ask.id, ask.id
-            );
-            return Ok(0);
+            return print_handed_on(ask, switches.contains("json"));
         }
         return print_response(response, switches.contains("json"));
+    }
+    if let Request::AskDone { .. } = &request {
+        let response = send(&request, timeout)?;
+        let Response::Ask { ask } = &response else {
+            return print_response(response, switches.contains("json"));
+        };
+        if switches.contains("json") {
+            println!("{}", serde_json::to_string_pretty(ask).unwrap_or_default());
+        } else {
+            let to = ask.from.as_ref().map_or("the agent that asked".into(), |f| f.title.clone());
+            let said = if ask.done_failed { "failed" } else { "done" };
+            println!("ask {}: {said}; {to} is told", ask.id);
+        }
+        return Ok(0);
     }
     if let Request::AskResult { id, wait: true, timeout_secs } = &request {
         let response = wait_for_ask(*id, *timeout_secs)?;
@@ -1215,6 +1279,10 @@ fn print_response(response: Response, json: bool) -> Result<i32, String> {
         Response::Asks { asks } => {
             for ask in asks {
                 let state = serde_json::to_value(ask.state).unwrap_or_default();
+                let state = match ask.owed {
+                    true => Value::from("not done"),
+                    false => state,
+                };
                 let text = ask.text.replace('\n', " ");
                 println!(
                     "{:>14}  pane {:<3} {:<10} {text}",
@@ -1463,6 +1531,27 @@ fn print_ask(ask: &AskInfo, json: bool) -> Result<i32, String> {
         println!("{}", serde_json::to_string_pretty(ask).unwrap_or_default());
     }
     match ask.state {
+        AskState::Answered if ask.done_failed => {
+            Err(format!("ask {}: failed: {}", ask.id, ask.done.as_deref().unwrap_or_default()))
+        },
+        AskState::Answered if ask.done.is_some() => {
+            if !json {
+                println!("{}", ask.done.as_deref().unwrap_or_default());
+            }
+            Ok(0)
+        },
+        AskState::Answered if ask.owed => {
+            if !json {
+                println!("{}", ask.reply.as_deref().unwrap_or_default());
+                eprintln!(
+                    "artty: ask {}: that's its last turn's reply; its agent hasn't said it's \
+                     done (artty done {}), and its answer goes to the agent that asked once it \
+                     does",
+                    ask.id, ask.id
+                );
+            }
+            Ok(3)
+        },
         AskState::Answered => {
             if let Some(warning) = &ask.warning {
                 eprintln!("artty: ask {}: {warning}", ask.id);
@@ -1490,6 +1579,26 @@ fn print_ask(ask: &AskInfo, json: bool) -> Result<i32, String> {
             Ok(3)
         },
     }
+}
+
+/// How long an agent's `artty ask --wait` waits by default, before its
+/// answer is to come as a message instead.
+const WAIT_SECS: u64 = 90;
+
+/// An ask handed on from an agent's pane: its id, and how its answer comes.
+fn print_handed_on(ask: &AskInfo, json: bool) -> Result<i32, String> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(ask).unwrap_or_default());
+    } else {
+        println!("{}", ask.id);
+    }
+    eprintln!(
+        "artty: ask {}: handed on. Its agent is told to run `artty done {}` once it's finished, \
+         and that comes to you as a message (\"[artty ask {} done by ...]\"). No need to check \
+         on it: carry on, or end your turn",
+        ask.id, ask.id, ask.id
+    );
+    Ok(0)
 }
 
 /// An agent that asked, as "api (claude, pane 3, ask 17…)".
@@ -2024,8 +2133,8 @@ fn guide(action: Option<&str>) -> Result<i32, String> {
             println!(
                 "Claude Code asks before each artty command an agent runs. To let agents ask \
                  each other without that, allow them in its settings (permissions.allow):\n  \
-                 \"Bash(artty agents:*)\", \"Bash(artty ask:*)\", \"Bash(artty thread:*)\", \
-                 \"Bash(artty guide)\""
+                 \"Bash(artty agents:*)\", \"Bash(artty ask:*)\", \"Bash(artty done:*)\", \
+                 \"Bash(artty thread:*)\", \"Bash(artty guide)\""
             );
             Ok(0)
         },

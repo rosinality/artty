@@ -476,6 +476,7 @@ impl WindowView {
                     timeout_secs: None,
                     thread: from,
                     back: false,
+                    auto: false,
                 };
                 (ask, title)
             },

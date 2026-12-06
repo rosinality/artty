@@ -8,9 +8,9 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, SystemTime};
 
 use artty_core::control::{
-    AgentInfo, AgentState, AskState, Decision, PaneProcesses, ProcessRow, ReadSource, Request,
-    Response, SESSION_ENV, SOCKET_ENV, ServerInfo, ServerUsage, SourceInfo, SplitDirection,
-    TabInfo, ThreadItem, WorkspaceInfo,
+    AgentInfo, AgentState, AskInfo, AskState, Decision, PaneProcesses, ProcessRow, ReadSource,
+    Request, Response, SESSION_ENV, SOCKET_ENV, ServerInfo, ServerUsage, SourceInfo,
+    SplitDirection, TabInfo, ThreadItem, WorkspaceInfo,
 };
 use artty_core::layout::{Axis, Node, PaneId};
 use artty_core::pane::{Asleep, Pane, Status};
@@ -969,8 +969,9 @@ impl Server {
     /// how, OSC 7577, or its agent's conversation is known), and that's
     /// idle: no agent at work or waiting, no command running, no ask.
     fn sleep_pane(&mut self, id: PaneId) -> Result<(), String> {
-        let busy =
-            !self.asks.pending_ids(Some(id)).is_empty() || self.runs.iter().any(|r| r.pane == id);
+        let busy = !self.asks.pending_ids(Some(id)).is_empty()
+            || self.asks.owes_done(id)
+            || self.runs.iter().any(|r| r.pane == id);
         let pane = self.panes.get(&id).ok_or("the pane closed")?;
         if pane.asleep.is_some() {
             return Ok(());
@@ -2724,8 +2725,20 @@ impl Server {
                 Self::answer(&self.clients, waiter, response);
                 self.pump_asks(Instant::now());
             },
-            Request::Ask { tab, text, raw, wait, timeout_secs, thread, back } => {
+            Request::Ask { tab, text, raw, wait, timeout_secs, thread, back, auto } => {
                 let from = self.pane_of_peer(peer);
+                let agent = from.is_some_and(|p| self.runs_agent(p));
+                // `artty ask`'s default: an agent hands the work on, its
+                // answer to come back once done; anyone else waits.
+                let back = back || (auto && agent);
+                if back && from.is_some() && !agent {
+                    let error = Response::error(
+                        "--back: the answer comes back as a message to the agent asking, and no \
+                         agent runs in this pane (wait for it instead)",
+                    );
+                    Self::answer(&self.clients, waiter, error);
+                    return;
+                }
                 // An agent's `--back`: its answer comes to it as a message,
                 // so nothing waits for it (it'd come twice).
                 if back && wait && from.is_some() {
@@ -2747,7 +2760,7 @@ impl Server {
                     // a card there follows it.
                     let here = from.or(thread).filter(|&p| p != tab);
                     if let Some(here) = here.filter(|p| self.panes.contains_key(p)) {
-                        self.start_handoff(ask, here, from.is_some(), back);
+                        self.start_handoff(ask, here, from.is_some(), back, from.is_some());
                     }
                 }
                 match added {
@@ -2761,6 +2774,14 @@ impl Server {
                     Err(message) => Self::answer(&self.clients, waiter, Response::error(message)),
                 }
                 self.pump_asks(Instant::now());
+            },
+            Request::AskDone { id, text, failed } => {
+                let response = self.ask_done(id, &text, failed, peer);
+                Self::answer(&self.clients, waiter, response.unwrap_or_else(Response::error));
+            },
+            Request::AskBack { id } => {
+                let response = self.ask_back(id, peer);
+                Self::answer(&self.clients, waiter, response.unwrap_or_else(Response::error));
             },
             Request::Post { source, text, needs_you, token, to, about } => {
                 let posted = Posted { source, needs_you, token, to, about };
@@ -3062,7 +3083,10 @@ impl Server {
         let ask = self.add_ask(id, task, false, asker)?;
         let here = asker.or(thread).filter(|&p| p != id && self.panes.contains_key(&p));
         if let Some(here) = here {
-            self.start_handoff(ask, here, asker.is_some(), back && asker.is_none());
+            // Started by an agent: its answer comes back to it once done.
+            let agent = asker.is_some_and(|p| self.runs_agent(p));
+            let back = if asker.is_some() { agent } else { back };
+            self.start_handoff(ask, here, asker.is_some(), back, agent);
         }
         Ok(Response::Started { id, ask })
     }
@@ -3281,12 +3305,21 @@ impl Server {
     }
 
     /// Ask `ask` was written in `here`'s thread (by its agent, `by_agent`):
-    /// a card there follows it; `back`: its answer goes there too.
-    fn start_handoff(&mut self, ask: u64, here: PaneId, by_agent: bool, back: bool) {
+    /// a card there follows it; `back`: its answer goes there too, once
+    /// its agent says it's done if `until_done` (told how, at the end of
+    /// the message), else once its turn ends.
+    fn start_handoff(
+        &mut self,
+        ask: u64,
+        here: PaneId,
+        by_agent: bool,
+        back: bool,
+        until_done: bool,
+    ) {
         let Some(info) = self.asks.info(ask) else { return };
         let Some(to) = self.ask_from(info.pane) else { return };
         let text = self.asks.text_of(ask).unwrap_or_default().to_owned();
-        self.asks.set_handoff(ask, here, back);
+        self.asks.set_handoff(ask, here, back, until_done);
         let card = ThreadItem::Handoff {
             ask,
             to,
@@ -3299,7 +3332,35 @@ impl Server {
             back,
         };
         self.threads.add(here, card);
+        if back && until_done {
+            let asker = self.agent_name(here);
+            self.asks.append(ask, &done_note(ask, &asker));
+        }
         self.keep(Instant::now());
+    }
+
+    /// Whether an agent runs in `pane` (one its asks' answers can be given).
+    fn runs_agent(&self, pane: PaneId) -> bool {
+        self.panes.get(&pane).is_some_and(|p| matches!(p.status, Status::Agent { .. }))
+    }
+
+    /// An agent as named in messages: its tab's title, and which agent.
+    fn agent_name(&self, pane: PaneId) -> String {
+        match self.ask_from(pane) {
+            Some(to) => match &to.agent {
+                Some(agent) => format!("{} ({agent})", to.title),
+                None => to.title.clone(),
+            },
+            None => format!("pane {pane}"),
+        }
+    }
+
+    /// Ask `id`'s message as quoted back to the asker (without the note on
+    /// saying it's done).
+    fn asked(&self, id: u64) -> String {
+        let text = self.asks.text_of(id).unwrap_or_default();
+        let text = text.split(DONE_NOTE).next().unwrap_or_default();
+        text.lines().map(|line| format!("> {line}\n")).collect()
     }
 
     /// Bring handoffs' cards up to date with their asks; give the answers
@@ -3309,13 +3370,19 @@ impl Server {
             let (Some(info), Some(handoff)) = (self.asks.info(id), self.asks.handoff(id)) else {
                 continue;
             };
-            self.threads.handoff(id, info.state, info.reply.clone(), info.error.clone(), None);
-            if !info.state.finished() {
+            if !handoff.synced {
+                self.threads.handoff(id, info.state, info.reply.clone(), info.error.clone(), None);
+            }
+            if handoff.owed() {
+                self.follow_owed(id, &info, handoff, now);
+                continue;
+            }
+            if handoff.synced || !info.state.finished() {
                 continue;
             }
             let mut forwarded = None;
-            // An agent's own ask (`--back`) comes back failed too: it went
-            // on without waiting for the answer.
+            // An agent's own ask comes back failed too: it went on without
+            // waiting for the answer.
             let own = info.from.as_ref().is_some_and(|f| f.pane == handoff.pane);
             let failed = own && info.state == AskState::Failed;
             if handoff.back && (info.state == AskState::Answered || failed) {
@@ -3332,6 +3399,177 @@ impl Server {
         }
     }
 
+    /// An ask whose answer goes back once its agent says it's done: told
+    /// to the asker when it does, or if it can't any more (failed, its tab
+    /// closed, its agent quit). A turn ended without saying so gets its
+    /// agent one reminder; a second, the asker told it's not done yet.
+    fn follow_owed(&mut self, id: u64, info: &AskInfo, h: crate::asks::Handoff, now: Instant) {
+        use artty_core::control::ANSWER_BACK as BACK;
+        // Nobody to tell any more.
+        if !self.panes.contains_key(&h.pane) {
+            self.asks.update_handoff(id, |h| (h.settled, h.synced) = (true, true));
+            self.keep(now);
+            return;
+        }
+        let name = self.agent_name(info.pane);
+        let asked = self.asked(id);
+        if let Some((failed, text)) = self.asks.done_of(id) {
+            let message = match failed {
+                true => format!("{BACK}{id} failed: {name}] What you asked it:\n{asked}\n{text}"),
+                false => format!("{BACK}{id} done by {name}] What you asked it:\n{asked}\n{text}"),
+            };
+            let (reply, error) = if failed { (None, Some(text)) } else { (Some(text), None) };
+            self.settle(id, message, info.state, reply, error);
+            return;
+        }
+        let gone = |why: &str| {
+            format!("{BACK}{id} failed: {name}] {why} before it said it was done:\n{asked}")
+        };
+        match info.state {
+            AskState::Answered => {},
+            AskState::Failed => {
+                let why = info.error.clone().unwrap_or_else(|| "it failed".into());
+                let message = format!(
+                    "{BACK}{id} failed: {name}] What you asked it wasn't answered: {why}\n{asked}"
+                );
+                self.settle(id, message, info.state, None, info.error.clone());
+                return;
+            },
+            AskState::Cancelled => {
+                self.asks.update_handoff(id, |h| (h.settled, h.synced) = (true, true));
+                self.keep(now);
+                return;
+            },
+            // With its agent still.
+            _ => return,
+        }
+        if !self.panes.contains_key(&info.pane) {
+            let message = gone("Its tab closed");
+            self.settle(id, message, info.state, None, Some("its tab closed".into()));
+            return;
+        }
+        if self.asks.ended(info.pane) {
+            let message = gone("Its agent quit");
+            self.settle(id, message, info.state, None, Some("its agent quit".into()));
+            return;
+        }
+        match h.reminder {
+            None => {
+                let asker = self.agent_name(h.pane);
+                let text = format!(
+                    "[artty: ask {id}, from {asker}] You ended a turn without saying it's done. \
+                     If it's finished, run `artty done {id} \"what you did or found\"` now \
+                     (`--failed \"why\"` if it can't be done). If you're still at it (a \
+                     background task, waiting on something), say what's left and carry on; run \
+                     it once it's finished."
+                );
+                match self.add_ask(info.pane, text, false, Some(h.pane)) {
+                    Ok(reminder) => self.asks.update_handoff(id, |h| h.reminder = Some(reminder)),
+                    // (It can't be reminded: the asker's told it's not done.)
+                    Err(_) => self.asks.update_handoff(id, |h| h.reminder = Some(0)),
+                }
+                self.asks.update_handoff(id, |h| h.synced = true);
+                self.keep(now);
+            },
+            Some(reminder) if !h.told_not_done && self.asks.finished(reminder) => {
+                let last = self.asks.info(reminder).and_then(|r| r.reply).or(info.reply.clone());
+                let last = last.unwrap_or_else(|| "(nothing)".into());
+                let message = format!(
+                    "{BACK}{id} not done: {name}] It ended two turns without saying it's done \
+                     (artty done). What you asked it:\n{asked}\nIts last reply:\n{last}\n\n(If it \
+                     says it's done later, that comes to you too.)"
+                );
+                let forwarded = self.add_ask(h.pane, message, false, Some(info.pane)).ok();
+                self.asks.update_handoff(id, |h| {
+                    h.told_not_done = true;
+                    h.forwarded = forwarded.or(h.forwarded);
+                });
+                self.threads.handoff(id, info.state, info.reply.clone(), None, forwarded);
+                self.keep(now);
+            },
+            Some(_) => {},
+        }
+    }
+
+    /// Give ask `id`'s asker `message`, and expect nothing more of it.
+    fn settle(
+        &mut self,
+        id: u64,
+        message: String,
+        state: AskState,
+        reply: Option<String>,
+        error: Option<String>,
+    ) {
+        let Some(h) = self.asks.handoff(id) else { return };
+        let asked = self.asks.info(id).map(|i| i.pane);
+        let forwarded = match self.add_ask(h.pane, message, false, asked) {
+            Ok(ask) => Some(ask),
+            Err(why) => {
+                let error = Some(format!("not brought back: {why}"));
+                self.threads.handoff(id, state, reply.clone(), error, None);
+                None
+            },
+        };
+        self.asks.update_handoff(id, |h| {
+            (h.settled, h.synced) = (true, true);
+            h.forwarded = forwarded.or(h.forwarded);
+        });
+        if forwarded.is_some() {
+            self.threads.handoff(id, state, reply, error, forwarded);
+        }
+        self.keep(Instant::now());
+    }
+
+    /// The agent asked says it's done with ask `id` (`artty done`): told
+    /// to the asker at once.
+    fn ask_done(
+        &mut self,
+        id: u64,
+        text: &str,
+        failed: bool,
+        peer: Option<Peer>,
+    ) -> Result<Response, String> {
+        let info = self.asks.info(id).ok_or(format!("no ask {id}"))?;
+        if let Some(pane) = self.pane_of_peer(peer).filter(|&p| p != info.pane) {
+            return Err(format!(
+                "ask {id} was asked of pane {}, not this one (pane {pane}): only its agent says \
+                 it's done",
+                info.pane
+            ));
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("done: say what was done or found (or, with --failed, why not)".into());
+        }
+        self.asks.done(id, failed, text.to_owned())?;
+        let now = Instant::now();
+        self.follow_handoffs(now);
+        self.pump_asks(now);
+        self.keep(now);
+        Ok(Response::Ask { ask: self.asks.info(id).ok_or("the ask is gone")? })
+    }
+
+    /// The agent that asked `id` stopped waiting for it (`--wait` ran out
+    /// of time): its answer, its turn's reply, comes to it as a message.
+    fn ask_back(&mut self, id: u64, peer: Option<Peer>) -> Result<Response, String> {
+        let from = self.pane_of_peer(peer);
+        let from = from.filter(|&p| self.runs_agent(p));
+        let from = from.ok_or("ask back: only an agent in artty's panes is given answers")?;
+        let info = self.asks.info(id).ok_or(format!("no ask {id}"))?;
+        if info.from.as_ref().map(|f| f.pane) != Some(from) {
+            return Err(format!("ask {id} isn't this pane's"));
+        }
+        if self.asks.handoff(id).is_none() {
+            self.asks.set_handoff(id, from, true, false);
+        }
+        self.asks.bring_back(id)?;
+        let now = Instant::now();
+        self.follow_handoffs(now);
+        self.pump_asks(now);
+        self.keep(now);
+        Ok(Response::Ask { ask: self.asks.info(id).ok_or("the ask is gone")? })
+    }
+
     /// Give answered ask `id`'s answer to the agent whose thread it was
     /// written in: an ask of its own, from the agent that answered.
     fn forward(&mut self, id: u64) -> Result<u64, String> {
@@ -3341,8 +3579,8 @@ impl Server {
             return Err(format!("already brought back (ask {already})"));
         }
         let info = self.asks.info(id).ok_or(format!("no ask {id}"))?;
-        // Asked by the agent it goes back to (`artty ask --back`), not
-        // written by the user in its thread.
+        // Asked by the agent it goes back to, not written by the user in
+        // its thread.
         let own = info.from.as_ref().is_some_and(|f| f.pane == handoff.pane);
         let failed = own && info.state == AskState::Failed;
         let reply = info.reply.clone().filter(|_| info.state == AskState::Answered);
@@ -3351,30 +3589,14 @@ impl Server {
             None if failed => info.error.clone().unwrap_or_else(|| "it failed".into()),
             None => return Err("it isn't answered (yet)".into()),
         };
-        let to = self.ask_from(info.pane);
-        let name = match to.as_ref() {
-            Some(to) => match &to.agent {
-                Some(agent) => format!("{} ({agent})", to.title),
-                None => to.title.clone(),
-            },
-            None => format!("pane {}", info.pane),
-        };
-        let asked: String = self
-            .asks
-            .text_of(id)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| format!("> {line}\n"))
-            .collect();
+        let name = self.agent_name(info.pane);
+        let asked = self.asked(id);
         let text = if failed {
             format!(
-                "{BACK}{id} failed: {name}] What you asked it (artty ask --back) wasn't \
-                 answered: {reply}\n{asked}"
+                "{BACK}{id} failed: {name}] What you asked it wasn't answered: {reply}\n{asked}"
             )
         } else if own {
-            format!(
-                "{BACK}{id} answered by {name}] What you asked it (artty ask --back):\n{asked}\n{reply}"
-            )
+            format!("{BACK}{id} answered by {name}] What you asked it:\n{asked}\n{reply}")
         } else {
             format!(
                 "Answer from {name}, to a message the user sent it from your thread (in artty):\n\
@@ -4256,6 +4478,8 @@ impl Server {
             },
             Request::Run { .. }
             | Request::Ask { .. }
+            | Request::AskDone { .. }
+            | Request::AskBack { .. }
             | Request::AskResult { .. }
             | Request::Approve { .. }
             | Request::AskWait { .. }
@@ -4460,7 +4684,10 @@ impl Server {
                 Response::Approvals { approvals: self.approvals.list(tab, Instant::now()) }
             },
             Request::AskList { tab } => {
-                let ids = self.asks.pending_ids(tab);
+                // Those not over, and those whose agent is yet to say done.
+                let mut ids = self.asks.pending_ids(tab);
+                ids.extend(self.asks.owed_ids(tab));
+                ids.sort_unstable();
                 Response::Asks {
                     asks: ids.into_iter().filter_map(|id| self.asks.info(id)).collect(),
                 }
@@ -5949,4 +6176,18 @@ impl Server {
 /// Where resumed programs' arguments wait for their shells (each read once).
 fn resume_dir() -> PathBuf {
     artty_core::control::private_dir().join("artty-resume")
+}
+
+/// How the note on saying it's done starts, at the end of a message handed
+/// to an agent (see [`done_note`]).
+const DONE_NOTE: &str = "\n\n[artty: ask ";
+
+/// The note at the end of ask `id`'s message, from `asker`: how to say
+/// it's done (its answer goes back then, not when a turn ends).
+fn done_note(id: u64, asker: &str) -> String {
+    format!(
+        "{DONE_NOTE}{id}, from {asker}. When it's finished, in this turn or a later one, run \
+         `artty done {id} \"what you did or found\"` (`artty done {id} --failed \"why\"` if it \
+         can't be done): that's what tells {asker}. Ending your turn doesn't.]"
+    )
 }

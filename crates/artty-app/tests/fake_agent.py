@@ -11,6 +11,8 @@ turn stops with no Stop, as Claude Code's does) typed at the prompt.
 
 A message "run: CMD" runs CMD (sh, from this pane, as a shell tool would)
 without asking: its reply is "ran: " and what CMD printed.
+A message "finish: TEXT" (handed on by another agent, with artty's note on
+saying it's done) says it's done: `artty done ID TEXT`, ID from the note.
 
 Usage: fake_agent.py ARTTY [DELAY [TURNS]]  (DELAY: seconds a turn takes,
 or DELAY:PREFIX for only the messages starting with PREFIX, the rest 0.3;
@@ -19,6 +21,7 @@ TURNS: quit after that many)
 
 import json
 import os
+import re
 import select
 import signal
 import subprocess
@@ -158,7 +161,13 @@ def turn(prompt):
         )
         return
     time.sleep(DELAY if prompt.startswith(SLOW) else 0.3)
-    if prompt.startswith("run: "):
+    if prompt.startswith("finish: "):
+        said = prompt[len("finish: "):].split("\n\n[artty: ask ")[0]
+        ask = re.search(r"artty done (\d+)", prompt)
+        if ask:
+            subprocess.run([ARTTY, "done", ask.group(1), said], capture_output=True, check=False)
+        reply = "finished" if ask else "no ask to finish"
+    elif prompt.startswith("run: "):
         ran = subprocess.run(
             ["sh", "-c", prompt[len("run: "):]], capture_output=True, text=True, check=False
         )

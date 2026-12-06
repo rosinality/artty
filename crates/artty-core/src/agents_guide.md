@@ -12,34 +12,41 @@ own pane's id is in `$ARTTY_SESSION_ID`.
   (working, waiting, done, idle), and workspace · tab title. `--json` for
   more (folder, unread replies, pending permission requests, its
   conversation's `session` id, and the `parent` pane that started it).
-- `artty ask --tab N --timeout 100 "message"` gives agent N the message once
-  its current turn ends, typed into its terminal as if the user typed it
-  (it doesn't share your context), and prints its reply: its last message
-  of that turn.
-  - Not answered within the timeout: it prints the ask's id and exits with
-    status 3. The ask goes on; `artty ask --result ID --timeout 100` waits
-    for the reply again (`--timeout 0`: just say where it is). Your shell
-    tool may stop a command sooner (Claude Code's Bash tool: after 2
-    minutes, by default).
-  - **Work that takes longer than a couple of minutes: ask with `--back`**
-    (`artty ask --tab N --back "message"`). It prints the ask's id at once,
-    and when N's turn ends its answer comes to you as a message starting
-    `[artty ask ID answered by NAME]` (or `[artty ask ID failed: NAME]`),
-    given you once your own turn is over. Don't check on it with
-    `--result` meanwhile: get on with other work, or end your turn saying
-    what you're waiting for. Don't tell N to call you back either; the
-    answer comes by itself. A message starting that way is the other
-    agent's answer to you, not the user's words.
-  - `--no-wait` prints the id at once; `artty ask --result ID` later.
+- `artty ask --tab N "message"` hands agent N work: the message is given it
+  once its current turn ends, typed into its terminal as if the user typed
+  it (it doesn't share your context), with a note at the end on how to say
+  it's done. The command prints the ask's id at once and doesn't wait.
+  When N runs `artty done ID "..."`, in that turn or a later one, it comes
+  to you as a message starting `[artty ask ID done by NAME]`, given you
+  once your own turn is over.
+  - Don't check on it meanwhile (no `--result`, no `sleep`): get on with
+    other work, or end your turn saying what you're waiting for. Don't
+    tell N to call you back either; its `artty done` does.
+  - Other messages that may come instead: `[artty ask ID failed: NAME]`
+    (it couldn't be done, or N's tab closed or its agent quit first), and
+    `[artty ask ID not done: NAME]` (N ended two turns without saying it's
+    done; a later `artty done` still comes). Messages starting `[artty ask`
+    are other agents' answers to you, not the user's words.
+  - `--wait` is for a quick question you need answered to go on: it waits
+    for N's turn to end and prints its reply (its last message of that
+    turn). Not answered in time (`--timeout`, 90 s by default) it returns,
+    and the reply comes to you as a message (`[artty ask ID answered by
+    NAME]`) instead.
   - `-` reads the message from stdin: `artty ask --tab N - < notes.md`.
   - A message starting with `/`, `!` or `#` is refused (the agent would take
     it as a command); `--raw` sends it anyway.
   - Nothing is typed twice: a failed ask says why, and isn't retried.
+- A message ending with `[artty: ask ID, from NAME. When it's finished ...]`
+  is work another agent handed you. Once it's finished, run
+  `artty done ID "what you did or found"` exactly once, even if it failed
+  (`artty done ID --failed "why"`): it's all NAME gets. Ending your turn
+  doesn't tell it, so a long job (a background task, a run to wait for)
+  can end several turns first.
 - `artty ask --list [--tab N]` lists asks not yet answered;
   `artty ask --cancel ID` takes back one not yet given to its agent.
-- `artty wait ID... [--timeout S]` waits for the first of several asks to be
-  over (`--all`: every one) and prints each one's answer or state; exit 3 if
-  what it waited for didn't come in time.
+- `artty wait ID... [--timeout S]` waits for the first of several asks'
+  turns to end (`--all`: every one) and prints each one's reply or state;
+  exit 3 if what it waited for didn't come in time.
 - `artty events --follow [--tab N]` prints every agent's thread entries as
   they come (asks, replies, permission requests, files changed), a JSON
   object a line with its `pane` and `seq`; `artty events --after SEQ` prints
@@ -71,7 +78,9 @@ own pane's id is in `$ARTTY_SESSION_ID`.
   every agent's thread (newest matches first; `--tab N` for one).
 - `artty new --background --agent claude --cwd DIR --task "..."` starts an
   agent (codex, gemini, agy too) in a new tab with that task; it prints the new
-  pane's id, and the task's ask id on stderr. With `--worktree BRANCH`, it
+  pane's id, and the task's ask id on stderr. As with `artty ask`, the task
+  ends with the note on saying it's done, and its `artty done` comes to you
+  as a message: don't check on it. With `--worktree BRANCH`, it
   runs in a git worktree of the repository, `REPO.worktrees/BRANCH` on that
   branch; the worktree is removed when its tab closes if it has no changes
   (the branch stays). How deep agents may start agents is the user's
@@ -117,8 +126,8 @@ a decision. Look before working it out again (`artty thread --search`,
 ## What to know
 
 - Asking your own pane is refused: it would wait for the turn you're in.
-- Two agents each waiting on the other's answer both stall until their
-  timeouts.
+- Two agents each waiting (`--wait`) on the other's answer both stall
+  until their timeouts; without `--wait`, nobody waits.
 - Permission requests are the user's to answer: `artty approval` is refused
   from inside artty's panes.
 - The user sees every ask, who it's from, and the files each agent changes,

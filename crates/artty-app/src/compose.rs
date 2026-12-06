@@ -293,6 +293,7 @@ impl WindowView {
                 timeout_secs: None,
                 thread,
                 back: back && thread.is_some(),
+                auto: false,
             };
             let answer = app_state::control_on(ids::server_of(pane), request, cx);
             cx.spawn(async move |this, cx| {

@@ -170,8 +170,23 @@ fn turns(scratch: &Scratch, pane: &str) -> Vec<(String, String, String)> {
     turns
 }
 
+/// Whether `pane`'s thread has a prompt starting with `start`: its text.
+fn prompted(scratch: &Scratch, pane: &str, start: &str) -> Option<(String, String)> {
+    let all = turns(scratch, pane);
+    all.into_iter().find(|(k, t, _)| k == "Prompt" && t.starts_with(start)).map(|(_, t, f)| (t, f))
+}
+
+fn wait_for_prompt(scratch: &Scratch, pane: &str, start: &str) -> (String, String) {
+    let mut found = None;
+    wait_for(start, || {
+        found = prompted(scratch, pane, start);
+        found.is_some()
+    });
+    found.unwrap()
+}
+
 #[test]
-fn an_agents_answer_comes_back_to_it_with_back() {
+fn an_agent_hands_work_on_and_hears_once_its_done() {
     let scratch = Scratch::new();
     let asker = scratch.agent("0.3");
     let other = scratch.agent("3:slow");
@@ -179,50 +194,62 @@ fn an_agents_answer_comes_back_to_it_with_back() {
         let out = scratch.ask(&["--tab", pane, "--timeout", "20", "warm up"]);
         assert_eq!(stdout(&out), "echo: warm up", "{}", stderr(&out));
     }
-
-    // The asker asks with --back: the command doesn't wait.
-    let run = |text: &str| {
-        let command = format!("run: '{ARTTY}' ask --tab {other} --back '{text}'");
-        let out = scratch.ask(&["--tab", &asker, "--timeout", "20", &command]);
+    // The asker runs `artty ask` (as from its shell tool): it doesn't wait.
+    let run = |args: &str| {
+        let command = format!("run: '{ARTTY}' ask --tab {other} {args}");
+        let out = scratch.ask(&["--tab", &asker, "--timeout", "30", &command]);
         let said = stdout(&out);
         let id = said.strip_prefix("ran: ").and_then(|s| s.lines().next()).unwrap_or_default();
         assert!(id.parse::<u64>().is_ok(), "{said} {}", stderr(&out));
-        assert!(said.contains("comes to you as a message"), "{said}");
-        id.to_owned()
+        (id.to_owned(), said)
     };
-    let id = run("slow: which tests cover login?");
-    // Its answer, once the other's turn ends, is given to the asker.
-    let header = format!("[artty ask {id} answered by ");
-    wait_for("the answer to come back", || {
-        turns(&scratch, &asker)
-            .iter()
-            .any(|(kind, text, _)| kind == "Reply" && text.starts_with(&format!("echo: {header}")))
-    });
-    let all = turns(&scratch, &asker);
-    let prompt = all.iter().find(|(k, t, _)| k == "Prompt" && t.starts_with(&header)).unwrap();
-    assert_eq!(prompt.2, other, "from the other agent: {all:?}");
-    assert!(
-        prompt.1.contains("> slow: which tests cover login?")
-            && prompt.1.ends_with("echo: slow: which tests cover login?"),
-        "{prompt:?}"
-    );
-    // The asker's card says it was brought back.
-    let card = handoffs(&scratch, &asker);
-    assert!(card[0]["back"].as_bool().unwrap() && !card[0]["forwarded"].is_null(), "{card:?}");
 
-    // One that fails (its agent's tab closed under it) comes back too.
-    let id = run("slow: and the logout ones?");
+    // Said done by the agent asked: that's what the asker is given.
+    let (id, said) = run("'finish: three tests cover login'");
+    assert!(said.contains("handed on"), "{said}");
+    let (text, from) = wait_for_prompt(&scratch, &asker, &format!("[artty ask {id} done by "));
+    assert_eq!(from, other, "from the agent asked");
+    assert!(text.contains("> finish: three tests cover login\n"), "{text}");
+    assert!(text.ends_with("three tests cover login"), "{text}");
+    assert!(!text.contains("When it's finished"), "the note isn't quoted back: {text}");
+    // The agent asked was told how (the note), and only that once.
+    let (asked, _) = wait_for_prompt(&scratch, &other, "finish: three tests");
+    assert!(asked.contains(&format!("artty done {id} ")), "{asked}");
+    let out = scratch.artty(&["ask", "--result", &id, "--timeout", "0"]);
+    assert_eq!(stdout(&out), "three tests cover login", "{}", stderr(&out));
+
+    // A turn ended without saying so: one reminder, then the asker's told
+    // it's not done; said done later (here, by the user), that comes too.
+    let (id, _) = run("'slow: and the logout ones?'");
+    let reminder = format!("[artty: ask {id}, from ");
+    wait_for_prompt(&scratch, &other, &reminder);
+    let out = scratch.artty(&["ask", "--list"]);
+    assert!(stdout(&out).contains("not done"), "{}", stdout(&out));
+    let (text, _) = wait_for_prompt(&scratch, &asker, &format!("[artty ask {id} not done: "));
+    assert!(text.contains(&format!("echo: {reminder}")), "its last reply: {text}");
+    let out = scratch.artty(&["done", &id, "all of them, in logout_test.rs"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let (text, _) = wait_for_prompt(&scratch, &asker, &format!("[artty ask {id} done by "));
+    assert!(text.ends_with("all of them, in logout_test.rs"), "{text}");
+    let again = scratch.artty(&["done", &id, "again"]);
+    assert!(stderr(&again).contains("already said done"), "{}", stderr(&again));
+
+    // --wait: the turn's reply; not in time, it comes as a message.
+    let (id, said) = run("--wait --timeout 1 'slow: a quick one?'");
+    assert!(said.contains("not answered in time"), "{said}");
+    let (text, _) = wait_for_prompt(&scratch, &asker, &format!("[artty ask {id} answered by "));
+    assert!(text.ends_with("echo: slow: a quick one?"), "{text}");
+
+    // Its tab closed before it said it was done: the asker's told.
+    let (id, _) = run("'slow: one more'");
     wait_for("it to be under way", || {
         let out = scratch.artty(&["ask", "--result", &id, "--timeout", "0", "--json"]);
         stdout(&out).contains("\"running\"")
     });
     assert!(scratch.artty(&["close", &other]).status.success());
-    let header = format!("[artty ask {id} failed: ");
-    wait_for("the failure to come back", || {
-        turns(&scratch, &asker).iter().any(|(k, t, _)| k == "Prompt" && t.starts_with(&header))
-    });
+    wait_for_prompt(&scratch, &asker, &format!("[artty ask {id} failed: "));
 
-    // Not from a pane (here), and not waiting: refused.
+    // Only the agent asked (or the user) says done; --back needs an agent.
     let out = scratch.artty(&["ask", "--tab", &asker, "--back", "hi"]);
     assert!(stderr(&out).contains("for agents in artty's panes"), "{}", stderr(&out));
     let request = serde_json::json!({
@@ -230,6 +257,36 @@ fn an_agents_answer_comes_back_to_it_with_back() {
         "back": true,
     });
     assert!(scratch.control(&request.to_string()).contains("isn't one of artty's panes"));
+}
+
+#[test]
+fn only_the_agent_asked_says_its_done() {
+    let scratch = Scratch::new();
+    let (asker, other) = (scratch.agent("0.3"), scratch.agent("20:slow"));
+    for pane in [&asker, &other] {
+        let out = scratch.ask(&["--tab", pane, "--timeout", "20", "warm up"]);
+        assert_eq!(stdout(&out), "echo: warm up", "{}", stderr(&out));
+    }
+    let command = format!("run: '{ARTTY}' ask --tab {other} 'slow: take your time'");
+    let out = scratch.ask(&["--tab", &asker, "--timeout", "30", &command]);
+    let id = stdout(&out).strip_prefix("ran: ").and_then(|s| s.lines().next()).unwrap().to_owned();
+    // A third pane (a script, not the agent asked) can't.
+    let said =
+        in_a_pane(&scratch, "meddler", "meddle.txt", &format!("'{ARTTY}' done {id} 'not mine'"));
+    assert!(said.contains("only its agent says it's done"), "{said}");
+    // A plain ask isn't waiting for it.
+    let plain = scratch.ask(&["--tab", &asker, "--no-wait", "hello"]);
+    let plain = stdout(&plain);
+    let out = scratch.artty(&["done", &plain, "x"]);
+    assert!(stderr(&out).contains("isn't waiting for artty done"), "{}", stderr(&out));
+    // A script in a pane (no agent) asking waits, as from anywhere else.
+    let reply = in_a_pane(
+        &scratch,
+        "script",
+        "script.txt",
+        &format!("'{ARTTY}' ask --tab {asker} --timeout 20 'from a script'"),
+    );
+    assert!(reply.ends_with("echo: from a script"), "{reply}");
 }
 
 #[test]

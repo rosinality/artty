@@ -300,9 +300,29 @@ pub enum Request {
         /// asking from its own pane needs none (its pane is known).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<SessionId>,
-        /// Once answered, give the answer to `thread`'s agent too.
+        /// Once answered, give the answer to `thread`'s agent too. From an
+        /// agent's pane: the answer comes back to it as a message, once its
+        /// agent says it's done (`artty done`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         back: bool,
+        /// `artty ask`'s default: from an agent's pane, as `back` (the
+        /// answer comes to it, nothing waits); from anywhere else, nothing
+        /// (the command waits for the reply).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto: bool,
+    },
+    /// The agent asked says it's done with ask `id` (`artty done`): `text`
+    /// goes back to the agent that asked, as a message.
+    AskDone {
+        id: u64,
+        text: String,
+        #[serde(default)]
+        failed: bool,
+    },
+    /// Stop waiting for ask `id` (a `--wait` that ran out of time): its
+    /// answer, its turn's reply, comes back to the agent that asked.
+    AskBack {
+        id: u64,
     },
     /// Give an answered ask's answer to the agent whose thread it was
     /// written from (as an ask of its own); the new ask.
@@ -965,8 +985,9 @@ impl HookEvent {
     }
 }
 
-/// How an answer brought back to the agent that asked (`artty ask --back`)
-/// starts: `[artty ask N answered by NAME]` (or `N failed: NAME]`).
+/// How an answer brought back to the agent that asked starts:
+/// `[artty ask N done by NAME]` (or `N answered by`, `N failed:`, `N not
+/// done:`).
 pub const ANSWER_BACK: &str = "[artty ask ";
 
 /// An ask, as `artty ask` reports it.
@@ -990,6 +1011,18 @@ pub struct AskInfo {
     /// The message's start, for listing.
     #[serde(default)]
     pub text: String,
+    /// Its answer goes back to the agent that asked, as a message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub back: bool,
+    /// Answered a turn, but its agent hasn't said it's done yet (`artty
+    /// done`): the answer goes back once it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owed: bool,
+    /// What its agent said with `artty done`, and whether it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done_failed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
