@@ -116,6 +116,30 @@ pub(crate) fn parent_pid(pid: i32) -> Option<i32> {
     Some(unsafe { bsd.assume_init() }.pbsi_ppid as i32)
 }
 
+/// Whether `pid` runs as the user this does (its real user).
+#[cfg(target_os = "macos")]
+pub(crate) fn same_user(pid: i32) -> bool {
+    use std::mem::{MaybeUninit, size_of};
+    let mut bsd = MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdshortinfo>() as i32;
+    // SAFETY: `bsd` is valid for `size` bytes.
+    if unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0, bsd.as_mut_ptr().cast(), size)
+    } != size
+    {
+        return false;
+    }
+    // SAFETY: filled by the kernel; getuid can't fail.
+    unsafe { bsd.assume_init().pbsi_uid == libc::getuid() }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn same_user(pid: i32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: getuid can't fail.
+    std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == unsafe { libc::getuid() })
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn parent_pid(pid: i32) -> Option<i32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;

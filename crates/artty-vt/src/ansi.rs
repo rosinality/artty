@@ -526,6 +526,9 @@ pub trait Handler {
     /// knows the protocol (artty).
     fn program_status(&mut self, _: crate::program_status::Sequence, _terminator: &str) {}
 
+    /// OSC 7577: how a program can be resumed, its body as sent (artty).
+    fn program_resume(&mut self, _body: &[u8]) {}
+
     /// Set the cursor style.
     fn set_cursor_style(&mut self, _: Option<CursorStyle>) {}
 
@@ -1654,6 +1657,10 @@ where
                 Some(sequence) => self.handler.program_status(sequence, terminator),
                 None => unhandled(params),
             },
+
+            // Program resume (artty): one body (`;` is no part of one). Its
+            // checks need the pane's token, so it goes on as sent.
+            b"7577" if params.len() == 2 => self.handler.program_resume(params[1]),
 
             // `777;notify;title;body` (artty).
             b"777" if params.len() >= 3 && params[1] == b"notify" => {

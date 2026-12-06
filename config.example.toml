@@ -106,6 +106,12 @@ restore-sessions = true
 restore-scrollback = 1000
 # Resume coding agents that were running in restored tabs.
 resume-agents = true
+# Programs that say how to resume them (the Program Resume Protocol, OSC
+# 7577: an editor reopening its session, an agent its conversation) are
+# resumed in restored tabs, and in tabs woken from sleep. Each pane's
+# program gets a token of its own to sign with, so text that merely passes
+# through (a file shown, a remote machine's output) can't name a command.
+resume-programs = true
 # How many agents deep agents may start other agents (artty new --task from
 # an agent's pane: its starter's starter, ...); 0 for no limit.
 max-agent-depth = 2

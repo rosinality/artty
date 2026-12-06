@@ -243,6 +243,16 @@ pub enum Request {
     Close {
         tab: SessionId,
     },
+    /// Put a pane to sleep: its programs end (as when a terminal closes)
+    /// and its screen stays, till it's woken, which brings it back as a
+    /// restart would (what said how to resume it, OSC 7577, or its agent).
+    Sleep {
+        tab: Option<SessionId>,
+    },
+    /// Wake a sleeping pane (a key typed into it does too).
+    Wake {
+        tab: Option<SessionId>,
+    },
     /// Run a command in a tab's shell and wait for it to finish. Needs shell
     /// integration in that shell.
     Run {

@@ -2509,6 +2509,10 @@ impl<T: EventListener> Handler for Term<T> {
         self.event_proxy.send_event(Event::Progress(progress));
     }
 
+    fn program_resume(&mut self, body: &[u8]) {
+        self.event_proxy.send_event(Event::ProgramResume(body.to_vec()));
+    }
+
     fn program_status(&mut self, sequence: crate::program_status::Sequence, terminator: &str) {
         match sequence {
             // Known here: the answer goes before the program's next query's

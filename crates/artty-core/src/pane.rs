@@ -29,6 +29,9 @@ pub struct PaneMeta {
     /// The terminal's title (a program's), till it sets another.
     #[serde(default)]
     title: Option<String>,
+    /// Its token, and what its programs said to resume them with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<crate::resume::Records>,
 }
 
 /// What a pane is doing, as shown in the sidebar.
@@ -43,6 +46,8 @@ pub enum Status {
     Agent { name: String, state: AgentState },
     /// The last command failed.
     Failed { exit: i32 },
+    /// Put to sleep: its programs ended, to be brought back on waking.
+    Asleep,
 }
 
 impl Status {
@@ -55,6 +60,7 @@ impl Status {
             Status::Agent { state: AgentState::Done, .. } => "done",
             Status::Agent { state: AgentState::Idle, .. } => "idle",
             Status::Failed { .. } => "failed",
+            Status::Asleep => "asleep",
         }
     }
 
@@ -132,6 +138,24 @@ pub struct Pane {
     program_since: Option<Instant>,
     /// Since when its hooks have said what they last said.
     reported_since: Option<Instant>,
+    /// Its token and its programs' resume records (OSC 7577); none when
+    /// programs aren't told they can (or it runs elsewhere).
+    pub resume: Option<crate::resume::Records>,
+    /// Put to sleep: what brings it back.
+    pub asleep: Option<Asleep>,
+}
+
+/// A pane put to sleep: its programs ended, its screen kept, till it's
+/// woken (brought back as a restart would).
+#[derive(Clone, Debug)]
+pub struct Asleep {
+    /// What it's brought back from.
+    pub saved: SavedPane,
+    /// Its terminal's reader has ended (only then can a new one start).
+    pub exited: bool,
+    /// Woken before that: it's brought back once it has.
+    pub wake: bool,
+    pub since: Instant,
 }
 
 /// How long to wait for a prompt before typing pending input anyway (for
@@ -193,7 +217,34 @@ impl Pane {
             program: StatusRecords::default(),
             program_since: None,
             reported_since: None,
+            resume: None,
+            asleep: None,
         }
+    }
+
+    /// A resume report (OSC 7577): taken if signed with its token, and
+    /// sent for a process in the pane. Whether its records changed.
+    pub fn resume_report(&mut self, body: &[u8]) -> bool {
+        use crate::resume::Outcome;
+        let Some(records) = &mut self.resume else { return false };
+        let Some(first) = self.session.shell_pid() else { return false };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let outcome = records.report(body, now, |pid| crate::resume::owner_in(pid, first));
+        let id = self.session.id();
+        match &outcome {
+            Outcome::Ignored(why) => log::info!("pane {id}: resume report ignored: {why}"),
+            Outcome::Rejected(why) => log::info!("pane {id}: resume report rejected: {why}"),
+            Outcome::Kept | Outcome::Cleared => log::debug!("pane {id}: resume {outcome:?}"),
+        }
+        !matches!(outcome, Outcome::Ignored(_))
+    }
+
+    /// Owners of its resume records that ended: their records go (after a
+    /// grace). Whether any did.
+    pub fn check_resume_owners(&mut self) -> bool {
+        self.resume.as_mut().is_some_and(|r| r.check_owners(crate::resume::still_running))
     }
 
     /// A program's status report (OSC 7501).
@@ -367,6 +418,9 @@ impl Pane {
         self.last_exit = exit;
         // Back at the prompt: what was at work or waiting is over.
         self.program.program_ended();
+        if let Some(records) = &mut self.resume {
+            records.program_ended();
+        }
     }
 
     /// The last command's exit code (none while one runs).
@@ -390,6 +444,10 @@ impl Pane {
 
     /// Recompute the status from the latest process info and reports.
     pub fn refresh(&mut self) {
+        if self.asleep.is_some() {
+            self.status = Status::Asleep;
+            return;
+        }
         self.note_reading();
         // A program that reports agent status counts as an agent even if its
         // name isn't on the list, until a shell is back in the foreground.
@@ -443,6 +501,7 @@ impl Pane {
             last_exit: self.last_exit,
             agent_titled: self.agent_titled,
             title: self.title.clone(),
+            resume: self.resume.clone(),
         }
     }
 
@@ -460,6 +519,9 @@ impl Pane {
         });
         self.last_exit = meta.last_exit;
         self.agent_titled = meta.agent_titled;
+        if meta.resume.is_some() {
+            self.resume = meta.resume;
+        }
         if self.title.is_none() {
             self.title = meta.title;
         }
@@ -630,7 +692,20 @@ impl Pane {
             },
             Status::Failed { exit } => Some(format!("exit {exit}")),
             Status::Idle => self.message.clone(),
+            // (The icon says what wakes in it.)
+            Status::Asleep => Some("asleep".into()),
         }
+    }
+
+    /// What runs in it once it's woken: its agent, or the program that
+    /// said how to resume it.
+    pub fn asleep_program(&self) -> Option<String> {
+        let saved = &self.asleep.as_ref()?.saved;
+        let program = || {
+            let argv = &saved.resume.as_ref()?.argv;
+            Some(argv.first()?.rsplit('/').next()?.to_owned())
+        };
+        saved.agent.as_ref().map(|a| a.name.clone()).or_else(program)
     }
 
     /// Type `input` (and Enter) once the shell is ready.
@@ -650,6 +725,9 @@ impl Pane {
 
     /// What to save so the pane can be reopened.
     pub fn saved(&self, scrollback_lines: usize) -> SavedPane {
+        if let Some(asleep) = &self.asleep {
+            return asleep.saved.clone();
+        }
         let agent = match &self.status {
             Status::Agent { name, .. } => {
                 Some(SavedAgent { name: name.clone(), session: self.agent_session.clone() })
@@ -667,6 +745,8 @@ impl Pane {
             scrollback: self.session.styled_scrollback(scrollback_lines),
             pane: None,
             thread: None,
+            resume: self.resume.as_ref().and_then(|r| r.best()).cloned(),
+            asleep: false,
         }
     }
 
@@ -682,7 +762,7 @@ impl Pane {
             active,
             focused,
             cwd: self.session.cwd(),
-            process: self.process.foreground.clone(),
+            process: self.process.foreground.clone().or_else(|| self.asleep_program()),
             status: self.status.label().to_owned(),
             detail: self.detail(),
             needs_attention: self.attention,

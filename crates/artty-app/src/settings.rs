@@ -1012,6 +1012,11 @@ impl Render for Settings {
                     self.toggle("resume", c.resume_agents, "resume-agents", cx),
                 ),
                 Self::row(
+                    "Resume programs",
+                    Some("Those that say how (OSC 7577): editors, agents"),
+                    self.toggle("resume-programs", c.resume_programs, "resume-programs", cx),
+                ),
+                Self::row(
                     "Output kept per pane",
                     Some("Saved for reopened tabs; 0 saves none"),
                     self.stepper(

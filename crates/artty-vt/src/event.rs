@@ -70,6 +70,9 @@ pub enum Event {
     /// A program's status (OSC 7501), to keep (artty).
     ProgramStatus(crate::program_status::StatusReport),
 
+    /// A program's resume report (OSC 7577): its body, unchecked (artty).
+    ProgramResume(Vec<u8>),
+
     /// Progress reported by the program (artty).
     Progress(Progress),
 }
@@ -97,6 +100,7 @@ impl Debug for Event {
             Event::WorkingDirectory(url) => write!(f, "WorkingDirectory({url})"),
             Event::Progress(progress) => write!(f, "Progress({progress:?})"),
             Event::ProgramStatus(report) => write!(f, "ProgramStatus({report:?})"),
+            Event::ProgramResume(body) => write!(f, "ProgramResume({} bytes)", body.len()),
         }
     }
 }

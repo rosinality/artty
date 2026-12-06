@@ -205,6 +205,10 @@ enum MenuCommand {
     /// The command in this pane, once it finishes (or fails), handed to an
     /// agent (`artty when`).
     When(PaneId, bool),
+    /// Put the pane to sleep (its programs end, to be brought back), or
+    /// wake it.
+    Sleep(PaneId),
+    Wake(PaneId),
 }
 
 /// The pane a menu is for, if a pane's.
@@ -1807,6 +1811,21 @@ impl WindowView {
                 return cx.notify();
             },
             MenuCommand::When(pane, failed) => return self.open_when(pane, failed, cx),
+            MenuCommand::Sleep(pane) | MenuCommand::Wake(pane) => {
+                let tab = Some(ids::local_id(pane));
+                let request = match command {
+                    MenuCommand::Sleep(_) => Request::Sleep { tab },
+                    _ => Request::Wake { tab },
+                };
+                let answer = app_state::control_on(ids::server_of(pane), request, cx);
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Response::Error { message }) = answer.await {
+                        let _ = this.update(cx, |this, cx| this.show_toast(message, cx));
+                    }
+                })
+                .detach();
+                return cx.notify();
+            },
             _ => {},
         }
         let place = |index: usize| self.places.get(index).copied();
@@ -2563,11 +2582,15 @@ impl WindowView {
             _ => None,
         };
         let busy = state.is_some_and(|s| s.icon == "busy");
+        let asleep = state.is_some_and(|s| s.icon == "asleep");
         let pulse = {
             let phase = self.spinner_frame as f32 / SPINNER.len() as f32 * std::f32::consts::TAU;
             0.55 + 0.45 * phase.sin().abs()
         };
-        let ink = gpui::rgba(crate::program_icons::color(name, crate::chrome::light()) << 8 | 0xf0);
+        // Asleep: faded, with a "z".
+        let alpha = if asleep { 0x60 } else { 0xf0 };
+        let ink =
+            gpui::rgba(crate::program_icons::color(name, crate::chrome::light()) << 8 | alpha);
         div()
             .relative()
             .size(px(ICON))
@@ -2593,6 +2616,18 @@ impl WindowView {
                         .border_color(window_shade(hsla(self.theme.background))),
                 )
             })
+            .when(asleep, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right(px(-3.))
+                        .top(px(-5.))
+                        .text_size(px(9.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(ui(0xc0caf5c0))
+                        .child("z"),
+                )
+            })
     }
 
     /// A status icon: `busy`, `waiting`, `attention`, `done`, `failed`.
@@ -2604,6 +2639,7 @@ impl WindowView {
             "waiting" | "attention" => Some(("●".into(), color(0xe0af68ff), 12.)),
             "done" => Some(("✓".into(), color(0x9ece6aff), 12.)),
             "failed" => Some(("✕".into(), color(0xf7768eff), 12.)),
+            "asleep" => Some(("z".into(), color(0xc0caf5a0), 11.)),
             _ => None,
         };
         div()
@@ -4268,6 +4304,20 @@ impl WindowView {
     }
 
     /// When the command in `pane` finishes, or fails: to an agent.
+    /// Sleep (or Wake, for one asleep).
+    fn sleep_menu_item(
+        &self,
+        pane: PaneId,
+        cx: &App,
+    ) -> Option<(SharedString, &'static str, bool, MenuCommand)> {
+        let state = self.pane_state(pane, cx)?;
+        Some(match state.icon.as_str() {
+            "asleep" => ("Wake".into(), "", true, MenuCommand::Wake(pane)),
+            // (Not one at work; the server says why not, otherwise.)
+            icon => ("Sleep".into(), "", icon != "busy", MenuCommand::Sleep(pane)),
+        })
+    }
+
     fn when_menu_items(
         &self,
         pane: PaneId,
@@ -4313,6 +4363,9 @@ impl WindowView {
                 ));
                 if let Some(pane) = pane_of(&menu.target) {
                     items.extend(self.when_menu_items(pane));
+                    if let Some(sleep) = self.sleep_menu_item(pane, cx) {
+                        items.extend([Some(sleep), None]);
+                    }
                 }
                 items.extend([
                     item("Split Right", "⌘D", true, MenuCommand::SplitRight),
@@ -4365,6 +4418,9 @@ impl WindowView {
                 // Its command, once it ends, to an agent.
                 if let Some(pane) = self.tabs.get(index).map(|t| t.focused) {
                     items.extend(self.when_menu_items(pane));
+                    if let Some(sleep) = self.sleep_menu_item(pane, cx) {
+                        items.extend([Some(sleep), None]);
+                    }
                 }
                 items.extend([
                     item("Rename Tab…", "", true, MenuCommand::RenameTab),

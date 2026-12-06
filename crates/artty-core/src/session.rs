@@ -110,6 +110,8 @@ pub enum Notice {
     Progress(Progress),
     /// A program's status (OSC 7501).
     ProgramStatus(artty_vt::program_status::StatusReport),
+    /// How a program can be resumed (OSC 7577), as sent: see [`crate::resume`].
+    ProgramResume(Vec<u8>),
     /// The shell started a command (shell integration).
     CommandStarted(Option<String>),
     /// The shell finished a command (shell integration).
@@ -588,6 +590,55 @@ impl Session {
         *self.term.lock().mode()
     }
 
+    /// End its programs, keeping its terminal (a pane put to sleep), as a
+    /// terminal going away does: hang up every process group of the
+    /// pane's session (its first process's, the shell's, the foreground
+    /// job's, background jobs'), or with `force`, kill them. Its reader then
+    /// sees the first process exit.
+    pub fn end_programs(&self, force: bool) {
+        let Some(pid) = self.shell_pid() else { return };
+        // (Only while it's still ours: see `hang_up`.)
+        if crate::process::parent_pid(pid) != Some(std::process::id() as i32) {
+            return;
+        }
+        let samples = crate::process::processes();
+        let mut groups: Vec<i32> = crate::process::process_tree(&samples, pid)
+            .iter()
+            // SAFETY: plain syscall. (One that left the session, a daemon,
+            // isn't the pane's to end.)
+            .filter(|p| unsafe { libc::getsid(p.pid) } == pid)
+            .map(|p| p.pgid)
+            .filter(|&group| group > 1)
+            .collect();
+        groups.push(pid);
+        groups.sort_unstable();
+        groups.dedup();
+        let signal = if force { libc::SIGKILL } else { libc::SIGHUP };
+        for group in groups {
+            // SAFETY: plain syscall, on the pane's own groups.
+            unsafe { libc::killpg(group, signal) };
+        }
+        if !force {
+            // (macOS's `login` ignores SIGHUP: see `hang_up`.)
+            hang_up(pid);
+        }
+    }
+
+    /// Let go of its PTY, its program having ended (a pane asleep): the
+    /// reader has already, and this was the last copy kept open, to watch
+    /// its processes. Its terminal (the screen) stays.
+    pub fn let_go(&mut self) {
+        self.probe = None;
+    }
+
+    /// Write `text` onto its screen as if its program had (a note from
+    /// artty on a pane whose program has ended).
+    pub fn show(&self, text: &[u8]) {
+        let mut term = self.term.lock();
+        artty_vt::ansi::Processor::<artty_vt::ansi::StdSyncHandler>::new()
+            .advance(&mut *term, text);
+    }
+
     /// The shell's process id.
     pub fn shell_pid(&self) -> Option<i32> {
         self.probe.as_ref().map(ProcessProbe::shell_pid)
@@ -835,6 +886,7 @@ impl Session {
             },
             Event::Progress(progress) => Some(Notice::Progress(progress)),
             Event::ProgramStatus(report) => Some(Notice::ProgramStatus(report)),
+            Event::ProgramResume(body) => Some(Notice::ProgramResume(body)),
         }
     }
 

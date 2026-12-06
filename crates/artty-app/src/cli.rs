@@ -37,6 +37,8 @@ pub const COMMANDS: &[&str] = &[
     "focus",
     "close",
     "rename",
+    "sleep",
+    "wake",
     "settings",
     "open",
     "restart",
@@ -198,6 +200,14 @@ artty, your own pane is found automatically:
                                          --cwd), without its terminal UI; the
                                          conversation itself isn't changed
   artty focus N | artty close N
+  artty sleep [N]                        put pane N to sleep: its programs end
+                                         and its screen stays, to free their
+                                         memory. Only an idle one that can be
+                                         brought back: its agent's conversation
+                                         is known, or its program said how
+                                         (OSC 7577)
+  artty wake [N]                         bring it back, as a restart would (a
+                                         key typed into it wakes it too)
   artty rename [--tab N] TITLE           name the tab holding pane N (empty
                                          title: back to automatic)
   artty notify [--tab N] [--title T] BODY
@@ -667,6 +677,11 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             if command == "focus" { Request::Focus { tab: id } } else { Request::Close { tab: id } }
         },
         "rename" => Request::Rename { tab: tab.or_else(own_tab), title: rest.join(" ") },
+        "sleep" | "wake" => {
+            let id = rest.first().and_then(|id| id.parse().ok()).or(tab).or_else(own_tab);
+            let id = Some(id.ok_or(format!("{command}: which tab?"))?);
+            if command == "sleep" { Request::Sleep { tab: id } } else { Request::Wake { tab: id } }
+        },
         "notify" => {
             if rest.is_empty() {
                 return Err("notify: missing message".into());

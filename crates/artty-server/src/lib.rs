@@ -111,6 +111,11 @@ type Handover =
     (handover::Header, std::collections::HashMap<u64, artty_core::vt::term::TermSnapshot>);
 
 fn serve_on(listener: UnixListener, path: PathBuf, handover: Option<Handover>) -> io::Result<()> {
+    // A server started from a terminal's pane (artty's own, another's)
+    // would pass that pane's resume token on: each of its panes gets its
+    // own, or none. (The connection threads aren't started yet.)
+    // SAFETY: nothing else reads the environment meanwhile.
+    unsafe { std::env::remove_var(artty_core::resume::TOKEN_ENV) };
     let socket = RemoveOnDrop(path.clone());
     let listener_fd = listener.as_raw_fd();
 

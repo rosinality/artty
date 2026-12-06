@@ -29,8 +29,25 @@ _ARTTY_INTEGRATED=1
 _artty_running=
 _artty_at_prompt=
 
+# A program the tab is resumed with (artty's resume, OSC 7577), at the first
+# prompt: its arguments, NUL-terminated, are in a file read once (never as
+# shell text), and it runs as the command found on PATH.
+_artty_resume() {
+  local file=$ARTTY_RESUME arg
+  local -a args=()
+  unset ARTTY_RESUME
+  [[ -r $file ]] || return 0
+  while IFS= read -r -d '' arg; do args+=("$arg"); done < "$file"
+  command rm -f -- "$file"
+  (( ${#args[@]} )) || return 0
+  printf '\e]133;C\a'
+  command "${args[@]}"
+  printf '\e]133;D;%d\a' $?
+}
+
 _artty_prompt() {
   [[ -n $_artty_leave_posix ]] && { set +o posix; unset _artty_leave_posix; }
+  [[ -n $ARTTY_RESUME ]] && _artty_resume
   [[ -n $_artty_running ]] && printf '\e]133;D;%d\a' "$_artty_status"
   _artty_running=
   printf '\e]7;file://%s%s\a' "$HOSTNAME" "${PWD// /%20}"

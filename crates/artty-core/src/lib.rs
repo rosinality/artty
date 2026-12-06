@@ -20,6 +20,7 @@ pub mod pane;
 mod process;
 pub mod protocol;
 pub mod remote;
+pub mod resume;
 mod session;
 mod shell;
 pub mod socket;

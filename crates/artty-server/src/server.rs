@@ -13,7 +13,7 @@ use artty_core::control::{
     TabInfo, ThreadItem, WorkspaceInfo,
 };
 use artty_core::layout::{Axis, Node, PaneId};
-use artty_core::pane::{Pane, Status};
+use artty_core::pane::{Asleep, Pane, Status};
 use artty_core::protocol::{
     AppCommand, ClientMessage, DirEntry, Existing, FileChunk, Listing, OutputHit, PaneSpec,
     PaneState, Query, QueueItem, QueueKind, QueueUpdate, Reply, SelectionOp, ServerExtension,
@@ -21,6 +21,7 @@ use artty_core::protocol::{
     WORKSPACE_COLORS, WindowId, WindowLayout, WindowSummary, WorkspaceId, WorkspaceLayout,
     extension,
 };
+use artty_core::resume::{Record, Records};
 use artty_core::vt::ansi::Progress;
 use artty_core::vt::event::Event;
 use artty_core::vt::index::Side;
@@ -62,6 +63,11 @@ const HISTORY: usize = 60;
 const LONG_COMMAND: Duration = Duration::from_secs(10);
 /// Shown under a restored pane's old output.
 const RESTORED_BANNER: &str = "\r\n\x1b[2m── restored ──\x1b[0m\r\n";
+const WOKEN_BANNER: &str = "\r\n\x1b[2m── woken ──\x1b[0m\r\n";
+
+/// How long a pane put to sleep has for its programs to end on a hangup,
+/// before they're killed.
+const SLEEP_GRACE: Duration = Duration::from_secs(3);
 /// Closed tabs kept for reopening.
 const CLOSED_TABS: usize = 10;
 const DEFAULT_SIZE: TerminalSize =
@@ -860,19 +866,7 @@ impl Server {
                     self.adopted.push(id);
                     return Some(Node::Pane(take_thread(self, id)));
                 }
-                let initial_output = (!saved.scrollback.is_empty())
-                    .then(|| format!("{}{RESTORED_BANNER}", saved.scrollback).into_bytes());
-                let spec = PaneSpec { command: saved.command, cwd: saved.cwd, title: saved.title };
-                let id = self
-                    .spawn_pane(spec, None, initial_output, defaults)
-                    .inspect_err(|err| log::error!("restoring: {err}"))
-                    .ok()?;
-                let resume = saved.agent.filter(|_| self.config.resume_agents).and_then(|agent| {
-                    self.config.resume.get(&agent.name)?.command(agent.session.as_deref())
-                });
-                if let (Some(resume), Some(pane)) = (resume, self.panes.get_mut(&id)) {
-                    pane.type_when_ready(resume);
-                }
+                let id = self.reopen_pane(saved, defaults, None)?;
                 Some(Node::Pane(take_thread(self, id)))
             },
             SavedLayout::Split { vertical, ratio, first, second } => {
@@ -893,6 +887,187 @@ impl Server {
         }
     }
 
+    /// Bring a pane back as saved (a restart's, a closed tab's), or a
+    /// sleeping one (`into`, its id kept): in its directory, with its
+    /// output, running what said how to resume it (OSC 7577), else
+    /// resuming its agent. One saved asleep reopens asleep.
+    fn reopen_pane(
+        &mut self,
+        saved: SavedPane,
+        defaults: &Defaults,
+        into: Option<PaneId>,
+    ) -> Option<PaneId> {
+        let banner = if into.is_some() { WOKEN_BANNER } else { RESTORED_BANNER };
+        let initial_output = (!saved.scrollback.is_empty())
+            .then(|| format!("{}{banner}", saved.scrollback).into_bytes());
+        if saved.asleep && into.is_none() {
+            return self.reopen_asleep(saved, initial_output);
+        }
+        let program = saved.resume.clone().filter(|_| self.config.resume_programs);
+        let spec = PaneSpec {
+            command: saved.command.clone(),
+            cwd: saved.cwd.clone(),
+            title: saved.title.clone(),
+        };
+        let id = self
+            .spawn_pane_as(into, spec, into, initial_output, defaults, program.clone())
+            .inspect_err(|err| log::error!("reopening: {err}"))
+            .ok()?;
+        let agent = saved.agent.filter(|_| self.config.resume_agents && program.is_none());
+        let resume = agent.and_then(|agent| {
+            self.config.resume.get(&agent.name)?.command(agent.session.as_deref())
+        });
+        if let (Some(resume), Some(pane)) = (resume, self.panes.get_mut(&id)) {
+            pane.type_when_ready(resume);
+        }
+        Some(id)
+    }
+
+    /// A pane saved asleep, reopened asleep: its output on a terminal whose
+    /// program (`true`) ends at once, till it's woken.
+    fn reopen_asleep(
+        &mut self,
+        saved: SavedPane,
+        initial_output: Option<Vec<u8>>,
+    ) -> Option<PaneId> {
+        // (Handed over: as the id it had.)
+        let id = match saved.pane.filter(|id| !self.panes.contains_key(id)) {
+            Some(id) => id,
+            None => {
+                self.next_pane += 1;
+                self.next_pane - 1
+            },
+        };
+        let options = SessionOptions {
+            command: Some(("true".to_owned(), Vec::new())),
+            working_directory: saved.cwd.clone().filter(|dir| dir.is_dir()),
+            scrollback: Some(self.config.scrollback),
+            initial_output,
+            cursor_shape: self.cursor.shape(),
+            ..Default::default()
+        };
+        let session =
+            Session::spawn(id, options, DEFAULT_SIZE, self.theme.clone(), self.sink.clone())
+                .inspect_err(|err| log::error!("reopening asleep: {err}"))
+                .ok()?;
+        let mut pane =
+            Pane::new(session, saved.title.clone(), saved.command.clone(), self.agents.clone());
+        pane.asleep = Some(Asleep { saved, exited: false, wake: false, since: Instant::now() });
+        pane.refresh();
+        self.panes.insert(id, pane);
+        self.had_panes = true;
+        Some(id)
+    }
+
+    /// Put a pane to sleep: its programs end (hung up, as a terminal
+    /// closing does), its screen stays, and waking it brings it back as a
+    /// restart would. Only one that can be brought back (a program said
+    /// how, OSC 7577, or its agent's conversation is known), and that's
+    /// idle: no agent at work or waiting, no command running, no ask.
+    fn sleep_pane(&mut self, id: PaneId) -> Result<(), String> {
+        let busy = self.asks.running_in(id).is_some() || self.runs.iter().any(|r| r.pane == id);
+        let pane = self.panes.get(&id).ok_or("the pane closed")?;
+        if pane.asleep.is_some() {
+            return Ok(());
+        }
+        if pane.session.shell_pid().is_none() {
+            return Err("its programs run on another machine".into());
+        }
+        match &pane.status {
+            Status::Agent { name, state: AgentState::Working } => {
+                return Err(format!("{name} is at work: it sleeps once it's idle"));
+            },
+            Status::Agent { name, state: AgentState::Waiting } => {
+                return Err(format!("{name} is waiting for you"));
+            },
+            Status::Running { command, interactive: false, .. } => {
+                let what = command.as_deref().unwrap_or("a command");
+                return Err(format!("{what} is running"));
+            },
+            _ if busy => return Err("an ask or a run is under way in it".into()),
+            _ => {},
+        }
+        let mut saved = SavedPane {
+            thread: self.threads.key_of(id),
+            ..pane.saved(self.config.restore_scrollback.max(1000))
+        };
+        saved.resume = saved.resume.filter(|_| self.config.resume_programs);
+        let agent = saved.agent.as_ref().filter(|_| self.config.resume_agents);
+        let agent_resumes = agent.is_some_and(|agent| {
+            agent.session.is_some()
+                && self.config.resume.get(&agent.name).is_some_and(|r| r.session.is_some())
+        });
+        if saved.resume.is_none() && !agent_resumes {
+            return Err(match &saved.agent {
+                Some(agent) if agent.session.is_none() => format!(
+                    "{}'s conversation isn't known (its hooks haven't reported it)",
+                    agent.name
+                ),
+                Some(agent) => format!("artty doesn't know how to resume {}", agent.name),
+                None => "nothing in it said how to bring it back (OSC 7577)".into(),
+            });
+        }
+        saved.asleep = true;
+        let pane = self.panes.get_mut(&id).unwrap();
+        pane.asleep = Some(Asleep { saved, exited: false, wake: false, since: Instant::now() });
+        pane.refresh();
+        pane.session.end_programs(false);
+        log::info!("pane {id}: put to sleep");
+        self.mark_dirty(id);
+        self.save();
+        Ok(())
+    }
+
+    /// Wake a sleeping pane: brought back as a restart would, in place
+    /// (once its programs have ended).
+    fn wake_pane(&mut self, id: PaneId) -> Result<(), String> {
+        let pane = self.panes.get_mut(&id).ok_or("the pane closed")?;
+        let Some(asleep) = &mut pane.asleep else { return Err("it isn't asleep".into()) };
+        if !asleep.exited {
+            asleep.wake = true;
+            return Ok(());
+        }
+        let saved = SavedPane { asleep: false, ..asleep.saved.clone() };
+        let defaults = self
+            .place_of(id)
+            .and_then(|(workspace, _)| Some(self.workspaces.get(&workspace)?.defaults.clone()))
+            .unwrap_or_default();
+        log::info!("pane {id}: woken");
+        self.reopen_pane(saved, &defaults, Some(id)).ok_or("it couldn't be started again")?;
+        self.mark_dirty(id);
+        self.save();
+        Ok(())
+    }
+
+    /// A sleeping pane's programs have ended: say so on its screen, and
+    /// wake it if that was asked meanwhile.
+    fn fell_asleep(&mut self, id: PaneId) {
+        let Some(pane) = self.panes.get_mut(&id) else { return };
+        let what = pane.asleep_program();
+        // (Its end can be told twice: the child's exit, the PTY closing.)
+        let Some(asleep) = pane.asleep.as_mut().filter(|a| !a.exited) else { return };
+        asleep.exited = true;
+        let wake = asleep.wake;
+        let what = what.map_or(String::new(), |what| format!("{what} "));
+        // (Out of a full-screen program's screen, if it left without; no
+        // cursor, as nothing's typed there.)
+        let note = format!(
+            "\x1b[?1049l\x1b[0m\r\n\x1b[2m── {what}asleep · a key wakes it ──\x1b[0m\x1b[?25l"
+        );
+        pane.session.show(note.as_bytes());
+        pane.session.let_go();
+        self.mark_dirty(id);
+        if wake && let Err(err) = self.wake_pane(id) {
+            log::error!("pane {id}: waking: {err}");
+        }
+    }
+
+    /// Text for a pane asleep: what to do instead.
+    fn asleep_error(&self, id: PaneId) -> Option<String> {
+        self.panes.get(&id)?.asleep.as_ref()?;
+        Some(format!("tab {id} is asleep: wake it first (artty wake {id})"))
+    }
+
     // Panes, tabs, windows.
 
     /// Start a session for a new pane (not yet placed in a tab), with its
@@ -905,8 +1080,25 @@ impl Server {
         initial_output: Option<Vec<u8>>,
         defaults: &Defaults,
     ) -> Result<PaneId, String> {
-        let id = self.next_pane;
-        self.next_pane += 1;
+        self.spawn_pane_as(None, spec, near, initial_output, defaults, None)
+    }
+
+    /// [`Self::spawn_pane`], as pane `into` (a woken one: it replaces it),
+    /// running `program` (a resume record) once its shell has started (or
+    /// as the first process, if it was that, or its shell can't).
+    fn spawn_pane_as(
+        &mut self,
+        into: Option<PaneId>,
+        spec: PaneSpec,
+        near: Option<PaneId>,
+        initial_output: Option<Vec<u8>>,
+        defaults: &Defaults,
+        program: Option<Record>,
+    ) -> Result<PaneId, String> {
+        let id = into.unwrap_or_else(|| {
+            self.next_pane += 1;
+            self.next_pane - 1
+        });
         let explicit = spec.command.clone().filter(|c| !c.is_empty());
         let mut command =
             explicit.clone().or_else(|| Some(self.config.shell.clone())).filter(|c| !c.is_empty());
@@ -919,6 +1111,43 @@ impl Server {
 
         let mut env: HashMap<String, String> =
             defaults.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        // A program resumed: in its directory (gone, it isn't), at its
+        // shell's first prompt, else as the first process.
+        let program = program.filter(|p| p.cwd.as_ref().is_none_or(|dir| dir.is_dir()));
+        let cwd = program.as_ref().and_then(|p| p.cwd.clone()).or(cwd);
+        if let Some(program) = &program {
+            let integrated = self.config.shell_integration && self.integration_dir.is_some();
+            let in_shell = (!program.first)
+                .then(|| artty_core::integration::write_args(&resume_dir(), &program.argv).ok())
+                .flatten()
+                .and_then(|file| {
+                    let shell = artty_core::integration::resume_in_shell(
+                        command.as_deref(),
+                        integrated,
+                        &file,
+                    );
+                    if shell.is_none() {
+                        let _ = std::fs::remove_file(&file);
+                    }
+                    shell
+                });
+            match in_shell {
+                Some(injection) => {
+                    env.extend(injection.env);
+                    command = injection.command.or(command);
+                },
+                None => command = Some(program.argv.clone()),
+            }
+        }
+        // Its own resume token (none as root: a program could have it run
+        // something as root later).
+        // SAFETY: geteuid can't fail.
+        let token = (self.config.resume_programs && unsafe { libc::geteuid() } != 0)
+            .then(artty_core::resume::new_token)
+            .and_then(Result::ok);
+        if let Some(token) = &token {
+            env.insert(artty_core::resume::TOKEN_ENV.to_owned(), token.clone());
+        }
         if self.config.shell_integration
             && let Some(dir) = &self.integration_dir
             && let Some(injection) = artty_core::integration::inject(dir, command.as_deref())
@@ -954,7 +1183,12 @@ impl Server {
         };
         let session = Session::spawn(id, options, size, self.theme.clone(), self.sink.clone())
             .map_err(|err| format!("failed to start: {err}"))?;
-        self.panes.insert(id, Pane::new(session, spec.title, explicit, self.agents.clone()));
+        let mut pane = Pane::new(session, spec.title, explicit, self.agents.clone());
+        pane.resume = token.map(Records::new);
+        if let (Some(records), Some(program)) = (&mut pane.resume, program) {
+            records.carry(program);
+        }
+        self.panes.insert(id, pane);
         self.had_panes = true;
         Ok(id)
     }
@@ -1841,6 +2075,11 @@ impl Server {
                 pane.progress = (progress != Progress::Remove).then_some(progress)
             },
             Notice::ProgramStatus(report) => pane.program_status(report),
+            Notice::ProgramResume(body) => {
+                if pane.asleep.is_none() && pane.resume_report(&body) {
+                    self.save();
+                }
+            },
             Notice::CommandStarted(command) => pane.command_started(command),
             Notice::CommandFinished(record) => {
                 pane.command_finished(record.exit);
@@ -1883,6 +2122,10 @@ impl Server {
                 }
             },
             Notice::ClipboardLoad(_, format) => pane.session.reply_clipboard(&format, &pbpaste()),
+            Notice::Exited if pane.asleep.is_some() => {
+                self.fell_asleep(id);
+                return;
+            },
             Notice::Exited => {
                 self.close_pane(id);
                 return;
@@ -2088,6 +2331,13 @@ impl Server {
                     .map_or_else(|| vec![pane], |tab| tab.root.panes());
                 let now = Instant::now();
                 for target in targets {
+                    // A key wakes a sleeping pane (and goes no further).
+                    if self.panes.get(&target).is_some_and(|p| p.asleep.is_some()) {
+                        if let Err(err) = self.wake_pane(target) {
+                            log::error!("pane {target}: waking: {err}");
+                        }
+                        continue;
+                    }
                     if let Some(pane) = self.panes.get(&target) {
                         pane.session.write(bytes.clone());
                         self.asks.typed(target, now);
@@ -3374,6 +3624,9 @@ impl Server {
             };
             artty_core::control::AskFrom { pane: id, title: pane.title(), agent }
         });
+        if let Some(asleep) = self.asleep_error(tab) {
+            return Err(asleep);
+        }
         let pane = self.panes.get(&tab).ok_or(format!("no pane {tab}"))?;
         let text = text.trim_end_matches(['\r', '\n']).to_owned();
         if text.trim().is_empty() {
@@ -3505,6 +3758,9 @@ impl Server {
 
     fn start_run(&mut self, pane: Option<PaneId>, command: &str) -> Result<PaneId, String> {
         let id = self.resolve(pane)?;
+        if let Some(asleep) = self.asleep_error(id) {
+            return Err(asleep);
+        }
         let session = &self.panes[&id].session;
         if !session.shell_integration() {
             return Err("this pane's shell doesn't report commands (no shell integration)".into());
@@ -3828,6 +4084,9 @@ impl Server {
             },
             Request::Send { tab, text, enter, keys } => {
                 let id = self.resolve(tab)?;
+                if let Some(asleep) = self.asleep_error(id) {
+                    return Err(asleep);
+                }
                 let session = &self.panes[&id].session;
                 let mode = session.mode();
                 if !keys.is_empty() {
@@ -3946,6 +4205,16 @@ impl Server {
             Request::Close { tab } => {
                 let id = self.resolve(Some(tab))?;
                 self.close_pane(id);
+                Response::Ok
+            },
+            Request::Sleep { tab } => {
+                let id = self.resolve(tab)?;
+                self.sleep_pane(id)?;
+                Response::Ok
+            },
+            Request::Wake { tab } => {
+                let id = self.resolve(tab)?;
+                self.wake_pane(id)?;
                 Response::Ok
             },
             Request::Rename { tab, title } => {
@@ -4790,6 +5059,14 @@ impl Server {
             pane.process = pane.session.process();
             pane.refresh();
             pane.flush_pending_input();
+            pane.check_resume_owners();
+            // Put to sleep, and its programs didn't take the hangup.
+            if let Some(asleep) = &pane.asleep
+                && !asleep.exited
+                && asleep.since.elapsed() >= SLEEP_GRACE
+            {
+                pane.session.end_programs(true);
+            }
         }
         let workspaces: Vec<WorkspaceId> = self.workspaces.keys().copied().collect();
         for workspace in workspaces {
@@ -4897,6 +5174,7 @@ impl Server {
 
     fn pane_state(&self, pane: &Pane, info: TabInfo) -> PaneState {
         let icon = match &pane.status {
+            Status::Asleep => "asleep",
             status if status.busy() => "busy",
             Status::Agent { state: AgentState::Waiting, .. } => "waiting",
             // Marked until the user has looked.
@@ -4916,6 +5194,9 @@ impl Server {
         // known by what it reports), else by its process's name.
         let agent = match &pane.status {
             Status::Agent { name, .. } => Some(name.clone()),
+            Status::Asleep => {
+                pane.asleep.as_ref().and_then(|a| Some(a.saved.agent.as_ref()?.name.clone()))
+            },
             _ => pane.agent_name(),
         };
         PaneState { info, icon: icon.to_owned(), progress, agent, ports }
@@ -5192,6 +5473,12 @@ impl Server {
                 self.panes
                     .get(id)
                     .map(|p| match handover {
+                        // Sleeping: reopened asleep, as after a restart.
+                        true if p.asleep.is_some() => SavedPane {
+                            pane: Some(*id),
+                            thread: self.threads.key_of(*id),
+                            ..p.saved(0)
+                        },
                         true => SavedPane {
                             pane: Some(*id),
                             command: p.command.clone(),
@@ -5486,7 +5773,13 @@ impl Server {
         }
         std::thread::sleep(Duration::from_millis(150));
         // Every reader stops with what it read parsed; output waits in the PTY.
-        let resumes: Vec<_> = self.panes.values().map(|pane| pane.session.freeze()).collect();
+        // (Not sleeping ones': their readers have ended.)
+        let resumes: Vec<_> = self
+            .panes
+            .values()
+            .filter(|pane| pane.asleep.is_none())
+            .map(|pane| pane.session.freeze())
+            .collect();
         let resume = |err: std::io::Error| {
             for resume in &resumes {
                 let _ = resume.send(());
@@ -5497,6 +5790,9 @@ impl Server {
         let mut panes = Vec::new();
         let mut snapshots = Vec::new();
         for (&id, pane) in &self.panes {
+            if pane.asleep.is_some() {
+                continue;
+            }
             if let Some((session, snapshot)) = pane.session.handover() {
                 panes.push(HandedPane { session, meta: pane.meta() });
                 snapshots.push((id, snapshot));
@@ -5619,4 +5915,9 @@ impl Server {
             let _ = client.tx.send(ServerMessage::Stopping { restart: self.restarting });
         }
     }
+}
+
+/// Where resumed programs' arguments wait for their shells (each read once).
+fn resume_dir() -> PathBuf {
+    artty_core::control::private_dir().join("artty-resume")
 }

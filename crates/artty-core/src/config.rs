@@ -82,6 +82,9 @@ pub struct Config {
     pub restore_scrollback: usize,
     /// Resume coding agents that were running in restored tabs.
     pub resume_agents: bool,
+    /// Take programs' word for how to resume them (OSC 7577), and resume
+    /// them in restored and woken tabs. Off, they aren't told they can.
+    pub resume_programs: bool,
     /// How to resume each agent, by process name.
     pub resume: BTreeMap<String, ResumeCommand>,
     /// Agents started with a task (`artty new --task`, `/new`) run without
@@ -422,6 +425,7 @@ impl Default for Config {
             restore_sessions: true,
             restore_scrollback: 1000,
             resume_agents: true,
+            resume_programs: true,
             max_agent_depth: 2,
             headless_tasks: true,
             acp: BTreeMap::from([(

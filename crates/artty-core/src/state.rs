@@ -111,6 +111,8 @@ pub struct SavedTab {
     pub zoomed: bool,
 }
 
+// (Read and written a few times a minute: the panes' size doesn't matter.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SavedLayout {
@@ -171,6 +173,12 @@ pub struct SavedPane {
     /// The key its agents' thread is kept under (see the server's store).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<u64>,
+    /// What its program said to resume it with (OSC 7577).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<crate::resume::Record>,
+    /// Put to sleep: it reopens asleep, to be woken.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
