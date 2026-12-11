@@ -2026,7 +2026,12 @@ impl WindowView {
             ThreadItem::Permission { id, tool_name, summary, state, input } => {
                 let diff = edit_diff(tool_name, input);
                 let pending = *state == ApprovalState::Pending;
+                // A question (Claude Code's): answered in its tab, not allowed.
+                let question = tool_name == "AskUserQuestion";
                 let (word, color) = match state {
+                    ApprovalState::Pending if question => ("asks you · answer in its tab", WAITING),
+                    ApprovalState::AllowedThere if question => ("answered in its tab", DONE),
+                    ApprovalState::Dismissed if question => ("dismissed in its tab", DENY),
                     ApprovalState::Pending => ("asks permission", WAITING),
                     ApprovalState::Allowed => ("allowed in artty", DONE),
                     ApprovalState::AllowedThere => ("allowed at its prompt", DONE),
@@ -2063,7 +2068,7 @@ impl WindowView {
                     .when_some(diff, |d, diff| {
                         d.child(self.markdown(agents, &diff, &format!("{seq}-diff"), which, cx))
                     })
-                    .when(pending, |d| {
+                    .when(pending && !question, |d| {
                         d.child(
                             div()
                                 .flex()

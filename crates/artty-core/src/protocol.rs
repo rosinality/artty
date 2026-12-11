@@ -1411,7 +1411,8 @@ pub struct QueueItem {
     pub text: String,
     /// More: the tool's whole input (JSON), or the prompt a reply answers.
     pub context: String,
-    /// A permission request's "always" choices, as the agent offered them.
+    /// A permission request's "always" choices, as the agent offered them;
+    /// an agent's question's choices (it's `Waiting`, answered in its pane).
     pub options: Vec<String>,
     /// When, in milliseconds since the Unix epoch.
     pub since_ms: u64,

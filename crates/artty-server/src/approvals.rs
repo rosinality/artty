@@ -139,7 +139,10 @@ impl Approvals {
             let used = |a: &&mut Approval| {
                 a.pane == pane
                     && event.tool_name.as_deref() == Some(a.tool_name.as_str())
-                    && event.tool_input.as_ref() == Some(&a.tool_input)
+                    && (event.tool_input.as_ref() == Some(&a.tool_input)
+                        // (A question comes back with its answers added:
+                        // a pane has one up at a time.)
+                        || a.tool_name == QUESTION)
             };
             // Denied here after it was allowed at the prompt: the tool ran.
             // (The prompt's answer wins; the hook's comes too late.)
@@ -331,8 +334,37 @@ pub fn option_label(update: &serde_json::Value) -> String {
     format!("{what}{scope}")
 }
 
+/// Claude Code's tool for asking the user to choose: it comes as a
+/// permission request, but it's a question, answered in its tab.
+pub const QUESTION: &str = "AskUserQuestion";
+
+/// A question's questions, each with its choices' labels.
+pub fn questions(tool: &str, input: &serde_json::Value) -> Option<Vec<(String, Vec<String>)>> {
+    if tool != QUESTION {
+        return None;
+    }
+    let text = |v: &serde_json::Value, key: &str| {
+        v.get(key).and_then(serde_json::Value::as_str).map(str::to_owned)
+    };
+    let found: Vec<(String, Vec<String>)> = input
+        .get("questions")?
+        .as_array()?
+        .iter()
+        .filter_map(|q| {
+            let labels = q.get("options").and_then(serde_json::Value::as_array);
+            let labels = labels.into_iter().flatten().filter_map(|o| text(o, "label"));
+            Some((text(q, "question")?, labels.collect()))
+        })
+        .collect();
+    (!found.is_empty()).then_some(found)
+}
+
 /// What a tool call would do, in a line.
 pub fn summary(tool: &str, input: &serde_json::Value) -> String {
+    if let Some(questions) = questions(tool, input) {
+        let asked: Vec<&str> = questions.iter().map(|(q, _)| q.as_str()).collect();
+        return format!("Question: {}", short(&asked.join(" / ")));
+    }
     let field = |key: &str| input.get(key).and_then(serde_json::Value::as_str);
     let text = field("command")
         .or_else(|| field("file_path"))
@@ -341,15 +373,20 @@ pub fn summary(tool: &str, input: &serde_json::Value) -> String {
         .or_else(|| field("pattern"))
         .map(str::to_owned)
         .unwrap_or_else(|| input.to_string());
+    match tool {
+        "Bash" => short(&text),
+        _ => format!("{tool}: {}", short(&text)),
+    }
+}
+
+/// `text` on a line, at most 160 characters.
+fn short(text: &str) -> String {
     let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut short: String = line.chars().take(160).collect();
     if short.len() < line.len() {
         short.push('…');
     }
-    match tool {
-        "Bash" => short,
-        _ => format!("{tool}: {short}"),
-    }
+    short
 }
 
 #[cfg(test)]
@@ -391,6 +428,43 @@ mod tests {
             suggestions,
             Instant::now(),
         )
+    }
+
+    #[test]
+    fn a_question_is_asked_and_answered_in_its_tab() {
+        let input = json!({"questions": [{
+            "question": "Which  branch?\nThe one to land on.",
+            "header": "Branch",
+            "options": [{"label": "main", "description": "x"}, {"label": "dev"}],
+            "multiSelect": false,
+        }]});
+        let asked = questions(QUESTION, &input).unwrap();
+        assert_eq!(
+            asked,
+            [(
+                "Which  branch?\nThe one to land on.".to_owned(),
+                vec!["main".to_owned(), "dev".to_owned()]
+            )]
+        );
+        assert_eq!(summary(QUESTION, &input), "Question: Which branch? The one to land on.");
+        assert!(questions("Bash", &input).is_none());
+        assert!(questions(QUESTION, &json!({})).is_none());
+        // Answered at its prompt: it's used with its answers added.
+        let mut approvals = Approvals::new();
+        let id = approvals.open(
+            PANE,
+            4,
+            None,
+            QUESTION.into(),
+            input.clone(),
+            Vec::new(),
+            Instant::now(),
+        );
+        let mut answered = input;
+        answered["answers"] = json!({"Which branch?": "dev"});
+        let releases = approvals.hook(PANE, &used(QUESTION, answered), Instant::now());
+        assert_eq!(releases, [Release { id, conn: 4, decision: None }]);
+        assert_eq!(state(&approvals, id), ApprovalState::AllowedThere);
     }
 
     #[test]

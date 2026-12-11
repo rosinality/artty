@@ -1,7 +1,8 @@
 //! "Needs you", at the top of the sidebar: what agents on every server need
 //! from the user (the servers' `queue`). A permission request is answered
 //! on its card (Allow, an "always" option the agent offered, Deny); an agent
-//! waiting, or a reply, opens its pane; a reply can also be put away.
+//! waiting (a question, with its choices) is answered in its pane. Any card
+//! opens its pane; a reply can also be put away.
 //! Opening a pane marks its replies read (the server does, once it's seen).
 //! What sources (monitors, scripts) posted that needs the user is a card a
 //! source, put away once read (`artty feed` has it all).
@@ -194,9 +195,34 @@ impl WindowView {
                 .text_size(px(11.5))
                 .text_color(ui(0xffffffe0))
                 .child(line(&item.text, 160)),
-            QueueKind::Waiting => {
-                div().text_size(px(12.)).text_color(ui(0xffffffd0)).child(line(&item.text, 160))
-            },
+            // (A question's lines, and its choices: answered in its tab.)
+            QueueKind::Waiting => div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .text_size(px(12.))
+                .text_color(ui(0xffffffd0))
+                .children(
+                    item.text
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .take(3)
+                        .map(|l| line(l, 160)),
+                )
+                .when(!item.options.is_empty(), |d| {
+                    d.child(div().flex().flex_wrap().gap(px(4.)).children(item.options.iter().map(
+                        |label| {
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .text_size(px(11.))
+                                .bg(ui(0xffffff10))
+                                .text_color(ui(0xffffffb0))
+                                .child(line(label, 40))
+                        },
+                    )))
+                }),
             QueueKind::Reply => div()
                 .flex()
                 .flex_col()
@@ -234,16 +260,15 @@ impl WindowView {
             .border_color(ui(edge))
             .child(top)
             .child(body);
-        match item.kind {
+        let card = match item.kind {
             QueueKind::Approval => card.child(self.approval_actions(item, key, cx)),
-            // The card opens its pane.
-            _ => {
-                let pane = item.pane;
-                card.cursor_pointer()
-                    .hover(|d| d.bg(ui(0xffffff14)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_queue_pane(pane, cx)))
-            },
-        }
+            _ => card,
+        };
+        // The card opens its pane (its buttons do what they say instead).
+        let pane = item.pane;
+        card.cursor_pointer()
+            .hover(|d| d.bg(ui(0xffffff14)))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_queue_pane(pane, cx)))
     }
 
     /// A source's card: its name (and server, another machine's), what it
@@ -323,8 +348,12 @@ impl WindowView {
         let choosing = self.queue_always == Some(key);
         let pane = item.pane;
         let mut row = div().flex().flex_wrap().items_center().gap(px(5.)).child(
-            button(format!("{id}-allow"), "Allow", 0x1a1b26ff, REPLY)
-                .on_click(cx.listener(move |this, _, _, cx| this.decide(key, true, None, cx))),
+            button(format!("{id}-allow"), "Allow", 0x1a1b26ff, REPLY).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.decide(key, true, None, cx)
+                },
+            )),
         );
         if !item.options.is_empty() {
             row = row.child(
@@ -335,6 +364,7 @@ impl WindowView {
                     0xffffff12,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.queue_always =
                         if this.queue_always == Some(key) { None } else { Some(key) };
                     cx.notify();
@@ -342,15 +372,20 @@ impl WindowView {
             );
         }
         row = row
-            .child(
-                button(format!("{id}-deny"), "Deny", DENY, 0xffffff12)
-                    .on_click(cx.listener(move |this, _, _, cx| this.decide(key, false, None, cx))),
-            )
+            .child(button(format!("{id}-deny"), "Deny", DENY, 0xffffff12).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.decide(key, false, None, cx)
+                },
+            )))
             .child(div().flex_1())
             .child(
                 button(format!("{id}-open"), "↗", 0xffffffb0, 0x00000000)
                     .tooltip(|_, cx| cx.new(|_| Tooltip("Show the agent's pane".into())).into())
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_queue_pane(pane, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_queue_pane(pane, cx)
+                    })),
             );
         let options = choosing.then(|| {
             div().flex().flex_col().gap(px(2.)).children(item.options.iter().enumerate().map(
@@ -366,6 +401,7 @@ impl WindowView {
                         .hover(|d| d.bg(ui(0xffffff1c)).text_color(ui(0xffffffee)))
                         .child(label.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             this.decide(key, true, Some(index), cx)
                         }))
                 },

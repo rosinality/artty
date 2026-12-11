@@ -5906,6 +5906,29 @@ impl Server {
         let mut items = Vec::new();
         for (approval, since_ms) in self.approvals.pending(now) {
             let (title, workspace) = place(approval.pane);
+            // A question: waiting for the user, who answers it in its tab
+            // (its choices with it; Allow there would only show it).
+            let asked = crate::approvals::questions(&approval.tool_name, &approval.tool_input);
+            if let Some(asked) = asked {
+                let text: Vec<&str> = asked.iter().map(|(q, _)| q.as_str()).collect();
+                let options = match &asked[..] {
+                    [(_, labels)] => labels.clone(),
+                    _ => Vec::new(),
+                };
+                items.push(QueueItem {
+                    kind: QueueKind::Waiting,
+                    id: approval.id,
+                    pane: approval.pane,
+                    agent: approval.agent,
+                    title,
+                    workspace,
+                    text: start_of(&text.join("\n"), 4000),
+                    context: String::new(),
+                    options,
+                    since_ms,
+                });
+                continue;
+            }
             items.push(QueueItem {
                 kind: QueueKind::Approval,
                 id: approval.id,

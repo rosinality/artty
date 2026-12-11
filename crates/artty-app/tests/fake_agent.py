@@ -8,6 +8,9 @@ PermissionRequest hook (`artty approve --hook`) runs while it shows its own
 prompt. The hook's decision answers it; so does "1" (yes: the hook is left
 running, and PostToolUse is reported) or "4" (no: the hook is ended, and the
 turn stops with no Stop, as Claude Code's does) typed at the prompt.
+A message "question: Q|A,B" asks Q with choices A and B as Claude Code's
+AskUserQuestion does (a permission request too); "1" at the prompt answers
+the first, the tool then reported used with the answers added.
 
 A message "run: CMD" runs CMD (sh, from this pane, as a shell tool would)
 without asking: its reply is "ran: " and what CMD printed.
@@ -91,18 +94,27 @@ def main():
         hook("idle", {"hook_event_name": "SessionEnd"})
 
 
-def permission(command):
-    """Ask to run `command`: the reply, or None if turned down at the prompt."""
-    tool_input = {"command": command}
+def permission(command, question=None):
+    """Ask to run `command` (or ask `question`, (text, labels)): the reply,
+    or None if turned down at the prompt."""
+    tool, tool_input = "Bash", {"command": command}
     rule = {"toolName": "Bash", "ruleContent": command}
+    suggestions = [
+        {"type": "addRules", "rules": [rule], "behavior": "allow", "destination": "session"}
+    ]
+    if question:
+        text, labels = question
+        options = [{"label": label, "description": ""} for label in labels]
+        tool = "AskUserQuestion"
+        tool_input = {"questions": [{"question": text, "header": "Q", "options": options,
+                                     "multiSelect": False}]}
+        suggestions = []
     request = {
         "hook_event_name": "PermissionRequest",
         "session_id": "fake-session",
-        "tool_name": "Bash",
+        "tool_name": tool,
         "tool_input": tool_input,
-        "permission_suggestions": [
-            {"type": "addRules", "rules": [rule], "behavior": "allow", "destination": "session"}
-        ],
+        "permission_suggestions": suggestions,
     }
     always = False
     approve = subprocess.Popen(
@@ -136,9 +148,14 @@ def permission(command):
                 approve.send_signal(signal.SIGTERM)
                 approve.wait()
                 return None
-    used = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": tool_input}
+    if question:
+        answer = question[1][0]
+        tool_input = dict(tool_input, answers={question[0]: answer})
+    used = {"hook_event_name": "PostToolUse", "tool_name": tool, "tool_input": tool_input}
     hook("working", used)
     approve.wait()  # released by artty once it sees the tool used
+    if question:
+        return "answered: " + answer
     return ("ran (always): " if always else "ran: ") + command
 
 
@@ -149,8 +166,12 @@ def turn(prompt):
         {"hook_event_name": "UserPromptSubmit", "prompt": prompt, "prompt_id": prompt_id},
     )
     out("\r\n" + prompt.replace("\n", "\r\n") + "\r\n")
-    if prompt.startswith("tool: "):
-        reply = permission(prompt[len("tool: "):])
+    if prompt.startswith("tool: ") or prompt.startswith("question: "):
+        if prompt.startswith("question: "):
+            text, labels = prompt[len("question: "):].split("|")
+            reply = permission("", (text, labels.split(",")))
+        else:
+            reply = permission(prompt[len("tool: "):])
         if reply is None:
             out("Interrupted\r\nfake> ")
             return

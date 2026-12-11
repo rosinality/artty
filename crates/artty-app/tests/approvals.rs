@@ -131,3 +131,30 @@ fn answered_at_the_agents_prompt() {
     assert!(err.contains("interrupted at a permission prompt"), "{err}");
     assert_eq!(state(&scratch, &id), "dismissed");
 }
+
+/// Claude Code's questions come as permission requests: they're shown as
+/// the agent waiting, with the question and its choices, and answered at
+/// the agent's prompt (the tool then used with its answers added).
+#[test]
+fn a_question_waits_in_the_queue_with_its_choices() {
+    let scratch = Scratch::new();
+    let pane = scratch.agent("0.3");
+    let ask = scratch.ask(&["--tab", &pane, "--no-wait", "question: Which branch?|main,dev"]);
+    assert_eq!(ask.status.code(), Some(3), "{}", stderr(&ask));
+    let request = pending(&scratch, &pane);
+    assert_eq!(request["summary"], "Question: Which branch?");
+    let queue: Value = serde_json::from_str(&stdout(&scratch.artty(&["queue", "--json"]))).unwrap();
+    let mine: Vec<&Value> = queue
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["pane"].as_u64() == pane.parse().ok())
+        .collect();
+    assert_eq!(mine.len(), 1, "{queue}");
+    assert_eq!(mine[0]["kind"], "Waiting");
+    assert_eq!(mine[0]["text"], "Which branch?");
+    assert_eq!(mine[0]["options"], serde_json::json!(["main", "dev"]));
+    scratch.artty(&["send", "--tab", &pane, "--no-enter", "1"]);
+    assert_eq!(reply(&scratch, &stdout(&ask)).1, "answered: main");
+    assert_eq!(state(&scratch, &request["id"].to_string()), "allowed-there");
+}
