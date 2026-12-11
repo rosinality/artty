@@ -2,7 +2,8 @@
 //! from the user (the servers' `queue`). A permission request is answered
 //! on its card (Allow, an "always" option the agent offered, Deny); an agent
 //! waiting (a question, with its choices) is answered in its pane. Any card
-//! opens its pane; a reply can also be put away.
+//! opens its pane; a reply can also be put away. A tab's replies are one
+//! card (its newest, and how many): opening the tab reads them all.
 //! Opening a pane marks its replies read (the server does, once it's seen).
 //! What sources (monitors, scripts) posted that needs the user is a card a
 //! source, put away once read (`artty feed` has it all).
@@ -20,9 +21,11 @@ const REPLY: u32 = 0x9ece6aff;
 const DENY: u32 = 0xf7768eff;
 const SOURCE: u32 = 0x7aa2f7ff;
 
-/// A card: an agent's, or a source's (on its server).
+/// A card: an agent's, or a source's (on its server). An agent's replies
+/// are one card a tab (its newest, with the others' ids): opening the tab
+/// reads them all.
 enum Card {
-    Item(QueueItem),
+    Item(QueueItem, Vec<u64>),
     Source(ServerId, SourceCard),
 }
 
@@ -31,6 +34,18 @@ type Key = (ServerId, QueueKind, u64);
 
 fn key(item: &QueueItem) -> Key {
     (ids::server_of(item.pane), item.kind, item.id)
+}
+
+/// Replies (newest first), one a tab: its newest, and the others' ids.
+fn tab_replies(replies: Vec<QueueItem>) -> Vec<(QueueItem, Vec<u64>)> {
+    let mut tabs: Vec<(QueueItem, Vec<u64>)> = Vec::new();
+    for reply in replies {
+        match tabs.iter_mut().find(|(newest, _)| newest.pane == reply.pane) {
+            Some((_, older)) => older.push(reply.id),
+            None => tabs.push((reply, Vec::new())),
+        }
+    }
+    tabs
 }
 
 /// How long ago, shortly: "12s", "4m", "2h", "3d".
@@ -70,9 +85,9 @@ impl WindowView {
             items.into_iter().partition(|i| i.kind == QueueKind::Reply);
         let cards: Vec<Card> = needs
             .into_iter()
-            .map(Card::Item)
+            .map(|item| Card::Item(item, Vec::new()))
             .chain(sources.into_iter().map(|(server, card)| Card::Source(server, card)))
-            .chain(replies.into_iter().map(Card::Item))
+            .chain(tab_replies(replies).into_iter().map(|(item, older)| Card::Item(item, older)))
             .collect();
         let count = cards.len();
         let shown = if self.queue_all { count } else { count.min(SHOWN) };
@@ -98,7 +113,7 @@ impl WindowView {
             .iter()
             .take(shown)
             .map(|card| match card {
-                Card::Item(item) => self.queue_card(item, cx).into_any_element(),
+                Card::Item(item, older) => self.queue_card(item, older, cx).into_any_element(),
                 Card::Source(server, card) => {
                     self.source_card(*server, card, cx).into_any_element()
                 },
@@ -141,12 +156,22 @@ impl WindowView {
         )
     }
 
-    fn queue_card(&self, item: &QueueItem, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn queue_card(
+        &self,
+        item: &QueueItem,
+        older: &[u64],
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let key = key(item);
         let (edge, what) = match item.kind {
             QueueKind::Approval => (WAITING, "permission"),
             QueueKind::Waiting => (WAITING, "waiting"),
             QueueKind::Reply => (REPLY, "replied"),
+        };
+        let older_ids = older.to_vec();
+        let what = match older.len() {
+            0 => what.to_owned(),
+            n => format!("{} replies", n + 1),
         };
         // The agent's icon (it says which), and the tab's title as the
         // sidebar shows it.
@@ -186,6 +211,9 @@ impl WindowView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.dismiss_reply(key, cx);
+                            for &id in &older_ids {
+                                this.dismiss_reply((key.0, key.1, id), cx);
+                            }
                         })),
                 )
             });
@@ -458,6 +486,27 @@ impl WindowView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tabs_replies_are_one_card() {
+        let reply = |id: u64, pane: PaneId| QueueItem {
+            kind: QueueKind::Reply,
+            id,
+            pane,
+            agent: None,
+            title: String::new(),
+            workspace: String::new(),
+            text: format!("reply {id}"),
+            context: String::new(),
+            options: Vec::new(),
+            since_ms: id,
+        };
+        // Newest first: 9 and 5 from pane 1, 7 from pane 2.
+        let cards = tab_replies(vec![reply(9, 1), reply(7, 2), reply(5, 1)]);
+        let cards: Vec<(u64, Vec<u64>)> =
+            cards.into_iter().map(|(r, older)| (r.id, older)).collect();
+        assert_eq!(cards, [(9, vec![5]), (7, vec![])]);
+    }
 
     #[test]
     fn lines() {
