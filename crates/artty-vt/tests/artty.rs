@@ -563,3 +563,14 @@ fn program_status_answered_and_reported() {
     // Nothing of it on the screen.
     assert_eq!(term.grid()[artty_vt::index::Line(0)][artty_vt::index::Column(0)].c, ' ');
 }
+
+/// A color the program set is answered at once, in turn with the device
+/// attributes asked after it; one it didn't is the listener's to answer.
+#[test]
+fn a_set_color_is_answered_in_turn() {
+    let (_, events) = run(b"\x1b]11;rgb:12/34/56\x07\x1b]11;?\x07\x1b[c", 4);
+    assert_eq!(replies(&events), ["\x1b]11;rgb:1212/3434/5656\x07", "\x1b[?62;4;22c"]);
+    let (_, events) = run(b"\x1b]10;?\x07", 4);
+    assert!(replies(&events).is_empty());
+    assert!(events.iter().any(|e| matches!(e, Event::ColorRequest(256, _))));
+}

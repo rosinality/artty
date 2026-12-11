@@ -72,9 +72,11 @@ impl Theme {
 
     /// The color for a palette index as reported to OSC 4/10/11 queries.
     pub fn color_for_index(&self, index: usize, overrides: &Colors) -> Rgb {
-        if let Some(rgb) = overrides[index] {
-            return rgb;
-        }
+        overrides[index].unwrap_or_else(|| self.default_for_index(index))
+    }
+
+    /// Color `index`'s, as no program has set it.
+    pub fn default_for_index(&self, index: usize) -> Rgb {
         match index {
             0..=255 => self.indexed(index),
             256 => self.foreground,

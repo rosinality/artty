@@ -1863,15 +1863,19 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Requested write of escape sequence for color code {prefix}: color[{index}]");
 
         let terminator = terminator.to_owned();
-        self.event_proxy.send_event(Event::ColorRequest(
-            index,
-            Arc::new(move |color| {
-                format!(
-                    "\x1b]{};rgb:{1:02x}{1:02x}/{2:02x}{2:02x}/{3:02x}{3:02x}{4}",
-                    prefix, color.r, color.g, color.b, terminator
-                )
-            }),
-        ));
+        let format = move |color: Rgb| {
+            format!(
+                "\x1b]{};rgb:{1:02x}{1:02x}/{2:02x}{2:02x}/{3:02x}{3:02x}{4}",
+                prefix, color.r, color.g, color.b, terminator
+            )
+        };
+        // artty: one the program set is answered here, in turn with other
+        // answers; the rest are the theme's (the listener's).
+        if let Some(color) = self.colors[index] {
+            self.event_proxy.send_event(Event::PtyWrite(format(color)));
+            return;
+        }
+        self.event_proxy.send_event(Event::ColorRequest(index, Arc::new(format)));
     }
 
     /// Reset the indexed color to original value.

@@ -128,6 +128,8 @@ pub enum Notice {
 pub struct EventProxy {
     id: SessionId,
     pty: Arc<OnceLock<EventLoopSender>>,
+    /// The session's theme, for answering color queries here.
+    theme: Arc<std::sync::RwLock<Arc<Theme>>>,
     sink: Arc<dyn Fn(SessionId, Event) + Send + Sync>,
 }
 
@@ -139,6 +141,20 @@ impl EventListener for EventProxy {
             Event::PtyWrite(text) => {
                 if let Some(pty) = self.pty.get() {
                     let _ = pty.send(Msg::Input(text.into_bytes().into()));
+                }
+            },
+            // A color the program didn't set (it answers those itself): the
+            // theme's, here too, so it's answered in turn with the rest. A
+            // program asking colors then device attributes reads up to the
+            // latter's answer (gh does): an answer after it was left as
+            // typed input.
+            Event::ColorRequest(index, format) => {
+                if let Some(pty) = self.pty.get() {
+                    let theme = self.theme.read().map(|t| t.clone());
+                    if let Ok(theme) = theme {
+                        let text = format(theme.default_for_index(index));
+                        let _ = pty.send(Msg::Input(text.into_bytes().into()));
+                    }
                 }
             },
             event => (self.sink)(self.id, event),
@@ -155,6 +171,8 @@ pub struct Session {
     probe: Option<ProcessProbe>,
     size: TerminalSize,
     theme: Arc<Theme>,
+    /// The theme its color queries are answered with (on the PTY thread).
+    answering: Arc<std::sync::RwLock<Arc<Theme>>>,
     shell: ShellTracker,
     /// Directory reported by the shell (OSC 7).
     reported_cwd: Option<PathBuf>,
@@ -175,7 +193,13 @@ impl Session {
         sink: Arc<dyn Fn(SessionId, Event) + Send + Sync>,
     ) -> io::Result<Self> {
         let events = options.events.unwrap_or(id);
-        let proxy = EventProxy { id: events, pty: Arc::new(OnceLock::new()), sink };
+        let answering = Arc::new(std::sync::RwLock::new(theme.clone()));
+        let proxy = EventProxy {
+            id: events,
+            pty: Arc::new(OnceLock::new()),
+            theme: answering.clone(),
+            sink,
+        };
         let (term, term_config) = new_term(&options, size, proxy.clone());
 
         let mut env = HashMap::from([
@@ -210,6 +234,7 @@ impl Session {
             probe,
             size,
             theme,
+            answering,
             shell: ShellTracker::default(),
             reported_cwd: None,
             search: None,
@@ -229,7 +254,9 @@ impl Session {
         sink: Arc<dyn Fn(SessionId, Event) + Send + Sync>,
         mut resize: Box<dyn FnMut(TerminalSize) + Send>,
     ) -> io::Result<(Self, tty::RemoteEnds)> {
-        let proxy = EventProxy { id, pty: Arc::new(OnceLock::new()), sink };
+        let answering = Arc::new(std::sync::RwLock::new(theme.clone()));
+        let proxy =
+            EventProxy { id, pty: Arc::new(OnceLock::new()), theme: answering.clone(), sink };
         let (term, term_config) = new_term(&options, size, proxy.clone());
         let (remote, ends) = tty::Remote::new(Box::new(move |window: WindowSize| {
             resize(TerminalSize {
@@ -252,6 +279,7 @@ impl Session {
             probe: None,
             size,
             theme,
+            answering,
             shell: ShellTracker::default(),
             reported_cwd: None,
             search: None,
@@ -307,7 +335,9 @@ impl Session {
         use std::os::fd::{FromRawFd, OwnedFd};
         let SessionHandover { id, fd, pid, size, shell, reported_cwd, prompt_line } = handover;
         let redraw = snapshot.is_none();
-        let proxy = EventProxy { id, pty: Arc::new(OnceLock::new()), sink };
+        let answering = Arc::new(std::sync::RwLock::new(theme.clone()));
+        let proxy =
+            EventProxy { id, pty: Arc::new(OnceLock::new()), theme: answering.clone(), sink };
         let mut config = term_config();
         if let Some(scrollback) = options.scrollback {
             config.scrolling_history = scrollback;
@@ -343,6 +373,7 @@ impl Session {
             probe,
             size,
             theme,
+            answering,
             shell: ShellTracker::from_state(shell),
             reported_cwd,
             search: None,
@@ -370,6 +401,9 @@ impl Session {
     }
 
     pub fn set_theme(&mut self, theme: Arc<Theme>) {
+        if let Ok(mut answering) = self.answering.write() {
+            *answering = theme.clone();
+        }
         self.theme = theme;
     }
 
