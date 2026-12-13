@@ -111,6 +111,10 @@ pub enum State {
     },
     /// The adapter can't tell any more.
     Unknown,
+    /// Not started: a new session's tab, its agent and folder to be chosen
+    /// (`Input::Begin` starts it).
+    Draft,
+    // (New ones last: numbered in order on the wire.)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -444,6 +448,25 @@ pub enum Input {
     /// (the agent steers with it, or holds it till the turn's done).
     SendNow {
         id: u64,
+    },
+    /// Start a new session's tab (a [`State::Draft`]): `agent` (its name,
+    /// `claude`) in folder `cwd` of the pane's machine, or in a new git
+    /// worktree of it on branch `worktree`; as a conversation with `text`
+    /// (and `files`) its first message, keyed as [`Input::SendKeyed`] (sent
+    /// again, it starts once and is sent once); or, `terminal`, in its
+    /// terminal UI (no message). Failing, the tab stays a draft and says why
+    /// (a notice), the message said to be had.
+    Begin {
+        agent: String,
+        cwd: String,
+        #[serde(default)]
+        worktree: Option<String>,
+        #[serde(default)]
+        terminal: bool,
+        key: String,
+        text: String,
+        #[serde(default)]
+        files: Vec<String>,
     },
     // (New ones last: see `Change`.)
 }

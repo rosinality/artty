@@ -69,6 +69,13 @@ pub(crate) enum Input {
     Status(status::Job, Result<String, String>),
     /// A conversation pane's conversation changed (see `conversations`).
     Conversation(artty_core::layout::PaneId, Vec<artty_core::conversation::Change>),
+    /// A new session's worktree made (or not), on its way to starting with
+    /// its `Begin` (see `Server::begin`).
+    DraftWorktree(
+        artty_core::layout::PaneId,
+        Result<worktrees::Worktree, String>,
+        artty_core::conversation::Input,
+    ),
 }
 
 /// Run the server until its last session ends. Fails if another server is

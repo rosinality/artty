@@ -571,6 +571,12 @@ pub enum Request {
     /// The agents a new session can start here, each as it can be
     /// (`launch::Offer`).
     Startable,
+    /// Folders a new session could start in, most likely first: tab `near`'s
+    /// (if given), then those of the panes open, then of conversations had.
+    RecentFolders {
+        #[serde(default)]
+        near: Option<SessionId>,
+    },
 }
 
 /// A command's finishing handed to an agent (`artty when`).
@@ -1261,6 +1267,17 @@ pub enum Response {
     Startable {
         agents: Vec<crate::launch::Offer>,
     },
+    Folders {
+        folders: Vec<RecentFolder>,
+    },
+}
+
+/// A folder a new session could start in (`Request::RecentFolders`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentFolder {
+    pub path: PathBuf,
+    /// It's in a git repository (a worktree of it can be made).
+    pub git: bool,
 }
 
 /// A workspace, for `artty workspace list` and the app's picker.

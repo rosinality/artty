@@ -87,6 +87,34 @@ pub fn command(worktree: &Worktree, branch: &str, command: Vec<String>) -> Vec<S
     argv
 }
 
+/// Make the worktree `dir` of `repo` on `branch` (as the tab's script does:
+/// the branch as it is if there's one, else a new one from HEAD), here and
+/// now; or take the one there.
+pub fn make(repo: &Path, dir: &Path, branch: &str) -> Result<(), String> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let has_branch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .status()
+        .is_ok_and(|status| status.success());
+    let mut git = std::process::Command::new("git");
+    git.arg("-C").arg(repo).args(["worktree", "add"]);
+    if has_branch {
+        git.arg(dir).arg(branch);
+    } else {
+        git.args(["-b", branch]).arg(dir);
+    }
+    let out = git.output().map_err(|err| format!("running git: {err}"))?;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!("git couldn't make the worktree: {said}"));
+    }
+    Ok(())
+}
+
 /// Remove `worktree` if git will without forcing (in the background): a
 /// worktree with changes stays.
 pub fn remove(worktree: Worktree) {

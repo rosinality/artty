@@ -624,6 +624,20 @@ impl Client {
         self.send(&ClientMessage::NewTab { window, workspace, spec })
     }
 
+    /// A new session's tab, not started: its agent and folder chosen in it
+    /// (`conversation::Input::Begin`). The server must say it has them
+    /// (`extension::CONVERSATION_DRAFTS`).
+    pub fn new_draft_tab(
+        &self,
+        window: WindowId,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<(), String> {
+        if !self.supports(artty_core::protocol::extension::CONVERSATION_DRAFTS) {
+            return Err("this server doesn't make new sessions' tabs".into());
+        }
+        self.send(&ClientMessage::NewDraftTab { window, workspace })
+    }
+
     /// A new tab whose shell runs `argv` at its first prompt.
     pub fn new_tab_running(
         &self,

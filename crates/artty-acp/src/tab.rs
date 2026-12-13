@@ -948,7 +948,10 @@ impl Tab<'_> {
         use artty_core::conversation::Input as I;
         match input {
             // (A key is the server's to check: here, a message.)
-            I::Send { text, files } | I::SendKeyed { text, files, .. } => {
+            // (A key, a draft's start: the server's to see to. Here, a message.)
+            I::Send { text, files }
+            | I::SendKeyed { text, files, .. }
+            | I::Begin { text, files, terminal: false, .. } => {
                 let text = text.trim().to_owned();
                 if !text.is_empty() || !files.is_empty() {
                     self.conversation.prompt_with(text, files);
@@ -961,6 +964,7 @@ impl Tab<'_> {
                     self.tell(vec![notice]);
                 }
             },
+            I::Begin { terminal: true, .. } => {},
             I::SendNow { id } => {
                 if let Err(why) = self.conversation.send_now(id) {
                     let notice = self.told.notice(format!("Couldn't send it now: {why}"));

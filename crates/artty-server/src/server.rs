@@ -502,6 +502,15 @@ pub(crate) struct Server {
     /// This run's mark on conversations' change numbers: an app's from
     /// another run (a restart) gets them whole again.
     conversation_epoch: u64,
+    /// New sessions' tabs not started (`ClientMessage::NewDraftTab`): a pane
+    /// whose program (`true`) has ended, shown as a conversation in
+    /// `State::Draft` till `Input::Begin` starts it in its place.
+    drafts: HashSet<PaneId>,
+    /// Drafts starting (their worktree being made): the key of the message
+    /// starting each, so it starts once.
+    drafts_starting: HashMap<PaneId, String>,
+    /// Notices drafts have shown, counted (their items' ids).
+    draft_notices: u64,
     /// Each conversation pane's latest changes, numbered, for apps coming
     /// back from a lost connection (`extension::CONVERSATIONS_RESUME`).
     conversation_log: HashMap<PaneId, ConversationLog>,
@@ -839,6 +848,9 @@ impl Server {
                 .map_or(0, |d| d.as_nanos() as u64)
                 ^ (u64::from(std::process::id()) << 32),
             conversation_log: HashMap::new(),
+            drafts: HashSet::new(),
+            drafts_starting: HashMap::new(),
+            draft_notices: 0,
             received_keys: HashMap::new(),
             watching: HashSet::new(),
             conversations: HashMap::new(),
@@ -1487,6 +1499,213 @@ impl Server {
                 artty_core::conversation::merge_into(waiting, change.clone());
             }
         }
+    }
+
+    /// A new session's tab in `window` (`workspace`, else its active one):
+    /// not started, shown as a draft conversation (its agent and folder to
+    /// be chosen in it), its pane's program (`true`) over at once.
+    fn new_draft_tab(
+        &mut self,
+        window: WindowId,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<PaneId, String> {
+        use artty_core::conversation::{Change, State};
+        let spec = PaneSpec {
+            command: Some(vec!["true".to_owned()]),
+            cwd: None,
+            title: Some("New session".to_owned()),
+        };
+        let id = self.open_tab_running(window, workspace, spec, true, None)?;
+        self.drafts.insert(id);
+        let started = Change::Started {
+            agent: String::new(),
+            parent: None,
+            title: Some("New session".into()),
+        };
+        self.conversation_changed(id, vec![started, Change::State(State::Draft)]);
+        Ok(id)
+    }
+
+    /// Message `key` an app sent to `pane`'s conversation: said to be had
+    /// (again, if it was already: the app missed that), and the message to
+    /// send it, only the first time.
+    fn keyed_message(
+        &mut self,
+        pane: PaneId,
+        key: String,
+        text: String,
+        files: Vec<String>,
+    ) -> Option<artty_core::conversation::Input> {
+        use artty_core::conversation::{Change, Input};
+        if !self.conversations.contains_key(&pane) {
+            return None;
+        }
+        let keys = self.received_keys.entry(pane).or_default();
+        let had = keys.contains(&key);
+        if !had {
+            keys.push_back(key.clone());
+            if keys.len() > artty_core::conversation::RECEIVED_KEPT {
+                keys.pop_front();
+            }
+        }
+        self.conversation_changed(pane, vec![Change::Received(key)]);
+        (!had).then_some(Input::Send { text, files })
+    }
+
+    /// `Input::Begin`: a new session's tab started, in place (its worktree
+    /// made first, off the loop); sent again once it has, its message (kept
+    /// once by its key).
+    fn begin(&mut self, pane: PaneId, begin: artty_core::conversation::Input) {
+        use artty_core::conversation::Input;
+        let Input::Begin { agent, cwd, worktree, terminal, key, text, files } = begin else {
+            return;
+        };
+        if !self.drafts.contains(&pane) {
+            // Started already: the message, if it's one, as any keyed one.
+            if !terminal
+                && let Some(input) = self.keyed_message(pane, key, text, files)
+                && let Some(handle) = self.conversations.get(&pane)
+            {
+                handle.input(input);
+            }
+            return;
+        }
+        if self.drafts_starting.contains_key(&pane) {
+            return;
+        }
+        let folder = PathBuf::from(&cwd);
+        if !folder.is_dir() {
+            return self.draft_failed(pane, &key, format!("{cwd} isn't a folder on this machine"));
+        }
+        let Some(branch) = worktree else {
+            return self.start_draft(pane, agent, folder, None, terminal, key, text, files);
+        };
+        if let Err(why) = crate::worktrees::check_name(&branch) {
+            return self.draft_failed(pane, &key, why.replace("--worktree ", "the branch "));
+        }
+        self.drafts_starting.insert(pane, key.clone());
+        let inbox = self.inbox.clone();
+        let begin =
+            Input::Begin { agent, cwd, worktree: Some(branch.clone()), terminal, key, text, files };
+        let _ = std::thread::Builder::new().name("artty-worktree".into()).spawn(move || {
+            let made = crate::worktrees::repo_of(&folder)
+                .map_err(|why| why.replace("--worktree: ", ""))
+                .and_then(|repo| {
+                    let dir = crate::worktrees::dir_for(&repo, &branch);
+                    crate::worktrees::make(&repo, &dir, &branch)?;
+                    Ok(crate::worktrees::Worktree { repo, dir })
+                });
+            let _ = inbox.send(crate::Input::DraftWorktree(pane, made, begin));
+        });
+    }
+
+    /// A new session's worktree made (or not): it starts there (or stays a
+    /// draft, saying why).
+    fn worktree_made(
+        &mut self,
+        pane: PaneId,
+        made: Result<crate::worktrees::Worktree, String>,
+        begin: artty_core::conversation::Input,
+    ) {
+        use artty_core::conversation::Input;
+        let Input::Begin { agent, cwd, terminal, key, text, files, .. } = begin else { return };
+        match made {
+            Ok(tree) => self.start_draft(
+                pane,
+                agent,
+                PathBuf::from(cwd),
+                Some(tree),
+                terminal,
+                key,
+                text,
+                files,
+            ),
+            Err(why) => self.draft_failed(pane, &key, why),
+        }
+    }
+
+    /// A new session's tab started in place: `agent` in `cwd` (or the
+    /// worktree), as a conversation with its first message, or in its
+    /// terminal UI.
+    #[allow(clippy::too_many_arguments)]
+    fn start_draft(
+        &mut self,
+        pane: PaneId,
+        agent: String,
+        cwd: PathBuf,
+        tree: Option<crate::worktrees::Worktree>,
+        terminal: bool,
+        key: String,
+        text: String,
+        files: Vec<String>,
+    ) {
+        use artty_core::conversation::Change;
+        self.drafts_starting.remove(&pane);
+        // (Closed meanwhile: nothing to start; its worktree let go.)
+        if !self.drafts.contains(&pane) || !self.panes.contains_key(&pane) {
+            if let Some(tree) = tree {
+                crate::worktrees::remove(tree);
+            }
+            return;
+        }
+        let dir = tree.as_ref().map_or_else(|| cwd.clone(), |tree| tree.dir.clone());
+        let defaults = self
+            .place_of(pane)
+            .and_then(|(workspace, _)| Some(self.workspaces.get(&workspace)?.defaults.clone()))
+            .unwrap_or_default();
+        let (spec, program) = if terminal {
+            let program = artty_core::launch::KINDS
+                .iter()
+                .find(|kind| kind.id == agent)
+                .map_or_else(|| agent.clone(), |kind| kind.program.to_owned());
+            let spec = PaneSpec { command: None, cwd: Some(dir), title: None };
+            (spec, Some(Record { argv: vec![program], cwd: None, first: false }))
+        } else {
+            let mut command = vec![format!("{agent}-acp")];
+            self.acp_command(&mut command, false);
+            if command.len() == 1 {
+                let why = format!("{agent} has no adapter here (the acp.{agent} setting)");
+                return self.draft_failed(pane, &key, why);
+            }
+            (PaneSpec { command: Some(command), cwd: Some(dir), title: None }, None)
+        };
+        self.drafts.remove(&pane);
+        if let Err(why) = self.spawn_pane_as(Some(pane), spec, None, None, &defaults, program) {
+            self.drafts.insert(pane);
+            if let Some(tree) = tree {
+                crate::worktrees::remove(tree);
+            }
+            return self.draft_failed(pane, &key, why);
+        }
+        if let Some(tree) = tree {
+            self.worktrees.insert(pane, tree);
+        }
+        self.mark_dirty(pane);
+        if terminal {
+            // No conversation: the draft's is over (the message, had).
+            self.conversation_changed(pane, vec![Change::Received(key), Change::Ended]);
+        } else if let Some(input) = self.keyed_message(pane, key, text, files)
+            && let Some(handle) = self.conversations.get(&pane)
+        {
+            // (Held till the agent's ready, as any message then.)
+            handle.input(input);
+        }
+        self.save();
+    }
+
+    /// A new session's tab that couldn't start: still a draft, saying why;
+    /// its message had (the app puts it back in the box).
+    fn draft_failed(&mut self, pane: PaneId, key: &str, why: String) {
+        use artty_core::conversation::{Change, Item};
+        self.drafts_starting.remove(&pane);
+        self.draft_notices += 1;
+        let id = format!("draft-{}", self.draft_notices);
+        let item =
+            Item::Notice { text: format!("Couldn't start: {why}"), severity: Some("error".into()) };
+        self.conversation_changed(
+            pane,
+            vec![Change::Item { id, item }, Change::Received(key.to_owned())],
+        );
     }
 
     /// A conversation's change sent to `client`: numbered if it reads
@@ -2218,6 +2437,12 @@ impl Server {
     }
 
     fn fail_runs(&mut self, pane: PaneId, message: &str) {
+        // A new session's tab closed: its draft gone (no conversation of its
+        // own to say so).
+        if self.drafts.remove(&pane) {
+            self.drafts_starting.remove(&pane);
+            self.conversation_changed(pane, vec![artty_core::conversation::Change::Ended]);
+        }
         for run in self.runs.extract_if(.., |run| run.pane == pane) {
             Self::answer(&self.clients, run.waiter, Response::error(message));
         }
@@ -2350,6 +2575,7 @@ impl Server {
                     .chain(&[
                         artty_core::protocol::extension::CONVERSATIONS,
                         artty_core::protocol::extension::CONVERSATIONS_RESUME,
+                        artty_core::protocol::extension::CONVERSATION_DRAFTS,
                     ])
                     .map(|&k| k.to_owned())
                     .collect();
@@ -2396,6 +2622,7 @@ impl Server {
                 self.status.finished(job, result);
             },
             Input::Conversation(pane, changes) => self.conversation_changed(pane, changes),
+            Input::DraftWorktree(pane, made, begin) => self.worktree_made(pane, made, begin),
             Input::Disconnected(id) => {
                 self.clients.remove(&id);
                 self.watching.remove(&id);
@@ -2455,6 +2682,7 @@ impl Server {
 
     fn handle_event(&mut self, id: PaneId, event: Event) {
         let visible = self.visible(id);
+        let draft = self.drafts.contains(&id);
         let Some(pane) = self.panes.get_mut(&id) else { return };
         pane.active = Instant::now();
         let Some(notice) = pane.session.handle(event) else { return };
@@ -2535,6 +2763,11 @@ impl Server {
                 }
             },
             Notice::ClipboardLoad(_, format) => pane.session.reply_clipboard(&format, &pbpaste()),
+            // A new session's tab: kept till it's started (its `true` done).
+            Notice::Exited if draft => {
+                pane.session.let_go();
+                return;
+            },
             Notice::Exited if pane.asleep.is_some() => {
                 self.fell_asleep(id);
                 return;
@@ -2626,6 +2859,13 @@ impl Server {
                     self.acp_command(command, false);
                 }
                 if let Err(err) = self.open_tab(window, workspace, spec, true) {
+                    log::error!("{err}");
+                }
+                self.report_focus_change(before);
+            },
+            ClientMessage::NewDraftTab { window, workspace } => {
+                let before = self.focused_pane();
+                if let Err(err) = self.new_draft_tab(window, workspace) {
                     log::error!("{err}");
                 }
                 self.report_focus_change(before);
@@ -2910,29 +3150,15 @@ impl Server {
                             return;
                         },
                         Some(ToServer::Input { pane, input }) => {
-                            use artty_core::conversation::{Change, Input};
+                            use artty_core::conversation::Input;
                             let input = match input {
-                                // Named by the app: said to be had (again, if
-                                // it was already: the app missed that), and
-                                // sent only the first time.
                                 Input::SendKeyed { key, text, files } => {
-                                    if !self.conversations.contains_key(&pane) {
-                                        return;
+                                    match self.keyed_message(pane, key, text, files) {
+                                        Some(input) => input,
+                                        None => return,
                                     }
-                                    let keys = self.received_keys.entry(pane).or_default();
-                                    let had = keys.contains(&key);
-                                    if !had {
-                                        keys.push_back(key.clone());
-                                        if keys.len() > artty_core::conversation::RECEIVED_KEPT {
-                                            keys.pop_front();
-                                        }
-                                    }
-                                    self.conversation_changed(pane, vec![Change::Received(key)]);
-                                    if had {
-                                        return;
-                                    }
-                                    Input::Send { text, files }
                                 },
+                                begin @ Input::Begin { .. } => return self.begin(pane, begin),
                                 input => input,
                             };
                             if let Some(handle) = self.conversations.get(&pane) {
@@ -3179,6 +3405,34 @@ impl Server {
                         };
                         reply(Response::Sessions { sessions });
                     });
+            },
+            // (Conversations had: read from their transcripts, off the loop.)
+            Request::RecentFolders { near } => {
+                let mut folders: Vec<PathBuf> = Vec::new();
+                let near = near.and_then(|n| self.panes.get(&n)).and_then(|p| p.session.cwd());
+                folders.extend(near);
+                folders.extend(self.panes.values().filter_map(|p| p.session.cwd()));
+                let live: HashSet<String> = self
+                    .panes
+                    .values()
+                    .filter_map(|p| p.agent_session().map(str::to_owned))
+                    .collect();
+                let reply = self.reply_later(waiter);
+                let _ = std::thread::Builder::new().name("artty-folders".into()).spawn(move || {
+                    let had = crate::sessions::recent(60, &live);
+                    folders.extend(had.into_iter().filter_map(|past| past.hit.cwd));
+                    let mut seen = HashSet::new();
+                    let folders = folders
+                        .into_iter()
+                        .filter(|path| path.is_dir() && seen.insert(path.clone()))
+                        .take(20)
+                        .map(|path| {
+                            let git = path.ancestors().any(|dir| dir.join(".git").exists());
+                            artty_core::control::RecentFolder { path, git }
+                        })
+                        .collect();
+                    reply(Response::Folders { folders });
+                });
             },
             // (The login shell's PATH may take its start to learn.)
             Request::Startable => {
@@ -5141,6 +5395,7 @@ impl Server {
             | Request::ThreadClear { .. }
             | Request::Sessions { .. }
             | Request::Startable
+            | Request::RecentFolders { .. }
             | Request::Conversation { .. } => unreachable!("handled before"),
             Request::Nest { tab, under } => {
                 let tab = self.resolve(tab)?;

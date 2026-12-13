@@ -575,6 +575,13 @@ pub enum ClientMessage {
         workspace: Option<WorkspaceId>,
         argv: Vec<String>,
     },
+    /// A new session's tab, as [`ClientMessage::NewTab`]: not started, its
+    /// agent and folder to be chosen in it (a conversation in
+    /// `conversation::State::Draft`; see `extension::CONVERSATION_DRAFTS`).
+    NewDraftTab {
+        window: WindowId,
+        workspace: Option<WorkspaceId>,
+    },
     // (New ones last: they're numbered in order on the wire.)
 }
 
@@ -1195,6 +1202,10 @@ pub mod extension {
     /// an app back from a lost connection asks for what it missed
     /// ([`crate::conversation::ToServer::WatchSince`]), not all again.
     pub const CONVERSATIONS_RESUME: &str = "conversations-resume.draft";
+    /// With [`CONVERSATIONS`], a draft too: new sessions' tabs, their agent
+    /// and folder chosen in them before they start
+    /// ([`super::ClientMessage::NewDraftTab`], `Input::Begin`).
+    pub const CONVERSATION_DRAFTS: &str = "conversation-drafts.draft";
     /// Server → app, the connection itself: what the server sends after
     /// an `Extensions` listing this is one deflate stream (flushed as it
     /// sends), until the connection ends. Apps ask for it over a network,

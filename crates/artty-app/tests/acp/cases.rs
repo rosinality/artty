@@ -1655,3 +1655,174 @@ fn an_agent_that_steers_gets_a_message_during_its_turn() {
     assert!(app.shown[&id].queued.is_empty());
     app.client.conversation_input(id, Input::Cancel { item: None }).unwrap();
 }
+
+/// Panes listed by `artty list`.
+fn panes_listed(scratch: &Scratch) -> Vec<String> {
+    stdout(&scratch.artty(&["list"]))
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().find(|w| w.parse::<u64>().is_ok()).map(str::to_owned))
+        .collect()
+}
+
+/// A scratch server with the fake agent, a window, and an app watching;
+/// and a new session's tab opened in it (its pane).
+fn with_a_draft() -> (Scratch, Watching, String) {
+    let scratch = Scratch::with_config(&config(&format!(
+        "[acp]\nclaude = \"ARTTY_BIN='{ARTTY}' python3 '{ADAPTER}'\"\n"
+    )));
+    let out = scratch.artty(&["new", "--background"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let mut app = Watching::new(&scratch);
+    app.client.list_windows().unwrap();
+    let window = loop {
+        match app.events.recv_timeout(Duration::from_secs(10)) {
+            Ok(artty_client::Event::Windows(windows)) => break windows[0].window,
+            Ok(_) => {},
+            Err(err) => panic!("no windows: {err}"),
+        }
+    };
+    let before = panes_listed(&scratch);
+    app.client.new_draft_tab(window, None).unwrap();
+    wait_for("the new session's tab", || panes_listed(&scratch).len() > before.len());
+    let pane = panes_listed(&scratch).into_iter().find(|p| !before.contains(p)).unwrap();
+    app.until(&pane, |shown| shown.state == Some(artty_core::conversation::State::Draft));
+    (scratch, app, pane)
+}
+
+fn begin(
+    agent: &str,
+    cwd: &std::path::Path,
+    worktree: Option<&str>,
+    key: &str,
+    text: &str,
+) -> artty_core::conversation::Input {
+    artty_core::conversation::Input::Begin {
+        agent: agent.into(),
+        cwd: cwd.display().to_string(),
+        worktree: worktree.map(str::to_owned),
+        terminal: false,
+        key: key.into(),
+        text: text.into(),
+        files: Vec::new(),
+    }
+}
+
+#[test]
+fn a_new_sessions_tab_started_in_place() {
+    use artty_core::conversation::{Item, State};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, mut app, pane) = with_a_draft();
+    let id: u64 = pane.parse().unwrap();
+    // A tab, but no agent yet (nothing started).
+    let agents: Value = serde_json::from_str(&stdout(&scratch.artty(&["agents", "--json"]))).unwrap();
+    let listed = |pane: &str| {
+        agents.as_array().unwrap().iter().any(|a| a["pane"].as_u64() == pane.parse::<u64>().ok())
+    };
+    assert!(!listed(&pane), "{agents}");
+    let work = scratch.dir.join("project");
+    std::fs::create_dir_all(&work).unwrap();
+    // Started with its first message; sent again (as after a lost
+    // connection): started once, the message sent once.
+    app.client.conversation_input(id, begin("claude", &work, None, "b1", "hello")).unwrap();
+    app.client.conversation_input(id, begin("claude", &work, None, "b1", "hello")).unwrap();
+    app.until(&pane, |shown| says(shown, "echo: hello"));
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "cwd?"]);
+    assert_eq!(stdout(&out), format!("cwd: {}", work.display()), "{}", stderr(&out));
+    app.until(&pane, |shown| says(shown, &format!("cwd: {}", work.display())));
+    let shown = &app.shown[&id];
+    let hellos = shown
+        .items
+        .iter()
+        .filter(|(_, i)| matches!(i, Item::User { text, .. } if text == "hello"))
+        .count();
+    assert_eq!(hellos, 1);
+    assert_ne!(shown.state, Some(State::Draft));
+    // The same pane, now an agent's.
+    assert!(panes_listed(&scratch).contains(&pane));
+    let agents: Value = serde_json::from_str(&stdout(&scratch.artty(&["agents", "--json"]))).unwrap();
+    assert!(
+        agents.as_array().unwrap().iter().any(|a| a["pane"].as_u64() == pane.parse::<u64>().ok() && a["agent"] == "claude-acp"),
+        "{agents}"
+    );
+}
+
+#[test]
+fn a_new_session_in_a_worktree() {
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, mut app, pane) = with_a_draft();
+    let id: u64 = pane.parse().unwrap();
+    let repo = scratch.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "a").unwrap();
+    git(&["add", "."]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "a"]);
+    app.client.conversation_input(id, begin("claude", &repo, Some("try-1"), "w1", "hello")).unwrap();
+    app.until(&pane, |shown| says(shown, "echo: hello"));
+    // In the worktree, on its branch.
+    let tree = std::fs::canonicalize(&repo).unwrap();
+    let tree = std::path::PathBuf::from(format!("{}.worktrees/try-1", tree.display()));
+    assert!(tree.join("a.txt").exists());
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "cwd?"]);
+    assert_eq!(stdout(&out), format!("cwd: {}", tree.display()), "{}", stderr(&out));
+    // Closed: the worktree removed (nothing changed in it), as `artty new
+    // --worktree`'s.
+    let out = scratch.artty(&["close", &pane]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    wait_for("the worktree removed", || !tree.exists());
+}
+
+#[test]
+fn a_new_session_that_cant_start_stays_a_draft() {
+    use artty_core::conversation::{Item, State};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, mut app, pane) = with_a_draft();
+    let id: u64 = pane.parse().unwrap();
+    let plain = scratch.dir.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let cases = [
+        (begin("claude", &scratch.dir.join("nowhere"), None, "f1", "x"), "isn't a folder"),
+        (begin("claude", &plain, Some("try"), "f2", "x"), "isn't in a git repository"),
+        (begin("claude", &plain, Some("bad name"), "f3", "x"), "the branch"),
+        (begin("nope", &plain, None, "f4", "x"), "has no adapter"),
+    ];
+    for (n, (input, why)) in cases.into_iter().enumerate() {
+        app.client.conversation_input(id, input).unwrap();
+        app.until(&pane, |shown| {
+            shown.items.iter().filter(|(_, i)| matches!(i, Item::Notice { .. })).count() == n + 1
+        });
+        let shown = &app.shown[&id];
+        let last = shown.items.iter().rev().find_map(|(_, i)| match i {
+            Item::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        assert!(last.as_deref().is_some_and(|t| t.contains(why)), "{last:?} ({why})");
+        assert_eq!(shown.state, Some(State::Draft));
+    }
+    // Closed: gone, nothing having run.
+    assert!(!stdout(&scratch.artty(&["agents", "--json"])).contains("claude-acp"));
+    let out = scratch.artty(&["close", &pane]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.shown.contains_key(&id) {
+        assert!(Instant::now() < deadline, "the draft's conversation not ended");
+        if let Ok(artty_client::Event::Conversation(changed)) =
+            app.events.recv_timeout(Duration::from_millis(200))
+            && changed.pane == id
+            && changed.changes.contains(&artty_core::conversation::Change::Ended)
+        {
+            app.shown.remove(&id);
+        }
+    }
+}

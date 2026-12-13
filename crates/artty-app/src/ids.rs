@@ -166,7 +166,8 @@ pub fn outgoing(message: &mut ClientMessage) -> Option<ServerId> {
         | ClientMessage::ReopenClosedTab { window }
         | ClientMessage::ResumeSession { window, .. } => untag(window),
         ClientMessage::NewTab { window, workspace, .. }
-        | ClientMessage::NewTabRunning { window, workspace, .. } => {
+        | ClientMessage::NewTabRunning { window, workspace, .. }
+        | ClientMessage::NewDraftTab { window, workspace } => {
             untag(window);
             if let Some(workspace) = workspace {
                 untag(workspace);

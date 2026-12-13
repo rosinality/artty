@@ -126,6 +126,8 @@ last_key = [None]
 # Sessions closed (v2: `session/close`, as its pane closes).
 closed = []
 deleted = []
+# The folder its session was started in.
+started_in = [""]
 # Messages received during a turn (`steer: X`), for the turn at work to take.
 steered = []
 
@@ -317,6 +319,8 @@ def prompt(rid, session, text):
         say(session, "mode: " + config["mode"] + ", fast: " + str(config["fast"]).lower(), "m-mode")
     elif text.startswith("/review"):
         say(session, "reviewing:" + text[len("/review"):], "m-review")
+    elif text == "cwd?":
+        say(session, "cwd: " + started_in[0], "m-cwd")
     elif text == "gone?":
         say(session, f"closed: {','.join(closed)}; deleted: {','.join(deleted)}", "m-gone")
     elif text == "which":
@@ -647,6 +651,7 @@ for line in sys.stdin:
         update(params["sessionId"], {"sessionUpdate": "session_info_update", "title": title})
         send({"jsonrpc": "2.0", "id": rid, "result": {"title": title}})
     elif method == "session/new":
+        started_in[0] = params.get("cwd", "")
         result = {"sessionId": SESSION}
         if v2[0]:
             result.update(offered())

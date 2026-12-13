@@ -25,7 +25,7 @@ pub(super) fn state_mark(state: Option<&State>) -> (String, u32) {
         },
         Some(State::Idle { stop: None }) => (String::new(), 0xffffff70),
         Some(State::Starting) => ("starting…".into(), 0xffffff70),
-        Some(State::Unknown) | None => (String::new(), 0xffffff70),
+        Some(State::Unknown | State::Draft) | None => (String::new(), 0xffffff70),
     }
 }
 
