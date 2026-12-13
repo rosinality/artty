@@ -231,6 +231,7 @@ impl Code {
         let mut view = div()
             .id("conversation")
             .flex_1()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -278,7 +279,12 @@ fn item_view(item: &Item) -> Div {
                 .bg(rgb(LINE))
                 .child(div().text_color(rgb(DIM)).child(who))
                 .child(
-                    div().text_color(rgb(TEXT)).font_weight(FontWeight::MEDIUM).child(text.clone()),
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_color(rgb(TEXT))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(text.clone()),
                 )
         },
         Item::Agent { text } => div().text_color(rgb(TEXT)).child(text.clone()),
@@ -296,7 +302,7 @@ fn item_view(item: &Item) -> Div {
                 .gap(px(8.))
                 .text_size(px(13.))
                 .child(div().text_color(rgb(color)).child(mark))
-                .child(div().text_color(rgb(DIM)).child(title.clone()))
+                .child(div().flex_1().min_w(px(0.)).text_color(rgb(DIM)).child(title.clone()))
         },
         Item::Permission { title, decided, .. } => {
             let (said, color) = match decided.as_deref() {

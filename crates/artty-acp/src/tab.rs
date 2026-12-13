@@ -9,6 +9,7 @@
 //! and stdout), or a pane the server draws into. So is reading its keys:
 //! the owner sends them in as [`Input::Keys`].
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -605,10 +606,11 @@ impl Tab<'_> {
                     Some(HookEvent { source: Some(source.into()), ..hook("SessionStart") }),
                 );
                 self.say(&format!(
-                    "\x1b[2m{} · conversation {} · Enter sends · Esc interrupts · ^T opens it in \
-                     its terminal UI · ^D quits\x1b[0m",
+                    "\x1b[2m{} · conversation {} · ACP v{} · Enter sends · Esc interrupts · ^T \
+                     opens it in its terminal UI · ^D quits\x1b[0m",
                     self.agent,
-                    session.as_deref().unwrap_or("?")
+                    session.as_deref().unwrap_or("?"),
+                    self.conversation.version(),
                 ));
             },
             E::PromptSent { text } => {
@@ -1033,6 +1035,10 @@ pub struct Told {
     /// The permission requests waiting: request, item id, title.
     #[serde(default)]
     permissions: Vec<(Value, String, String)>,
+    /// Tool calls told of: title, kind, status (what an update leaves out
+    /// stays as it was).
+    #[serde(default)]
+    tools: HashMap<String, (String, Option<String>, ToolStatus)>,
 }
 
 impl Told {
@@ -1110,18 +1116,30 @@ impl Told {
             },
             E::Doing(_) | E::ToolDone { .. } => Vec::new(),
             E::Tool { id, title, kind, status } => {
-                let status = match status.as_deref() {
+                let told = self.tools.entry(id.clone()).or_insert((
+                    String::new(),
+                    None,
+                    ToolStatus::Pending,
+                ));
+                if !title.is_empty() {
+                    told.0 = title.clone();
+                }
+                if kind.is_some() {
+                    told.1 = kind.clone();
+                }
+                told.2 = match status.as_deref() {
+                    Some("pending") => ToolStatus::Pending,
                     Some("in_progress") => ToolStatus::Running,
                     Some("completed") => ToolStatus::Done,
                     Some("failed") => ToolStatus::Failed,
                     Some("cancelled") => ToolStatus::Cancelled,
                     Some("paused") => ToolStatus::Paused,
-                    _ => ToolStatus::Pending,
+                    _ => told.2,
                 };
                 let tool = Item::Tool {
-                    title: title.clone(),
-                    kind: kind.clone(),
-                    status,
+                    title: told.0.clone(),
+                    kind: told.1.clone(),
+                    status: told.2,
                     content: Vec::new(),
                     child: None,
                 };
@@ -1199,5 +1217,54 @@ impl Told {
                 Change::Item { id, item }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Event;
+
+    /// A tool call's later updates leave out what they don't change (a
+    /// replay's especially): what's told keeps it.
+    #[test]
+    fn tool_updates_merge() {
+        let mut told = Told::default();
+        told.changes(&Event::Tool {
+            id: "t1".into(),
+            title: "Read a.rs".into(),
+            kind: Some("read".into()),
+            status: Some("pending".into()),
+        });
+        let changes = told.changes(&Event::Tool {
+            id: "t1".into(),
+            title: String::new(),
+            kind: None,
+            status: Some("completed".into()),
+        });
+        let tool = Item::Tool {
+            title: "Read a.rs".into(),
+            kind: Some("read".into()),
+            status: ToolStatus::Done,
+            content: Vec::new(),
+            child: None,
+        };
+        assert_eq!(changes, [Change::Item { id: "t:t1".into(), item: tool }]);
+    }
+
+    /// Chunks of the agent's messages go to their message, by its id, though
+    /// others come between.
+    #[test]
+    fn chunks_by_their_message() {
+        let mut told = Told::default();
+        let chunk = |id: &str, text: &str, new_message| Event::Chunk {
+            id: Some(id.into()),
+            text: text.into(),
+            new_message,
+        };
+        told.changes(&chunk("m1", "one", true));
+        told.changes(&chunk("m2", "two", true));
+        let changes = told.changes(&chunk("m1", " more", true));
+        assert_eq!(changes, [Change::Chunk { id: "a:m1".into(), text: " more".into() }]);
     }
 }

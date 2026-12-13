@@ -277,9 +277,10 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
      its socket (as `artty acp`'s do); a conversation resumed shows from
      where it was resumed (its replay isn't kept: v2's is, step 5);
      permission requests' options aren't sent.
-5. ~~ACP v2 in `Conversation`.~~ Beside v1, as `acp-version` asks (1
-   by default while v2 is a preview); an adapter answering v1, or
-   refusing v2, gets v1. What's there:
+5. ~~ACP v2 in `Conversation`.~~ Beside v1, as `acp-version` asks (2
+   by default; 1 if v2, a preview, misbehaves); an adapter answering v1,
+   or refusing v2, gets v1. The tab's banner says which it speaks.
+   What's there:
    - A turn's end is its state going `idle` (a repeat ends nothing; its
      `stopReason`: `end_turn`, `cancelled`, `error`), and the agent's own
      turns are its state going `running`: v1's guesses (speaking while
@@ -296,11 +297,17 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
    - Plans (`plan`, `plan_update`), and subagents (`subagent_update`) as
      items; a subagent's own session is kept apart (its updates don't
      touch this conversation's turn). Its conversation isn't shown yet.
-   - Items are keyed by the agent's ids where it has them.
-   - Not done: idempotency keys (nothing resends a prompt); the real
-     adapter on v2 (the fake speaks both, awkwardly: `running` before the
+   - Items are keyed by the agent's ids where it has them; a tool call's
+     updates are merged (what one leaves out stays).
+   - The fake adapter speaks both, awkwardly (`running` before the
      answer, `idle` twice, a child's `idle` mid-turn, the state after a
-     replay).
+     replay): `tests/acp.rs` runs v1, `tests/acp_in_server.rs` v2.
+   - The real `claude-agent-acp`, pinned to 0.117.1, on v2: a turn, a
+     restart (its history replayed to artty-code), a takeover (the same
+     adapter after it, the conversation remembered).
+   - Not done: idempotency keys (nothing resends a prompt); a real
+     permission request on v2 (the account's settings allowed every tool
+     asked for); subagents' own conversations.
 6. Input from apps; the conversation done properly (markdown, tool cards,
    diffs per turn, plans, settings); conversations from every server,
    Needs you, notifications.
