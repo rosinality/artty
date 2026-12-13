@@ -141,6 +141,8 @@ pub enum Event {
         title: String,
         tool_name: String,
         tool_input: Value,
+        /// Its options: id, name, kind (`allow_once`, `reject_once`, …).
+        options: Vec<(String, String, String)>,
     },
     /// A permission request answered: an option of `kind` (`allow_once`,
     /// ...) or cancelled (`None`: by the user, or withdrawn by the agent);
@@ -305,6 +307,7 @@ impl Conversation {
                 title: p.title.clone(),
                 tool_name: p.tool_name.clone(),
                 tool_input: p.tool_input.clone(),
+                options: choices(&p.options),
             })
             .collect()
     }
@@ -379,6 +382,29 @@ impl Conversation {
         if let Some(at) = self.permissions.iter().position(|p| &p.id == id) {
             let permission = self.permissions.remove(at);
             self.answer_permission(permission, Some(kind));
+        }
+    }
+
+    /// Answer the permission request `id` (if it still waits) with its
+    /// option `option` (its `optionId`), as an app picked it.
+    pub fn decide_option(&mut self, id: &Value, option: &str) {
+        let Some(at) = self.permissions.iter().position(|p| &p.id == id) else { return };
+        let kind = self.permissions[at]
+            .options
+            .iter()
+            .find(|o| o.get("optionId").and_then(Value::as_str) == Some(option))
+            .and_then(|o| o.get("kind").and_then(Value::as_str))
+            .map(str::to_owned);
+        // (One it didn't offer isn't an answer.)
+        let Some(kind) = kind else { return };
+        let permission = self.permissions.remove(at);
+        self.answer_permission(permission, Some(&kind));
+    }
+
+    /// Change one of its settings (`model`, `mode`, …), as an app asked.
+    pub fn set(&mut self, config: &str, value: &str) {
+        if let Some(session) = self.session.clone() {
+            self.set_option(&session, config, value);
         }
     }
 
@@ -612,6 +638,7 @@ impl Conversation {
             .or(params.get("title").and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_else(|| tool_name.clone());
         let options = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
+        let choices = choices(&options);
         self.permissions.push(Permission {
             id: id.clone(),
             title: title.clone(),
@@ -619,7 +646,7 @@ impl Conversation {
             tool_name: tool_name.clone(),
             tool_input: tool_input.clone(),
         });
-        self.events.push(Event::Permission { id, title, tool_name, tool_input });
+        self.events.push(Event::Permission { id, title, tool_name, tool_input, options: choices });
     }
 
     /// Answer the adapter's permission request: an option of `kind`
@@ -911,6 +938,13 @@ impl Conversation {
     }
 }
 
+/// A permission request's options: id, name, kind.
+fn choices(options: &[Value]) -> Vec<(String, String, String)> {
+    let field =
+        |o: &Value, key: &str| o.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+    options.iter().map(|o| (field(o, "optionId"), field(o, "name"), field(o, "kind"))).collect()
+}
+
 /// The text of a message's content (v2's array of blocks, or one block).
 fn content_text(content: Option<&Value>) -> String {
     match content {
@@ -1095,6 +1129,7 @@ mod tests {
                 title: "Edit notes.txt".into(),
                 tool_name: "Edit".into(),
                 tool_input: json!({ "file_path": "notes.txt" }),
+                options: Vec::new(),
             }]
         );
     }
@@ -1409,6 +1444,7 @@ mod tests {
                 title: "Edit notes.txt".into(),
                 tool_name: "Edit".into(),
                 tool_input: json!({ "file_path": "notes.txt" }),
+                options: vec![("yes".into(), "Yes".into(), "allow_once".into())],
             }
         );
         assert_eq!(c.permissions_waiting().len(), 2);

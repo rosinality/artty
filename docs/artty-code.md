@@ -308,9 +308,23 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
    - Not done: idempotency keys (nothing resends a prompt); a real
      permission request on v2 (the account's settings allowed every tool
      asked for); subagents' own conversations.
-6. Input from apps; the conversation done properly (markdown, tool cards,
-   diffs per turn, plans, settings); conversations from every server,
-   Needs you, notifications.
+6. Input from apps; the conversation done properly; conversations from
+   every server, Needs you, notifications. In rounds:
+   - ~~Input, and markdown.~~ An app sends `ToServer::Input` for a pane
+     (`Send`, `Cancel`, `Decide` by an option's id, `SetOption`); the
+     server hands it to the pane's tab, which does it as if typed there
+     (so its thread, asks and Needs you follow as for any turn; a request
+     answered in the app dismisses its card in artty). Permission
+     requests carry their options (`Choice`). The markdown view and its
+     code colors moved to `artty-ui`, which artty and artty-code share.
+     artty-code: a box to write in (Enter sends, Shift-Enter a new line,
+     Esc or Stop stops the turn; input methods through GPUI's input
+     handler, as artty's own box), permission requests answered with
+     their options' buttons, agents' messages as markdown.
+   - Next: tool cards that open (their input, output, diffs), settings
+     (model, mode) as the agent offers them, questions; conversations from
+     every server artty reaches; Needs you and notifications in
+     artty-code; subagents' conversations.
 7. Codex and Gemini adapters, as they speak v2.
 
 UI pieces artty-code would share with artty (markdown, colors, the

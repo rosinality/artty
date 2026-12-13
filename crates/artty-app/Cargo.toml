@@ -7,11 +7,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
-# Agents' messages shown as markdown.
-pulldown-cmark = { version = "0.13", default-features = false }
-# Code blocks' colors: Sublime Text's grammars (pure-Rust regexes, for the
-# cross-built Linux binaries).
-syntect = { version = "5", default-features = false, features = ["default-syntaxes", "parsing", "regex-fancy"] }
+# Agents' messages as markdown, code's colors (artty-code's too).
+artty-ui = { path = "../artty-ui" }
 artty-acp = { path = "../artty-acp" }
 artty-core = { path = "../artty-core" }
 # `artty attach`: the protocol and a terminal's view, without ssh built in.

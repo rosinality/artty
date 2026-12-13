@@ -26,8 +26,9 @@ mod feed;
 mod forward;
 #[cfg(target_os = "macos")]
 mod fuzzy;
+// (artty-code's too: see `artty-ui`.)
 #[cfg(target_os = "macos")]
-mod highlight;
+use artty_ui::highlight;
 mod hooks;
 #[cfg(target_os = "macos")]
 mod ids;
@@ -36,7 +37,7 @@ mod keymap;
 #[cfg(target_os = "macos")]
 mod keys;
 #[cfg(target_os = "macos")]
-mod markdown;
+use artty_ui::markdown;
 #[cfg(target_os = "macos")]
 mod mouse;
 #[cfg(target_os = "macos")]

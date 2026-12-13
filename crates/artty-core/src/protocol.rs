@@ -1177,7 +1177,7 @@ pub mod extension {
     pub const PEEK: &str = "peek";
     /// Both ways, a draft (not released: its payloads may change, and only
     /// apps built with this server's build should ask for it): app →
-    /// server, [`crate::conversation::Watch`]; server → app,
+    /// server, [`crate::conversation::ToServer`]; server → app,
     /// [`crate::conversation::Changed`]. Not in
     /// [`super::ServerExtension::KINDS`]: an app asks for it by name.
     pub const CONVERSATIONS: &str = "conversations.draft";

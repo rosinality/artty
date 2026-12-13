@@ -54,6 +54,8 @@ pub enum Input {
     /// the `exec`.
     Freeze(Sender<Option<State>>),
     Thaw,
+    /// What an app asked of the conversation (the server's).
+    App(artty_core::conversation::Input),
 }
 
 /// A conversation handed over, for [`resume`]: everything but its terminal
@@ -499,6 +501,7 @@ impl Tab<'_> {
                     }
                 },
                 Input::Thaw => {},
+                Input::App(input) => self.app(input),
             }
         }
     }
@@ -688,7 +691,7 @@ impl Tab<'_> {
                     self.status(AgentState::Working, None, None);
                 }
             },
-            E::Permission { id, title, tool_name, tool_input } => {
+            E::Permission { id, title, tool_name, tool_input, .. } => {
                 self.show_reply(true);
                 self.say(&format!(
                     "\x1b[33m? {title}: allow? y / n (or in artty, beside this tab)\x1b[0m"
@@ -837,6 +840,31 @@ impl Tab<'_> {
             (false, _) => "reject_once",
         };
         self.conversation.decide(&id, kind);
+        self.flush();
+    }
+
+    /// What an app asked: as if typed here (a message, Esc, a decision).
+    fn app(&mut self, input: artty_core::conversation::Input) {
+        use artty_core::conversation::Input as I;
+        match input {
+            I::Send { text } => {
+                let text = text.trim().to_owned();
+                if !text.is_empty() {
+                    self.conversation.prompt(text);
+                }
+            },
+            I::Cancel { .. } => {
+                if matches!(self.conversation.phase(), Phase::Working(_)) {
+                    self.conversation.cancel();
+                }
+            },
+            I::Decide { request, choice } => {
+                self.conversation.decide_option(&Value::from(request), &choice)
+            },
+            I::SetOption { id, value } => self.conversation.set(&id, &value),
+            // (Not yet: questions; the terminal UI is ^T in its tab.)
+            I::Answer { .. } | I::HandOff => {},
+        }
         self.flush();
     }
 
@@ -1165,16 +1193,20 @@ impl Told {
                 };
                 vec![self.item(format!("s:{session}"), tool)]
             },
-            E::Permission { id, title, .. } => {
+            E::Permission { id, title, options, .. } => {
                 let item_id = format!("p:{id}");
                 let request = id.as_u64().unwrap_or(0);
                 self.permissions.push((id.clone(), item_id.clone(), title.clone()));
-                let item = Item::Permission {
-                    request,
-                    title: title.clone(),
-                    options: Vec::new(),
-                    decided: None,
-                };
+                let options = options
+                    .iter()
+                    .map(|(id, label, kind)| artty_core::conversation::Choice {
+                        id: id.clone(),
+                        label: label.clone(),
+                        kind: kind.clone(),
+                    })
+                    .collect();
+                let item =
+                    Item::Permission { request, title: title.clone(), options, decided: None };
                 vec![self.item(item_id, item), Change::State(Shown::NeedsYou)]
             },
             E::PermissionAnswered { id, kind, working, .. } => {

@@ -580,6 +580,10 @@ impl Pieces {
     pub fn len(&self) -> usize {
         self.0.borrow().0.last().map_or(0, |p| p.offset + p.text.len())
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Where the markdown of what's selected from `at` starts.

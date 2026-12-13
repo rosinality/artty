@@ -178,6 +178,8 @@ pub enum Input {
     Cancel {
         item: Option<String>,
     },
+    /// Answer the permission request `request` with its option `choice`
+    /// (a [`Choice`]'s `id`).
     Decide {
         request: u64,
         choice: String,
@@ -249,14 +251,17 @@ impl Shown {
     }
 }
 
-/// [`crate::protocol::extension::CONVERSATIONS`], app to server: send me
-/// conversations (every conversation pane's, whole, then their changes).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Watch {
-    pub on: bool,
+/// [`crate::protocol::extension::CONVERSATIONS`], app to server.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ToServer {
+    /// Send me conversations (every conversation pane's, whole, then their
+    /// changes), or no longer.
+    Watch(bool),
+    /// Do this in `pane`'s conversation.
+    Input { pane: u64, input: Input },
 }
 
-impl Watch {
+impl ToServer {
     pub fn message(&self) -> crate::protocol::ClientMessage {
         let data = postcard::to_stdvec(self).unwrap_or_default();
         crate::protocol::ClientMessage::Extension {

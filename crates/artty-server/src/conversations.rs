@@ -106,6 +106,11 @@ impl Handle {
         state.recv_timeout(std::time::Duration::from_secs(3)).ok().flatten()
     }
 
+    /// What an app asked of its conversation.
+    pub fn input(&self, input: artty_core::conversation::Input) {
+        let _ = self.events.send(Input::App(input));
+    }
+
     /// Carry on after `freeze` (the hand-over called off).
     pub fn thaw(&self) {
         let _ = self.events.send(Input::Thaw);

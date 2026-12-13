@@ -179,6 +179,7 @@ dependencies = [
  "artty-client",
  "artty-core",
  "artty-server",
+ "artty-ui",
  "block2",
  "futures",
  "gpui",
@@ -189,10 +190,8 @@ dependencies = [
  "objc2-foundation",
  "objc2-user-notifications",
  "postcard",
- "pulldown-cmark",
  "security-framework",
  "serde_json",
- "syntect",
 ]
 
 [[package]]
@@ -240,6 +239,7 @@ version = "0.1.0"
 dependencies = [
  "artty-client",
  "artty-core",
+ "artty-ui",
  "gpui",
 ]
 
@@ -274,6 +274,15 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "artty-ui"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "pulldown-cmark",
+ "syntect",
 ]
 
 [[package]]

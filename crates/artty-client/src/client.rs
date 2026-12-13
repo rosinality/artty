@@ -639,7 +639,19 @@ impl Client {
         if !self.supports(artty_core::protocol::extension::CONVERSATIONS) {
             return Err("this server doesn't send conversations".into());
         }
-        self.send(&artty_core::conversation::Watch { on: true }.message())
+        self.send(&artty_core::conversation::ToServer::Watch(true).message())
+    }
+
+    /// Do `input` in `pane`'s conversation (see [`Client::watch_conversations`]).
+    pub fn conversation_input(
+        &self,
+        pane: PaneId,
+        input: artty_core::conversation::Input,
+    ) -> Result<(), String> {
+        if !self.supports(artty_core::protocol::extension::CONVERSATIONS) {
+            return Err("this server doesn't take conversations' input".into());
+        }
+        self.send(&artty_core::conversation::ToServer::Input { pane, input }.message())
     }
 
     pub fn peek(&self, pane: Option<PaneId>) -> Result<(), String> {

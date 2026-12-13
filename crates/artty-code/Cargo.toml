@@ -10,6 +10,8 @@ publish = false
 artty-core = { path = "../artty-core" }
 # The server's protocol, without ssh: this Mac's server, by its socket.
 artty-client = { path = "../artty-client", default-features = false }
+# Agents' messages as markdown, as artty shows them.
+artty-ui = { path = "../artty-ui" }
 
 # The app is macOS only, as artty's is.
 [target.'cfg(target_os = "macos")'.dependencies]

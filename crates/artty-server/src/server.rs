@@ -2757,10 +2757,18 @@ impl Server {
             ClientMessage::Ping { id } => self.send(client, ServerMessage::Pong { id }),
             ClientMessage::Extension { kind, data } => match kind.as_str() {
                 artty_core::protocol::extension::CONVERSATIONS => {
-                    let Some(watch) = artty_core::conversation::Watch::decode(&data) else {
-                        return;
+                    use artty_core::conversation::ToServer;
+                    let watch = match ToServer::decode(&data) {
+                        Some(ToServer::Watch(watch)) => watch,
+                        Some(ToServer::Input { pane, input }) => {
+                            if let Some(handle) = self.conversations.get(&pane) {
+                                handle.input(input);
+                            }
+                            return;
+                        },
+                        None => return,
                     };
-                    if !watch.on {
+                    if !watch {
                         self.watching.remove(&client);
                         return;
                     }

@@ -647,7 +647,7 @@ fn a_crash_leaves_nothing_it_started() {
 /// An app's view of the scratch server's conversations: connected, asking
 /// for them (`extension::CONVERSATIONS`).
 struct Watching {
-    _client: artty_client::Client,
+    client: artty_client::Client,
     events: std::sync::mpsc::Receiver<artty_client::Event>,
     shown: std::collections::HashMap<u64, artty_core::conversation::Shown>,
 }
@@ -665,7 +665,7 @@ impl Watching {
         let kinds = [artty_core::protocol::extension::CONVERSATIONS];
         let (client, events) = artty_client::Client::start_with(link, "test", &kinds).unwrap();
         client.watch_conversations().unwrap();
-        Watching { _client: client, events, shown: Default::default() }
+        Watching { client, events, shown: Default::default() }
     }
 
     /// Wait till `pane`'s conversation is as `done` says.
@@ -773,5 +773,56 @@ fn resumed_with_its_history_for_apps() {
             .iter()
             .any(|(_, i)| matches!(i, Item::User { text, .. } if text == "an old message"));
         user && says(shown, "an old reply")
+    });
+}
+
+#[test]
+fn written_to_and_answered_from_an_app() {
+    use artty_core::conversation::{Input, Item, State};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    app.until(&pane, |shown| matches!(shown.state, Some(State::Idle { .. })));
+
+    // A message, as typed in the app.
+    app.client.conversation_input(id, Input::Send { text: "from the app".into() }).unwrap();
+    app.until(&pane, |shown| says(shown, "echo: from the app"));
+    // As any turn: in its thread too.
+    wait_for("its thread", || {
+        thread(&scratch, &pane).iter().any(|(k, v)| k == "Reply" && v["text"] == "echo: from the app")
+    });
+
+    // A permission request, answered in the app with one of its options.
+    let file = scratch.dir.join("notes.txt");
+    let text = format!("edit {}", file.display());
+    app.client.conversation_input(id, Input::Send { text }).unwrap();
+    let mut request = None;
+    app.until(&pane, |shown| {
+        request = shown.items.iter().find_map(|(_, i)| match i {
+            Item::Permission { request, options, decided: None, .. } => {
+                options.iter().any(|o| o.kind == "allow_once").then_some(*request)
+            },
+            _ => None,
+        });
+        request.is_some()
+    });
+    let choice = "allow".to_owned();
+    app.client.conversation_input(id, Input::Decide { request: request.unwrap(), choice }).unwrap();
+    app.until(&pane, |shown| says(shown, "edited"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited\n");
+    // Answered here, its card in artty goes.
+    wait_for("no request waiting in artty", || {
+        !stdout(&scratch.artty(&["approvals", "--json"])).contains("\"pending\"")
+    });
+
+    // A turn stopped from the app.
+    app.client.conversation_input(id, Input::Send { text: "slow".into() }).unwrap();
+    app.until(&pane, |shown| matches!(shown.state, Some(State::Running)));
+    app.client.conversation_input(id, Input::Cancel { item: None }).unwrap();
+    app.until(&pane, |shown| {
+        matches!(&shown.state, Some(State::Idle { stop: Some(stop) }) if stop == "interrupted")
     });
 }
