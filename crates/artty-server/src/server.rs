@@ -505,6 +505,9 @@ pub(crate) struct Server {
     /// Each conversation pane's latest changes, numbered, for apps coming
     /// back from a lost connection (`extension::CONVERSATIONS_RESUME`).
     conversation_log: HashMap<PaneId, ConversationLog>,
+    /// The keys of the messages apps sent each conversation lately (its last
+    /// `RECEIVED_KEPT`), so one sent again isn't sent twice.
+    received_keys: HashMap<PaneId, VecDeque<String>>,
     /// Apps sent conversations (`extension::CONVERSATIONS`).
     watching: HashSet<ClientId>,
     /// Conversation panes' handles (see `conversations`), to hand them over.
@@ -836,6 +839,7 @@ impl Server {
                 .map_or(0, |d| d.as_nanos() as u64)
                 ^ (u64::from(std::process::id()) << 32),
             conversation_log: HashMap::new(),
+            received_keys: HashMap::new(),
             watching: HashSet::new(),
             conversations: HashMap::new(),
             handed_conversations: HashMap::new(),
@@ -1465,6 +1469,7 @@ impl Server {
         if ended {
             self.shown.remove(&pane);
             self.conversation_log.remove(&pane);
+            self.received_keys.remove(&pane);
         }
         // (Sent with the next updates: see `push_updates`.)
         for client in &self.watching {
@@ -2914,10 +2919,14 @@ impl Server {
                                     if !self.conversations.contains_key(&pane) {
                                         return;
                                     }
-                                    let had = self
-                                        .shown
-                                        .get(&pane)
-                                        .is_some_and(|shown| shown.received.contains(&key));
+                                    let keys = self.received_keys.entry(pane).or_default();
+                                    let had = keys.contains(&key);
+                                    if !had {
+                                        keys.push_back(key.clone());
+                                        if keys.len() > artty_core::conversation::RECEIVED_KEPT {
+                                            keys.pop_front();
+                                        }
+                                    }
                                     self.conversation_changed(pane, vec![Change::Received(key)]);
                                     if had {
                                         return;

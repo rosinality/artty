@@ -436,7 +436,8 @@ pub enum Input {
 /// How much of a terminal's output a conversation keeps (its last bytes).
 pub const OUTPUT_KEPT: usize = 64 << 10;
 
-/// How many message keys a conversation keeps (see [`Shown::received`]).
+/// How many message keys a server keeps per conversation, so one sent
+/// again ([`Input::SendKeyed`]) isn't sent twice.
 pub const RECEIVED_KEPT: usize = 64;
 
 /// How much of a terminal's output goes to an app at once (its last bytes):
@@ -596,10 +597,6 @@ pub struct Shown {
     /// Messages waiting for the turn's end.
     #[serde(default)]
     pub queued: Vec<Queued>,
-    /// The keys of the messages apps sent lately (the last
-    /// [`RECEIVED_KEPT`]), so one sent again isn't sent twice.
-    #[serde(default)]
-    pub received: Vec<String>,
     #[serde(default)]
     pub usage: Usage,
     /// Its work apart from the turn, if the agent says.
@@ -704,14 +701,8 @@ impl Shown {
             Change::Options(options) => self.options = options.clone(),
             Change::Commands(commands) => self.commands = commands.clone(),
             Change::Queue(queued) => self.queued = queued.clone(),
-            Change::Received(key) => {
-                if !self.received.contains(key) {
-                    self.received.push(key.clone());
-                    if self.received.len() > RECEIVED_KEPT {
-                        self.received.remove(0);
-                    }
-                }
-            },
+            // (For the app that sent it: nothing shown.)
+            Change::Received(_) => {},
             Change::Usage(usage) => self.usage = usage.clone(),
             Change::Background(background) => self.background = background.clone(),
             Change::Account(account) => self.account = account.clone(),
@@ -748,7 +739,6 @@ impl Shown {
         if !self.queued.is_empty() {
             changes.push(Change::Queue(self.queued.clone()));
         }
-        changes.extend(self.received.iter().cloned().map(Change::Received));
         if self.usage != Usage::default() {
             changes.push(Change::Usage(self.usage.clone()));
         }
@@ -916,23 +906,6 @@ mod tests {
             Change::State(State::Idle { stop: None }),
         ]);
         assert_eq!((merged, waiting), (one_by_one, 2));
-    }
-
-    #[test]
-    fn keys_had_are_kept_and_told_again() {
-        let mut shown = Shown::default();
-        for n in 0..RECEIVED_KEPT + 5 {
-            shown.apply(&Change::Received(format!("k{n}")));
-        }
-        shown.apply(&Change::Received("k70".into()));
-        assert_eq!(shown.received.len(), RECEIVED_KEPT);
-        assert_eq!(shown.received.first().map(String::as_str), Some("k6"));
-        // Whole again (an app back after its server's restart): still had.
-        let mut again = Shown::default();
-        for change in shown.replay() {
-            again.apply(&change);
-        }
-        assert_eq!(again.received, shown.received);
     }
 
     #[test]

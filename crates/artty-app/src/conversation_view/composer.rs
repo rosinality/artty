@@ -533,7 +533,16 @@ impl WindowView {
         shown: &Shown,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
-        let sending = cx.global::<Shared>().sending.get(&pane).cloned().unwrap_or_default();
+        // (Shown once it's waited: on a near server, it's had at once.)
+        let sending: Vec<crate::app_state::Sending> = cx
+            .global::<Shared>()
+            .sending
+            .get(&pane)
+            .into_iter()
+            .flatten()
+            .filter(|s| s.at.elapsed() >= crate::app_state::SENDING_SHOWN_AFTER)
+            .cloned()
+            .collect();
         if shown.queued.is_empty() && sending.is_empty() {
             return None;
         }

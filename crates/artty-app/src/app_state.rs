@@ -315,6 +315,10 @@ pub struct Shared {
     pub terminal_shown: std::collections::HashSet<PaneId>,
     /// Each server as last told which panes' screens aren't needed.
     unneeded_told: HashMap<ServerId, Vec<u64>>,
+    /// Servers that resume conversations (`extension::CONVERSATIONS_RESUME`),
+    /// as their last connection said: kept while one's lost, so a message
+    /// sent meanwhile is kept to be sent again.
+    pub resumes: std::collections::HashSet<ServerId>,
     /// Typing shown before its echo comes back, per pane (see `echo`).
     pub echoes: HashMap<PaneId, crate::echo::Echo>,
     /// Views by the server windows they show (a view shows one window of
@@ -443,6 +447,7 @@ pub fn init(spec: PaneSpec, cx: &mut App) {
         sending: HashMap::new(),
         terminal_shown: Default::default(),
         unneeded_told: HashMap::new(),
+        resumes: Default::default(),
         panes: HashMap::new(),
         statuses: HashMap::new(),
         queues: HashMap::new(),
@@ -887,6 +892,11 @@ fn handle(server: ServerId, message: ServerMessage, cx: &mut App) {
             // Its conversations, whole, then as they change (a new
             // connection: asked again); or, kept from the last connection,
             // what was missed of them.
+            if resumes {
+                cx.global_mut::<Shared>().resumes.insert(server);
+            } else {
+                cx.global_mut::<Shared>().resumes.remove(&server);
+            }
             if conversations && resumes {
                 let shared = cx.global_mut::<Shared>();
                 let since = shared
@@ -1113,7 +1123,12 @@ pub struct Sending {
     pub key: String,
     pub text: String,
     pub files: Vec<String>,
+    /// When it was sent: shown as being sent only once it's waited
+    /// [`SENDING_SHOWN_AFTER`] (on a near server, it's had at once).
+    pub at: Instant,
 }
+
+pub const SENDING_SHOWN_AFTER: Duration = Duration::from_millis(300);
 
 impl Sending {
     fn input(&self) -> artty_core::conversation::Input {
@@ -1190,9 +1205,7 @@ pub fn conversation_input(pane: PaneId, input: artty_core::conversation::Input, 
     let server = ids::server_of(pane);
     // A message, to a server that can say it has it: kept till it does
     // (sent again if the connection's lost first).
-    let keyed = cx.global::<Shared>().kinds.get(&server).is_some_and(|(kinds, _)| {
-        kinds.iter().any(|k| k == artty_core::protocol::extension::CONVERSATIONS_RESUME)
-    });
+    let keyed = cx.global::<Shared>().resumes.contains(&server);
     let input = match input {
         artty_core::conversation::Input::Send { text, files } if keyed => {
             static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1200,10 +1213,15 @@ pub fn conversation_input(pane: PaneId, input: artty_core::conversation::Input, 
             let stamp =
                 SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
             let key = format!("{:x}-{}-{n}", stamp.as_nanos(), std::process::id());
-            let sending = Sending { key, text, files };
+            let sending = Sending { key, text, files, at: Instant::now() };
             let input = sending.input();
             cx.global_mut::<Shared>().sending.entry(pane).or_default().push(sending);
-            cx.refresh_windows();
+            // (Shown once it's waited, if it has.)
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(SENDING_SHOWN_AFTER).await;
+                let _ = cx.update(|cx| cx.refresh_windows());
+            })
+            .detach();
             input
         },
         input => input,
@@ -1512,7 +1530,7 @@ fn sync_servers(cx: &mut App) {
                 .push(Connection::new(config.name.clone(), Some(config.clone())));
             connect_remote(server, cx);
         } else if cx.global::<Shared>().connections[index + 1].remote.as_ref() != Some(config) {
-            drop_remote(server, cx);
+            drop_remote(server, false, cx);
             let connection = &mut cx.global_mut::<Shared>().connections[index + 1];
             connection.name = config.name.clone();
             connection.remote = Some(config.clone());
@@ -1522,7 +1540,7 @@ fn sync_servers(cx: &mut App) {
     }
     for index in configured.len() + 1..count {
         if cx.global::<Shared>().connections[index].remote.is_some() {
-            drop_remote(index as ServerId, cx);
+            drop_remote(index as ServerId, false, cx);
             let connection = &mut cx.global_mut::<Shared>().connections[index];
             connection.remote = None;
             connection.status = Status::Off("removed from the settings".to_owned());
@@ -2120,7 +2138,7 @@ pub fn disconnect_remote(server: ServerId, cx: &mut App) {
         unsafe { libc::kill(*pid, libc::SIGTERM) };
     }
     crate::login_sheet::dismiss(server, cx);
-    drop_remote(server, cx);
+    drop_remote(server, false, cx);
     if let Some(connection) = cx.global_mut::<Shared>().connections.get_mut(server as usize) {
         connection.status = Status::Off("disconnected · click to connect".to_owned());
     }
@@ -2298,8 +2316,10 @@ fn retry_later(server: ServerId, error: String, cx: &mut App) {
 }
 
 /// Take a configured server's windows out of every view and forget what
-/// it showed.
-fn drop_remote(server: ServerId, cx: &mut App) {
+/// it showed; but its conversations (with where they are and the messages
+/// it hasn't said it has) if `resuming`: its connection lost, to be made
+/// again, which resumes them.
+fn drop_remote(server: ServerId, resuming: bool, cx: &mut App) {
     crate::forward::stop_all(server, cx);
     if let Some(connection) = cx.global_mut::<Shared>().connections.get_mut(server as usize) {
         connection.close();
@@ -2315,10 +2335,14 @@ fn drop_remote(server: ServerId, cx: &mut App) {
     let shared = cx.global_mut::<Shared>();
     shared.windows.retain(|&window, _| ids::server_of(window) != server);
     shared.screens.retain(|&pane, _| ids::server_of(pane) != server);
-    shared.conversations.retain(|&pane, _| ids::server_of(pane) != server);
-    shared.touched.retain(|&pane, _| ids::server_of(pane) != server);
-    shared.conversation_at.retain(|&pane, _| ids::server_of(pane) != server);
-    shared.sending.retain(|&pane, _| ids::server_of(pane) != server);
+    if !resuming {
+        shared.conversations.retain(|&pane, _| ids::server_of(pane) != server);
+        shared.touched.retain(|&pane, _| ids::server_of(pane) != server);
+        shared.conversation_at.retain(|&pane, _| ids::server_of(pane) != server);
+        shared.sending.retain(|&pane, _| ids::server_of(pane) != server);
+        shared.resumes.remove(&server);
+    }
+    shared.unneeded_told.remove(&server);
     shared.panes.retain(|&pane, _| ids::server_of(pane) != server);
     shared.kinds.remove(&server);
     shared.images.retain(|&image, _| ids::server_of(image) != server);
@@ -2329,7 +2353,7 @@ fn drop_remote(server: ServerId, cx: &mut App) {
 /// sessions); views keep their place for it meanwhile.
 fn remote_lost(server: ServerId, cx: &mut App) {
     let stopped = cx.global::<Shared>().connections.get(server as usize).is_some_and(|c| c.stopped);
-    drop_remote(server, cx);
+    drop_remote(server, !stopped, cx);
     if stopped {
         cx.global_mut::<Shared>().connections[server as usize].status =
             Status::Off("its sessions ended".to_owned());

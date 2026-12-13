@@ -1467,12 +1467,25 @@ fn a_message_sent_again_is_sent_once() {
     let (scratch, pane) = started();
     let mut app = Watching::new(&scratch);
     let id: u64 = pane.parse().unwrap();
+    // (Another app, to see the server say it has it.)
+    let (other, other_events) = numbered(&scratch);
+    other.watch_conversations_since(Vec::new()).unwrap();
     // Sent, and sent again (as after a lost connection, not knowing).
     let keyed = || Input::SendKeyed { key: "k1".into(), text: "once".into(), files: Vec::new() };
     app.client.conversation_input(id, keyed()).unwrap();
     app.client.conversation_input(id, keyed()).unwrap();
     // Said to be had; answered once.
-    app.until(&pane, |shown| says(shown, "echo: once") && shown.received.contains(&"k1".into()));
+    app.until(&pane, |shown| says(shown, "echo: once"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "never said to be had");
+        if let Ok(artty_client::Event::ConversationAt(numbered)) = other_events.recv_timeout(left)
+            && numbered.changed.changes.contains(&artty_core::conversation::Change::Received("k1".into()))
+        {
+            break;
+        }
+    }
     let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "after"]);
     assert_eq!(stdout(&out), "echo: after", "{}", stderr(&out));
     app.until(&pane, |shown| says(shown, "echo: after"));

@@ -624,17 +624,19 @@ wants to. Adapters set in the config add to the built-in ones.
 Measured with an app (`artty-client`'s example `convbench`) behind a link
 shaper, the server remote (the task's runs are in the shared notes,
 `tasks/artty/conversation-slow-link`). At 300 ms round trip and
-256 kbit/s, with a window attached as the app has:
+256 kbit/s; before, without a window attached; now, with one (as the app
+has), the median of three runs (and their range):
 
 | | before | now |
 |---|---|---|
-| your message, behind a 20,000-line output flood | 3.9 s | 0.5 s |
-| that flood seen ended (bytes on the link) | 4.2 s (124 KB) | 0.8 s (17 KB) |
-| reconnecting (a long conversation, four panes) | 1.1 s (14.8 KB) | 0.4 s (120 B) |
-| a streamed reply's bytes | 11.1 KB | 7.5 KB |
+| your message, behind a 20,000-line output flood | 3.9 s | 0.67 s (0.53–1.05) |
+| that flood seen ended (bytes on the link) | 4.2 s (124 KB) | 1.0 s (21 KB) |
+| reconnecting (a long conversation, four panes) | 1.1 s (14.8 KB) | 0.38 s (120 B) |
+| a streamed reply's bytes | 4.9 KB (11.1 KB with a window) | 7.3 KB |
 
 Your message echoing, and a reply's first words, stay at about a round
-trip.
+trip. A reply costs more than before without a window (numbered changes,
+and a `Sync` per batch), less than before with one (no screens).
 
 - **Paced.** Conversations' changes go with an app's screen updates, in
   their window of what may be on the link before the app acknowledges it
@@ -654,13 +656,17 @@ trip.
   sent it.
 - **Messages kept till had.** A message from the box is sent with a key
   (`SendKeyed`) and shown as being sent ("Sent when connected" while
-  there's no connection) till the server says it has it (`Received`); one
-  not said to be had is sent again on the next connection, and the server
-  sends a key it already had only once (it keeps the last 64).
+  there's no connection; only once it's waited 300 ms, so a near server's
+  doesn't flash) till the server says it has it (`Received`); one not said
+  to be had is sent again on the next connection (a lost connection keeps
+  the server's conversations here, to resume), and the server runs a key
+  it already had only once (it keeps each conversation's last 64).
 
-Open: the window counts uncompressed bytes; with numbering on, the first
-message behind a flood waited 1.0 s, not 0.6 (unexplained); no comparison
-with a terminal agent over the same link yet.
+Open: the window counts uncompressed bytes; the first message behind a
+flood varies (0.5–1.05 s; about 0.6 s with numbering off, unexplained);
+a reply's chunks aren't joined while nothing waits; no comparison with a
+terminal agent over the same link yet. The app's resuming and resending
+are tested through the client library, not through the app itself.
 
 Not done (listed): `session/list` (artty lists past conversations from
 their transcripts), `session/delete`, `session/options`, `session/status`, `providers`,
