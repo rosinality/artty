@@ -224,6 +224,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "artty-code"
+version = "0.1.0"
+dependencies = [
+ "artty-core",
+ "gpui",
+]
+
+[[package]]
 name = "artty-core"
 version = "0.1.0"
 dependencies = [

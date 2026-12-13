@@ -1,0 +1,14 @@
+[package]
+name = "artty-code"
+version = "0.1.0"
+description = "Agents' conversations as a GUI, over the artty server: see docs/artty-code.md"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+artty-core = { path = "../artty-core" }
+
+# The app is macOS only, as artty's is.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }

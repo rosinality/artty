@@ -7,6 +7,7 @@
 mod config;
 pub mod config_file;
 pub mod control;
+pub mod conversation;
 pub mod feed;
 mod frame;
 pub mod guide;
