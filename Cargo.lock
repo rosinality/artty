@@ -199,6 +199,7 @@ name = "artty-acp"
 version = "0.1.0"
 dependencies = [
  "artty-core",
+ "base64",
  "libc",
  "serde",
  "serde_json",

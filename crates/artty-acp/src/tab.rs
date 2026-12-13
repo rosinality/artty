@@ -646,7 +646,9 @@ impl Tab<'_> {
                 self.show_reply(false);
             },
             E::Doing(doing) => self.status(AgentState::Working, Some(doing), None),
-            E::Tool { .. } => {},
+            // (Their content is for the conversation view: ⇧⌘V.)
+            E::Tool { .. } | E::ToolChunk { .. } | E::Terminal { .. } | E::TerminalChunk { .. } => {
+            },
             E::Message { text, new_message, .. } => {
                 // (One said again whole can't be drawn again: what it said
                 // first stays on the screen.)
@@ -881,7 +883,13 @@ impl Tab<'_> {
                     self.conversation.prompt(text);
                 }
             },
-            I::Cancel { .. } => {
+            // One tool call (or its terminal) alone.
+            I::Cancel { item: Some(item) } => match self.told.cancel_target(&item) {
+                Some((true, tool)) => self.conversation.cancel_tool(&tool),
+                Some((false, terminal)) => self.conversation.cancel_terminal(&terminal),
+                None => {},
+            },
+            I::Cancel { item: None } => {
                 if matches!(self.conversation.phase(), Phase::Working(_)) {
                     self.conversation.cancel();
                 }
@@ -1075,6 +1083,27 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// A tool call, as told.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolTold {
+    title: String,
+    kind: Option<String>,
+    status: ToolStatus,
+    input: Option<String>,
+    content: Vec<artty_core::conversation::ToolContent>,
+    cancel: bool,
+}
+
+/// A terminal of the agent's, as told.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TerminalTold {
+    /// The tool call that shows it.
+    tool: Option<String>,
+    output: String,
+    exit: Option<String>,
+    cancel: bool,
+}
+
 /// What's been told of the conversation as data: its items, by the agent's
 /// ids where it has them (else numbered), and which are under way (the
 /// reply being written, the permission requests waiting). Carried across a
@@ -1101,7 +1130,11 @@ pub struct Told {
     /// Tool calls told of: title, kind, status (what an update leaves out
     /// stays as it was).
     #[serde(default)]
-    tools: HashMap<String, (String, Option<String>, ToolStatus)>,
+    tools: HashMap<String, ToolTold>,
+    /// The agent's terminals, by id: what of them is told (a terminal may be
+    /// told of before the tool call that shows it).
+    #[serde(default)]
+    terminals: HashMap<String, TerminalTold>,
 }
 
 impl Told {
@@ -1178,35 +1211,120 @@ impl Told {
                 }
             },
             E::Doing(_) | E::ToolDone { .. } => Vec::new(),
-            E::Tool { id, title, kind, status } => {
-                let told = self.tools.entry(id.clone()).or_insert((
-                    String::new(),
-                    None,
-                    ToolStatus::Pending,
-                ));
+            E::Tool { id, title, kind, status, input, content, cancel } => {
+                use artty_core::conversation::ToolContent;
+                let told = self.tools.entry(id.clone()).or_insert(ToolTold {
+                    title: String::new(),
+                    kind: None,
+                    status: ToolStatus::Pending,
+                    input: None,
+                    content: Vec::new(),
+                    cancel: false,
+                });
                 if !title.is_empty() {
-                    told.0 = title.clone();
+                    told.title = title.clone();
                 }
                 if kind.is_some() {
-                    told.1 = kind.clone();
+                    told.kind = kind.clone();
                 }
-                told.2 = match status.as_deref() {
+                if input.is_some() {
+                    told.input = input.clone();
+                }
+                if let Some(cancel) = cancel {
+                    told.cancel = *cancel;
+                }
+                told.status = match status.as_deref() {
                     Some("pending") => ToolStatus::Pending,
                     Some("in_progress") => ToolStatus::Running,
                     Some("completed") => ToolStatus::Done,
                     Some("failed") => ToolStatus::Failed,
                     Some("cancelled") => ToolStatus::Cancelled,
                     Some("paused") => ToolStatus::Paused,
-                    _ => told.2,
+                    _ => told.status,
                 };
-                let tool = Item::Tool {
-                    title: told.0.clone(),
-                    kind: told.1.clone(),
-                    status: told.2,
-                    content: Vec::new(),
-                    child: None,
+                if let Some(content) = content {
+                    told.content = Vec::new();
+                    for piece in content {
+                        let content = match piece {
+                            crate::Piece::Text(text) => ToolContent::Text(text.clone()),
+                            crate::Piece::Patch { path, patch } => {
+                                ToolContent::Patch { path: path.clone(), patch: patch.clone() }
+                            },
+                            crate::Piece::Terminal(terminal) => {
+                                let shown = self.terminals.entry(terminal.clone()).or_default();
+                                shown.tool = Some(id.clone());
+                                ToolContent::Output {
+                                    exit: shown.exit.clone(),
+                                    terminal: terminal.clone(),
+                                    text: shown.output.clone(),
+                                }
+                            },
+                        };
+                        told.content.push(content);
+                    }
+                }
+                vec![self.tool_item(id)]
+            },
+            E::ToolChunk { id, piece } => {
+                use artty_core::conversation::ToolContent;
+                let content = match piece {
+                    crate::Piece::Text(text) => ToolContent::Text(text.clone()),
+                    crate::Piece::Patch { path, patch } => {
+                        ToolContent::Patch { path: path.clone(), patch: patch.clone() }
+                    },
+                    crate::Piece::Terminal(terminal) => {
+                        let shown = self.terminals.entry(terminal.clone()).or_default();
+                        shown.tool = Some(id.clone());
+                        ToolContent::Output {
+                            exit: shown.exit.clone(),
+                            terminal: terminal.clone(),
+                            text: shown.output.clone(),
+                        }
+                    },
                 };
-                vec![self.item(format!("t:{id}"), tool)]
+                let Some(told) = self.tools.get_mut(id) else { return Vec::new() };
+                told.content.push(content);
+                vec![self.tool_item(id)]
+            },
+            E::Terminal { id, output, cancel, exit, .. } => {
+                let shown = self.terminals.entry(id.clone()).or_default();
+                if let Some(output) = output {
+                    shown.output = kept(output.clone());
+                }
+                if exit.is_some() {
+                    shown.exit = exit.clone();
+                }
+                let cancel_changed = cancel.is_some_and(|c| c != shown.cancel);
+                if let Some(cancel) = cancel {
+                    shown.cancel = *cancel;
+                }
+                let Some(tool) = shown.tool.clone() else { return Vec::new() };
+                let mut changes = Vec::new();
+                if output.is_some() || exit.is_some() {
+                    changes.push(Change::Output {
+                        id: format!("t:{tool}"),
+                        terminal: id.clone(),
+                        text: output.clone().unwrap_or_default(),
+                        whole: output.is_some(),
+                        exit: exit.clone(),
+                    });
+                }
+                if cancel_changed {
+                    changes.push(self.tool_item(&tool));
+                }
+                changes
+            },
+            E::TerminalChunk { id, text } => {
+                let shown = self.terminals.entry(id.clone()).or_default();
+                shown.output = kept(format!("{}{text}", shown.output));
+                let Some(tool) = shown.tool.clone() else { return Vec::new() };
+                vec![Change::Output {
+                    id: format!("t:{tool}"),
+                    terminal: id.clone(),
+                    text: text.clone(),
+                    whole: false,
+                    exit: None,
+                }]
             },
             E::Plan { id, entries } => {
                 let entries = entries
@@ -1225,6 +1343,8 @@ impl Told {
                     status: ToolStatus::Running,
                     content: Vec::new(),
                     child: Some(session.clone()),
+                    input: None,
+                    cancel: false,
                 };
                 vec![self.item(format!("s:{session}"), tool)]
             },
@@ -1293,6 +1413,59 @@ impl Told {
         }
     }
 
+    /// Tool call `id` as an item, what's told of it (and of its terminals)
+    /// so far.
+    fn tool_item(&mut self, id: &str) -> Change {
+        let told = self.tools.get(id).cloned();
+        let Some(told) = told else { return Change::Replayed };
+        let running =
+            matches!(told.status, ToolStatus::Pending | ToolStatus::Running | ToolStatus::Paused);
+        let terminal_cancel = self
+            .terminals
+            .values()
+            .any(|t| t.tool.as_deref() == Some(id) && t.cancel && t.exit.is_none());
+        // (Its terminals' output as it is now, not as when it was first told.)
+        let content = told
+            .content
+            .into_iter()
+            .map(|content| match content {
+                artty_core::conversation::ToolContent::Output { terminal, .. } => {
+                    let shown = self.terminals.get(&terminal).cloned().unwrap_or_default();
+                    artty_core::conversation::ToolContent::Output {
+                        exit: shown.exit,
+                        terminal,
+                        text: shown.output,
+                    }
+                },
+                content => content,
+            })
+            .collect();
+        let tool = Item::Tool {
+            title: told.title,
+            kind: told.kind,
+            status: told.status,
+            content,
+            child: None,
+            input: told.input,
+            cancel: running && (told.cancel || terminal_cancel),
+        };
+        self.item(format!("t:{id}"), tool)
+    }
+
+    /// What stopping tool call item `item` alone stops: the tool call (true)
+    /// or its terminal (false), by id.
+    pub fn cancel_target(&self, item: &str) -> Option<(bool, String)> {
+        let id = item.strip_prefix("t:")?;
+        let told = self.tools.get(id)?;
+        if told.cancel {
+            return Some((true, id.to_owned()));
+        }
+        self.terminals
+            .iter()
+            .find(|(_, t)| t.tool.as_deref() == Some(id) && t.cancel && t.exit.is_none())
+            .map(|(terminal, _)| (false, terminal.clone()))
+    }
+
     /// The permission request `id` (none: every one waiting) decided.
     fn permission_decided(&mut self, id: Option<&Value>, decided: &str) -> Vec<Change> {
         let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.permissions)
@@ -1314,6 +1487,20 @@ impl Told {
     }
 }
 
+/// A terminal's output as it's kept: its last part (see
+/// `conversation::OUTPUT_KEPT`).
+fn kept(mut output: String) -> String {
+    let most = artty_core::conversation::OUTPUT_KEPT;
+    if output.len() > most {
+        let mut cut = output.len() - most;
+        while !output.is_char_boundary(cut) {
+            cut += 1;
+        }
+        output.drain(..cut);
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1329,12 +1516,18 @@ mod tests {
             title: "Read a.rs".into(),
             kind: Some("read".into()),
             status: Some("pending".into()),
+            input: Some("a.rs".into()),
+            content: None,
+            cancel: None,
         });
         let changes = told.changes(&Event::Tool {
             id: "t1".into(),
             title: String::new(),
             kind: None,
             status: Some("completed".into()),
+            input: None,
+            content: None,
+            cancel: None,
         });
         let tool = Item::Tool {
             title: "Read a.rs".into(),
@@ -1342,8 +1535,80 @@ mod tests {
             status: ToolStatus::Done,
             content: Vec::new(),
             child: None,
+            input: Some("a.rs".into()),
+            cancel: false,
         };
         assert_eq!(changes, [Change::Item { id: "t:t1".into(), item: tool }]);
+    }
+
+    /// A terminal's output goes to the tool call that shows it, though it's
+    /// told of first; Stop stops it while it runs.
+    #[test]
+    fn a_terminal_in_its_tool_call() {
+        use artty_core::conversation::ToolContent;
+        let mut told = Told::default();
+        told.changes(&Event::TerminalChunk { id: "term".into(), text: "early ".into() });
+        let changes = told.changes(&Event::Tool {
+            id: "t1".into(),
+            title: "make".into(),
+            kind: Some("execute".into()),
+            status: Some("in_progress".into()),
+            input: Some("make".into()),
+            content: Some(vec![crate::Piece::Terminal("term".into())]),
+            cancel: None,
+        });
+        let Change::Item { item: Item::Tool { content, cancel: false, .. }, .. } = &changes[0]
+        else {
+            panic!("{changes:?}")
+        };
+        assert_eq!(
+            content,
+            &[ToolContent::Output { exit: None, terminal: "term".into(), text: "early ".into() }]
+        );
+        let changes =
+            told.changes(&Event::TerminalChunk { id: "term".into(), text: "late".into() });
+        assert_eq!(
+            changes,
+            [Change::Output {
+                id: "t:t1".into(),
+                terminal: "term".into(),
+                text: "late".into(),
+                whole: false,
+                exit: None,
+            }]
+        );
+        // Stoppable: its terminal is.
+        let changes = told.changes(&Event::Terminal {
+            id: "term".into(),
+            command: None,
+            output: None,
+            cancel: Some(true),
+            exit: None,
+        });
+        assert!(matches!(
+            &changes[..],
+            [Change::Item { item: Item::Tool { cancel: true, .. }, .. }]
+        ));
+        assert_eq!(told.cancel_target("t:t1"), Some((false, "term".into())));
+        // Told again (done), it keeps what its terminal showed.
+        let changes = told.changes(&Event::Tool {
+            id: "t1".into(),
+            title: String::new(),
+            kind: None,
+            status: Some("completed".into()),
+            input: None,
+            content: None,
+            cancel: None,
+        });
+        let Change::Item { item: Item::Tool { content, .. }, .. } = &changes[0] else { panic!() };
+        assert_eq!(
+            content,
+            &[ToolContent::Output {
+                exit: None,
+                terminal: "term".into(),
+                text: "early late".into()
+            }]
+        );
     }
 
     /// Chunks of the agent's messages go to their message, by its id, though

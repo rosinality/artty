@@ -46,6 +46,15 @@ pub enum Change {
     },
     /// The conversation's title, as the agent named it.
     Title(String),
+    /// A terminal's output, in tool call `id`: added to what it showed, or in
+    /// place of it (`whole`); and its exit, once it has.
+    Output {
+        id: String,
+        terminal: String,
+        text: String,
+        whole: bool,
+        exit: Option<String>,
+    },
     /// The agent's settings for this conversation, as it offers them
     /// (model, mode, effort, …): shown as offered, never invented.
     Options(Vec<ConfigOption>),
@@ -93,6 +102,11 @@ pub enum Item {
         content: Vec<ToolContent>,
         /// The subagent's conversation this call started, if it did.
         child: Option<String>,
+        /// What it was given, in short (its command, its file, …).
+        input: Option<String>,
+        /// It (or its terminal) can be stopped alone (`Input::Cancel` with
+        /// its id).
+        cancel: bool,
     },
     Plan {
         entries: Vec<PlanEntry>,
@@ -139,8 +153,10 @@ pub enum ToolContent {
         path: String,
         patch: String,
     },
-    /// A command's output, as the agent's terminal showed it.
+    /// A command's output, as the agent's terminal showed it (its last
+    /// [`OUTPUT_KEPT`] bytes), and how it exited, once it has.
     Output {
+        exit: Option<String>,
         terminal: String,
         text: String,
     },
@@ -234,6 +250,9 @@ pub enum Input {
     HandOff,
 }
 
+/// How much of a terminal's output a conversation keeps (its last bytes).
+pub const OUTPUT_KEPT: usize = 64 << 10;
+
 /// A conversation as it stands: what the server keeps of a pane's, and what
 /// an app that asks for it is sent whole ([`Shown::replay`]), then its
 /// changes as they come.
@@ -270,6 +289,45 @@ impl Shown {
                 }
             },
             Change::Title(title) => self.title = Some(title.clone()),
+            Change::Output { id, terminal, text, whole, exit } => {
+                let Some((_, Item::Tool { content, .. })) = self.items.iter_mut().find(|(i, _)| i == id)
+                else {
+                    return;
+                };
+                let output = content.iter_mut().find_map(|c| match c {
+                    ToolContent::Output { terminal: t, text, exit } if t == terminal => Some((text, exit)),
+                    _ => None,
+                });
+                let (shown, ended) = match output {
+                    Some(output) => output,
+                    None => {
+                        content.push(ToolContent::Output {
+                            exit: None,
+                            terminal: terminal.clone(),
+                            text: String::new(),
+                        });
+                        let Some(ToolContent::Output { text, exit, .. }) = content.last_mut() else {
+                            return;
+                        };
+                        (text, exit)
+                    },
+                };
+                if *whole {
+                    shown.clear();
+                }
+                shown.push_str(text);
+                // (Its last part: what a long build leaves in view.)
+                if shown.len() > OUTPUT_KEPT {
+                    let mut cut = shown.len() - OUTPUT_KEPT;
+                    while !shown.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    shown.drain(..cut);
+                }
+                if exit.is_some() {
+                    *ended = exit.clone();
+                }
+            },
             Change::Options(_) | Change::Replayed | Change::HandedOff(_) | Change::Ended => {},
         }
     }

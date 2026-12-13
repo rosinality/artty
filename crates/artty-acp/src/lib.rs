@@ -19,4 +19,4 @@ pub mod guard;
 pub mod tab;
 
 pub use adapter::Adapter;
-pub use conversation::{Conversation, Event, Phase, Setup};
+pub use conversation::{Conversation, Event, Phase, Piece, Setup};

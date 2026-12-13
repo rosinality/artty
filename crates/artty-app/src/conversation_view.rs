@@ -37,6 +37,9 @@ pub(super) struct Conversations {
     forms: HashMap<(PaneId, u64), Form>,
     /// A question's field being typed in, by pane: its request and field.
     typing_into: HashMap<PaneId, (u64, String)>,
+    /// Tool calls opened or closed by a click (an edit starts open, the
+    /// rest closed), by pane and item.
+    toggled: HashSet<(PaneId, String)>,
     scrolls: HashMap<PaneId, gpui::ScrollHandle>,
     /// How much each showed when last drawn (its items, and its last one's
     /// length): more, and it goes to its end.
@@ -398,29 +401,19 @@ impl WindowView {
             Item::Thought { text } => {
                 div().text_color(ui(0xffffff70)).child(text.clone()).into_any_element()
             },
-            Item::Tool { title, kind, status, .. } => {
-                let (mark, color) = match status {
-                    ToolStatus::Done => ("⏺", 0x9ece6aff),
-                    ToolStatus::Failed => ("✕", 0xf7768eff),
-                    ToolStatus::Cancelled => ("✕", 0xffffff60),
-                    ToolStatus::Running => ("⏺", 0x8fb4ffff),
-                    ToolStatus::Pending | ToolStatus::Paused => ("○", 0xffffff60),
-                };
-                let mark = if kind.as_deref() == Some("subagent") { "↳" } else { mark };
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .text_size(px(12.5))
-                    .child(div().flex_none().text_color(ui(color)).child(mark))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_color(ui(0xffffff90))
-                            .child(title.clone()),
-                    )
-                    .into_any_element()
-            },
+            Item::Tool { title, kind, status, content, input, cancel, .. } => self
+                .tool_view(
+                    pane,
+                    id,
+                    title,
+                    kind.as_deref(),
+                    *status,
+                    content,
+                    input.as_deref(),
+                    *cancel,
+                    cx,
+                )
+                .into_any_element(),
             Item::Permission { request, title, options, decided } => {
                 let (said, color) = match decided.as_deref() {
                     None => ("waits for an answer", 0xe0af68ff),
@@ -501,6 +494,272 @@ impl WindowView {
                 .child(text.clone())
                 .into_any_element(),
         }
+    }
+
+    /// A tool call: a row (its title, what it was given, its edits' size,
+    /// its exit; Stop, if it can be stopped alone) that opens to its content
+    /// (its edits' diffs, its command's output, what it said).
+    #[allow(clippy::too_many_arguments)]
+    fn tool_view(
+        &self,
+        pane: PaneId,
+        id: &str,
+        title: &str,
+        kind: Option<&str>,
+        status: ToolStatus,
+        content: &[artty_core::conversation::ToolContent],
+        input: Option<&str>,
+        cancel: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        use artty_core::conversation::ToolContent;
+        let (mark, color) = match status {
+            ToolStatus::Done => ("⏺", 0x9ece6aff),
+            ToolStatus::Failed => ("✕", 0xf7768eff),
+            ToolStatus::Cancelled => ("✕", 0xffffff60),
+            ToolStatus::Running => ("⏺", 0x8fb4ffff),
+            ToolStatus::Pending | ToolStatus::Paused => ("○", 0xffffff60),
+        };
+        let mark = if kind == Some("subagent") { "↳" } else { mark };
+        let key = (pane, id.to_owned());
+        // (An edit's diff starts open, as Claude Code's own UI shows it.)
+        let edit = content.iter().any(|c| matches!(c, ToolContent::Patch { .. }));
+        let open = edit != self.conversations.toggled.contains(&key);
+        let opens = !content.is_empty() || input.is_some_and(|i| i.len() > 60 || i.contains('\n'));
+        // A file's path in the row: from the home folder (`~`).
+        let short = input.map(short_home);
+        // Its edits' size, its command's exit.
+        let (added, removed) = content.iter().fold((0, 0), |(a, r), c| match c {
+            ToolContent::Patch { patch, .. } => {
+                let (pa, pr) = patch_size(patch);
+                (a + pa, r + pr)
+            },
+            _ => (a, r),
+        });
+        let exit = content.iter().find_map(|c| match c {
+            ToolContent::Output { exit: Some(exit), .. } => Some(exit.clone()),
+            _ => None,
+        });
+        // A command at work: its last line.
+        let last = (status == ToolStatus::Running)
+            .then(|| {
+                content.iter().find_map(|c| match c {
+                    ToolContent::Output { text, .. } => plain_output(text)
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .map(str::to_owned),
+                    _ => None,
+                })
+            })
+            .flatten();
+        let mono = self.metrics.font.family.clone();
+        let row = div()
+            .id(SharedString::from(format!("tool-{pane}-{id}")))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(12.5))
+            .when(opens, |row| row.cursor_pointer().hover(|r| r.bg(ui(0xffffff08))))
+            .rounded(px(4.))
+            .child(div().flex_none().text_color(ui(color)).child(mark))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .gap(px(8.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(gpui::relative(0.6))
+                            .truncate()
+                            .text_color(ui(0xffffffb0))
+                            .child(title.to_owned()),
+                    )
+                    .children(short.filter(|i| i != title).map(|input| {
+                        let line = input.lines().next().unwrap_or_default().to_owned();
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(px(11.5))
+                            .text_color(ui(0xffffff60))
+                            .child(line)
+                    })),
+            )
+            .children((added + removed > 0).then(|| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(4.))
+                    .text_size(px(11.5))
+                    .child(div().text_color(ui(0x9ece6aff)).child(format!("+{added}")))
+                    .child(div().text_color(ui(0xf7768eff)).child(format!("−{removed}")))
+            }))
+            .children(exit.clone().map(|exit| {
+                let ok = exit == "exit 0";
+                div()
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .text_color(ui(if ok { 0xffffff60 } else { 0xf7768eff }))
+                    .child(exit)
+            }))
+            .children(cancel.then(|| {
+                let item = id.to_owned();
+                div()
+                    .id(SharedString::from(format!("tool-stop-{pane}-{id}")))
+                    .flex_none()
+                    .px(px(8.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(ui(0xf7768e99))
+                    .text_size(px(11.5))
+                    .text_color(ui(0xf7768eff))
+                    .cursor_pointer()
+                    .child("Stop")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let input = Input::Cancel { item: Some(item.clone()) };
+                        crate::app_state::conversation_input(pane, input, cx);
+                        cx.stop_propagation();
+                    }))
+            }))
+            .children(opens.then(|| {
+                div().flex_none().text_color(ui(0xffffff50)).child(if open { "⌄" } else { "›" })
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !opens {
+                    return;
+                }
+                if !this.conversations.toggled.remove(&key) {
+                    this.conversations.toggled.insert(key.clone());
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }));
+        let mut view = div().flex().flex_col().gap(px(4.)).child(row);
+        if let Some(last) = last.filter(|_| !open) {
+            view = view.child(
+                div()
+                    .pl(px(20.))
+                    .truncate()
+                    .font_family(mono.clone())
+                    .text_size(px(11.5))
+                    .text_color(ui(0xffffff60))
+                    .child(last),
+            );
+        }
+        if !open {
+            return view;
+        }
+        let block = || {
+            div()
+                .ml(px(20.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(5.))
+                .bg(ui(0x00000033))
+                .font_family(mono.clone())
+                .text_size(px(11.5))
+                .flex()
+                .flex_col()
+        };
+        // (Its file's path: what its diff says already.)
+        let a_path = content
+            .iter()
+            .any(|c| matches!(c, ToolContent::Patch { path, .. } if Some(path.as_str()) == input));
+        if let Some(input) = input.filter(|i| (i.len() > 60 || i.contains('\n')) && !a_path) {
+            view = view.child(block().text_color(ui(0xffffffa0)).child(input.to_owned()));
+        }
+        for piece in content {
+            match piece {
+                ToolContent::Text(text) => {
+                    view = view.child(
+                        div()
+                            .ml(px(20.))
+                            .text_size(px(12.5))
+                            .text_color(ui(0xffffffb0))
+                            .child(text.clone()),
+                    );
+                },
+                ToolContent::Patch { path, patch } => {
+                    const MOST: usize = 400;
+                    // (Git's headers left out: the path is above, once.)
+                    let lines: Vec<&str> = patch
+                        .lines()
+                        .filter(|l| {
+                            !(l.starts_with("diff --git")
+                                || l.starts_with("--- ")
+                                || l.starts_with("+++ ")
+                                || l.starts_with("index "))
+                        })
+                        .collect();
+                    let mut shown =
+                        block().child(div().text_color(ui(0xffffff60)).child(path.clone()));
+                    for line in lines.iter().take(MOST) {
+                        let (ink, back) = if line.starts_with("+++")
+                            || line.starts_with("---")
+                            || line.starts_with("diff ")
+                            || line.starts_with("index ")
+                        {
+                            (0xffffff50, None)
+                        } else if line.starts_with('+') {
+                            (0x9ece6aff, Some(0x9ece6a1a))
+                        } else if line.starts_with('-') {
+                            (0xf7768eff, Some(0xf7768e1a))
+                        } else if line.starts_with("@@") {
+                            (0x7dcfffff, None)
+                        } else {
+                            (0xffffff90, None)
+                        };
+                        let text =
+                            if line.is_empty() { " ".to_owned() } else { (*line).to_owned() };
+                        shown = shown.child(
+                            div()
+                                .text_color(ui(ink))
+                                .when_some(back, |d, b| d.bg(ui(b)))
+                                .child(text),
+                        );
+                    }
+                    if lines.len() > MOST {
+                        shown = shown.child(
+                            div()
+                                .text_color(ui(0xffffff50))
+                                .child(format!("… {} more lines", lines.len() - MOST)),
+                        );
+                    }
+                    view = view.child(shown);
+                },
+                ToolContent::Output { text, exit, .. } => {
+                    const MOST: usize = 200;
+                    let output = plain_output(text);
+                    let lines: Vec<&str> = output.lines().collect();
+                    let from = lines.len().saturating_sub(MOST);
+                    let mut shown = block().text_color(ui(0xffffffc0));
+                    if from > 0 {
+                        shown = shown.child(
+                            div()
+                                .text_color(ui(0xffffff50))
+                                .child(format!("… {from} lines before")),
+                        );
+                    }
+                    for line in &lines[from..] {
+                        shown = shown.child(if line.is_empty() {
+                            " ".to_owned()
+                        } else {
+                            (*line).to_owned()
+                        });
+                    }
+                    if let Some(exit) = exit {
+                        shown = shown
+                            .child(div().text_color(ui(0xffffff60)).child(format!("— {exit}")));
+                    }
+                    view = view.child(shown);
+                },
+            }
+        }
+        view
     }
 
     /// A question of the agent's: its form (or the page it asks to open),
@@ -947,5 +1206,88 @@ fn item_len(item: &Item) -> usize {
     match item {
         Item::Agent { text } | Item::Thought { text } | Item::User { text, .. } => text.len(),
         _ => 0,
+    }
+}
+
+/// A patch's size: lines added, removed (its headers not counted).
+fn patch_size(patch: &str) -> (usize, usize) {
+    patch.lines().fold((0, 0), |(a, r), line| {
+        if line.starts_with("+++") || line.starts_with("---") {
+            (a, r)
+        } else if line.starts_with('+') {
+            (a + 1, r)
+        } else if line.starts_with('-') {
+            (a, r + 1)
+        } else {
+            (a, r)
+        }
+    })
+}
+
+/// A terminal's output as plain text: its escape sequences left out, and
+/// each line as a terminal would end up showing it (what a carriage return
+/// went back over, gone: a progress bar's last state).
+fn plain_output(output: &str) -> String {
+    let mut plain = String::with_capacity(output.len());
+    let mut chars = output.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                // CSI: to its final byte.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                },
+                // OSC: to BEL or ST.
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if c == '\x1b' {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                },
+                _ => {},
+            },
+            c if c.is_control() && c != '\n' && c != '\r' && c != '\t' => {},
+            c => plain.push(c),
+        }
+    }
+    plain
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r').rsplit('\r').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A path as it's shown: from the home folder (`~`) if it's in it.
+fn short_home(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && path.starts_with(&format!("{home}/")) => {
+            format!("~{}", &path[home.len()..])
+        },
+        _ => path.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_as_shown() {
+        let output =
+            "\x1b[1;32mok\x1b[0m line\r\nprogress 10%\rprogress 100%\n\x1b]0;title\x07done\n";
+        assert_eq!(plain_output(output), "ok line\nprogress 100%\ndone\n");
+    }
+
+    #[test]
+    fn a_patchs_size() {
+        assert_eq!(patch_size("--- a\n+++ a\n@@ -1 +1 @@\n-x\n+y\n+z\n"), (2, 1));
     }
 }

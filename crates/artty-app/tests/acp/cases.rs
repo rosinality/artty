@@ -885,3 +885,67 @@ fn a_question_answered_from_an_app() {
         !waiting && matches!(shown.state, Some(State::Idle { .. }))
     });
 }
+
+#[test]
+fn tool_calls_content_for_apps() {
+    use artty_core::conversation::{Input, Item, ToolContent, ToolStatus};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    let tool = |shown: &artty_core::conversation::Shown| {
+        shown.items.iter().rev().find_map(|(item, i)| match i {
+            Item::Tool { input: Some(input), content, status, cancel, .. } if input == "make all" => {
+                Some((item.clone(), content.clone(), *status, *cancel))
+            },
+            _ => None,
+        })
+    };
+
+    // A command: its output, as its terminal showed it, and its exit.
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "run"]);
+    assert_eq!(stdout(&out), "ran", "{}", stderr(&out));
+    app.until(&pane, |shown| {
+        tool(shown).is_some_and(|(_, content, status, _)| {
+            status == ToolStatus::Done
+                && matches!(&content[..], [ToolContent::Output { text, exit: Some(exit), .. }]
+                    if text.contains("building") && text.contains("한글 ok") && exit == "exit 0")
+        })
+    });
+
+    // An edit: its diff.
+    let file = scratch.dir.join("notes.txt");
+    let ask = no_wait(&scratch, &pane, &format!("edit {}", file.display()));
+    let request = permission_waiting(&scratch);
+    scratch.artty(&["approval", "allow", &request]);
+    scratch.artty(&["ask", "--result", &ask, "--timeout", "20"]);
+    app.until(&pane, |shown| {
+        shown.items.iter().any(|(_, i)| {
+            matches!(i, Item::Tool { content, .. }
+                if content.iter().any(|c| matches!(c, ToolContent::Patch { patch, .. } if patch.contains("+edited"))))
+        })
+    });
+
+    // A command stopped alone (its terminal): the turn goes on.
+    let ask = no_wait(&scratch, &pane, "runlong");
+    let mut item = String::new();
+    app.until(&pane, |shown| {
+        let found = tool(shown).filter(|(_, _, status, cancel)| *status == ToolStatus::Running && *cancel);
+        if let Some((found, ..)) = &found {
+            item = found.clone();
+        }
+        found.is_some()
+    });
+    app.client.conversation_input(id, Input::Cancel { item: Some(item) }).unwrap();
+    let out = scratch.artty(&["ask", "--result", &ask, "--timeout", "20"]);
+    assert_eq!(stdout(&out), "ran", "{}", stderr(&out));
+    app.until(&pane, |shown| {
+        tool(shown).is_some_and(|(_, content, status, cancel)| {
+            status == ToolStatus::Failed
+                && !cancel
+                && matches!(&content[..], [ToolContent::Output { exit: Some(exit), .. }] if exit == "SIGTERM")
+        })
+    });
+}

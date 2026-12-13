@@ -120,6 +120,32 @@ pub enum Event {
         title: String,
         kind: Option<String>,
         status: Option<String>,
+        /// What it was given, in short (its command, file, …), once known.
+        input: Option<String>,
+        /// Its content, whole, if this said it.
+        content: Option<Vec<Piece>>,
+        /// Whether it can be stopped alone, if this said.
+        cancel: Option<bool>,
+    },
+    /// A piece added to a tool call's content.
+    ToolChunk {
+        id: String,
+        piece: Piece,
+    },
+    /// A terminal of the agent's (a command's, shown in its tool call):
+    /// what's changed of its command, its output (whole), whether it can be
+    /// stopped, its exit.
+    Terminal {
+        id: String,
+        command: Option<String>,
+        output: Option<String>,
+        cancel: Option<bool>,
+        exit: Option<String>,
+    },
+    /// A terminal's output, added to.
+    TerminalChunk {
+        id: String,
+        text: String,
     },
     /// A tool's use ended: its name and input (as Claude Code names them),
     /// its title.
@@ -192,6 +218,19 @@ pub enum Event {
     Replayed,
 }
 
+/// A piece of a tool call's content.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Piece {
+    Text(String),
+    /// A file's change, as a patch (git's), or what changed if there's none.
+    Patch {
+        path: String,
+        patch: String,
+    },
+    /// The output of the agent's terminal of this id.
+    Terminal(String),
+}
+
 /// What a request to the adapter was, for its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Asked {
@@ -259,6 +298,10 @@ pub struct Conversation {
     /// id `elicitation/complete` names them, the question's.
     #[serde(default)]
     opened: Vec<(String, Value)>,
+    /// Terminals' output split inside a character: its first bytes, till
+    /// the rest comes.
+    #[serde(default)]
+    split: HashMap<String, Vec<u8>>,
     title: Option<String>,
     /// v2: it said it's at work while it was being loaded (resumed mid-turn).
     #[serde(default)]
@@ -289,6 +332,7 @@ impl Conversation {
             permissions: Vec::new(),
             questions: Vec::new(),
             opened: Vec::new(),
+            split: HashMap::new(),
             title: None,
             working_on_load: false,
             replayed: None,
@@ -857,6 +901,22 @@ impl Conversation {
                 self.events.push(Event::Message { id, text: whole, new_message });
             },
             "tool_call" | "tool_call_update" => self.tool(update),
+            "tool_call_content_chunk" => {
+                let (Some(id), Some(piece)) = (
+                    update.get("toolCallId").and_then(Value::as_str),
+                    update.get("content").and_then(piece),
+                ) else {
+                    return;
+                };
+                self.events.push(Event::ToolChunk { id: id.to_owned(), piece });
+            },
+            "terminal_update" => self.terminal(update),
+            "terminal_output_chunk" => {
+                let Some(id) = update.get("terminalId").and_then(Value::as_str) else { return };
+                let data = update.get("data").and_then(Value::as_str).unwrap_or_default();
+                let text = self.output(id, data, false);
+                self.events.push(Event::TerminalChunk { id: id.to_owned(), text });
+            },
             "plan" | "plan_update" => self.plan(update),
             "subagent_update" => self.subagent(update),
             "session_info_update" => {
@@ -917,11 +977,17 @@ impl Conversation {
         }
         let status = text("status");
         let finished = matches!(status.as_deref(), Some("completed" | "failed" | "cancelled"));
+        let input = update.get("rawInput").and_then(input_summary);
         self.events.push(Event::Tool {
             id: call.clone(),
             title: entry.2.clone(),
             kind: text("kind"),
             status: status.clone(),
+            input,
+            content: update.get("content").and_then(Value::as_array).map(|c| pieces(c)),
+            cancel: update
+                .get("capabilities")
+                .map(|c| c.get("cancel").is_some_and(|c| !c.is_null())),
         });
         // What it's doing now (a tool's generic title, as "Terminal", comes
         // first: its own, with its input, next).
@@ -939,6 +1005,71 @@ impl Conversation {
             let (name, input, title) = self.tools.remove(&call).unwrap_or_default();
             let failed = status.as_deref() != Some("completed");
             self.events.push(Event::ToolDone { name, input, title, failed });
+        }
+    }
+
+    /// A terminal of the agent's: what's changed of it.
+    fn terminal(&mut self, update: &Value) {
+        let Some(id) = update.get("terminalId").and_then(Value::as_str) else { return };
+        let output = update
+            .pointer("/output/data")
+            .and_then(Value::as_str)
+            .map(|data| self.output(id, data, true));
+        let exit = update.get("exitStatus").filter(|e| !e.is_null()).map(|e| {
+            match (
+                e.get("exitCode").and_then(Value::as_i64),
+                e.get("signal").and_then(Value::as_str),
+            ) {
+                (Some(code), _) => format!("exit {code}"),
+                (None, Some(signal)) => signal.to_owned(),
+                (None, None) => "ended".to_owned(),
+            }
+        });
+        self.events.push(Event::Terminal {
+            id: id.to_owned(),
+            command: update.get("command").and_then(Value::as_str).map(str::to_owned),
+            output,
+            cancel: update
+                .get("capabilities")
+                .map(|c| c.get("cancel").is_some_and(|c| !c.is_null())),
+            exit,
+        });
+    }
+
+    /// A terminal's bytes (base64) as text, a character split between two
+    /// chunks put together; `whole`: in place of what it had.
+    fn output(&mut self, id: &str, data: &str, whole: bool) -> String {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap_or_default();
+        let mut all = if whole { Vec::new() } else { self.split.remove(id).unwrap_or_default() };
+        all.extend(bytes);
+        let valid = match std::str::from_utf8(&all) {
+            Ok(_) => all.len(),
+            // (An incomplete character at its end: kept for the next.)
+            Err(err) if err.error_len().is_none() => err.valid_up_to(),
+            Err(_) => all.len(),
+        };
+        let rest = all.split_off(valid);
+        if !rest.is_empty() {
+            self.split.insert(id.to_owned(), rest);
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    }
+
+    /// Stop tool call `id` alone (v2's `tool_call/cancel`, for one that
+    /// said it can be).
+    pub fn cancel_tool(&mut self, id: &str) {
+        if let (Some(session), 2..) = (self.session.clone(), self.version) {
+            let params = json!({ "sessionId": session, "toolCallId": id });
+            self.request("tool_call/cancel", params, Asked::Other);
+        }
+    }
+
+    /// Stop the agent's terminal `id` (v2's `terminal/cancel`).
+    pub fn cancel_terminal(&mut self, id: &str) {
+        if let (Some(session), 2..) = (self.session.clone(), self.version) {
+            let params = json!({ "sessionId": session, "terminalId": id });
+            self.request("terminal/cancel", params, Asked::Other);
         }
     }
 
@@ -1010,7 +1141,16 @@ impl Conversation {
                 let text = |key: &str| update.get(key).and_then(Value::as_str).map(str::to_owned);
                 let Some(id) = text("toolCallId") else { return };
                 let title = text("title").unwrap_or_default();
-                Event::Tool { id, title, kind: text("kind"), status: text("status") }
+                Event::Tool {
+                    id,
+                    title,
+                    kind: text("kind"),
+                    status: text("status"),
+                    input: update.get("rawInput").and_then(input_summary),
+                    content: update.get("content").and_then(Value::as_array).map(|c| pieces(c)),
+                    // (Replayed: nothing of it runs now.)
+                    cancel: Some(false),
+                }
             },
             "plan" | "plan_update" => {
                 self.plan(update);
@@ -1200,6 +1340,71 @@ fn said(fields: &[artty_core::conversation::Field], content: &Value) -> String {
         })
         .collect();
     if said.is_empty() { "answered".to_owned() } else { said.join(" · ") }
+}
+
+/// What a tool was given, in short: its command, its file, what it looks
+/// for, … (else nothing: the title says it).
+fn input_summary(input: &Value) -> Option<String> {
+    ["command", "file_path", "path", "notebook_path", "pattern", "url", "query", "description"]
+        .iter()
+        .find_map(|key| input.get(key).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// A tool call's content, as pieces (those not shown left out).
+fn pieces(content: &[Value]) -> Vec<Piece> {
+    content.iter().filter_map(piece).collect()
+}
+
+fn piece(item: &Value) -> Option<Piece> {
+    let text = |key: &str| item.get(key).and_then(Value::as_str);
+    match text("type")? {
+        "content" => {
+            item.pointer("/content/text").and_then(Value::as_str).map(|t| Piece::Text(t.to_owned()))
+        },
+        "terminal" => text("terminalId").map(|id| Piece::Terminal(id.to_owned())),
+        "diff" => {
+            // v2: its changes, and their patch.
+            if let Some(changes) = item.get("changes").and_then(Value::as_array) {
+                let path = changes
+                    .iter()
+                    .find_map(|c| c.get("path").or(c.get("oldPath")).and_then(Value::as_str))
+                    .unwrap_or_default()
+                    .to_owned();
+                let patch = item
+                    .pointer("/patch/text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        changes
+                            .iter()
+                            .map(|c| {
+                                let operation =
+                                    c.get("operation").and_then(Value::as_str).unwrap_or("change");
+                                let path =
+                                    c.get("path").and_then(Value::as_str).unwrap_or_default();
+                                format!("{operation} {path}\n")
+                            })
+                            .collect()
+                    });
+                return Some(Piece::Patch { path, patch });
+            }
+            // v1: the text before and after.
+            let path = text("path")?.to_owned();
+            let old = text("oldText").unwrap_or_default();
+            let new = text("newText").unwrap_or_default();
+            let mut patch = format!("--- {path}\n+++ {path}\n");
+            for line in old.lines() {
+                patch.push_str(&format!("-{line}\n"));
+            }
+            for line in new.lines() {
+                patch.push_str(&format!("+{line}\n"));
+            }
+            Some(Piece::Patch { path, patch })
+        },
+        _ => None,
+    }
 }
 
 /// A permission request's options: id, name, kind.
@@ -1495,6 +1700,9 @@ mod tests {
                 title: "Read a.rs".into(),
                 kind: Some("read".into()),
                 status: Some("pending".into()),
+                input: None,
+                content: None,
+                cancel: None,
             }]
         );
     }
@@ -2012,5 +2220,90 @@ mod tests {
             }}),
         ));
         assert_eq!(c.outgoing()[0]["error"]["code"], -32601);
+    }
+
+    // --- Tool calls' content and terminals -------------------------------
+
+    #[test]
+    fn a_tool_calls_content_and_its_terminal() {
+        use base64::Engine;
+        let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+        let mut c = ready_v2();
+        c.prompt("run".into());
+        sent(&mut c);
+        c.events();
+        c.receive(&update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1",
+            "title": "cargo test",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "cargo test" },
+            "content": [{ "type": "terminal", "terminalId": "term-1" }],
+            "capabilities": { "cancel": {} },
+        })));
+        c.receive(&update(json!({ "sessionUpdate": "terminal_update", "terminalId": "term-1", "command": "cargo test" })));
+        // "한" split across two chunks: put together.
+        let han = "한".as_bytes();
+        c.receive(&update(json!({ "sessionUpdate": "terminal_output_chunk", "terminalId": "term-1", "data": b64(&[b"ok ", &han[..1]].concat()) })));
+        c.receive(&update(json!({ "sessionUpdate": "terminal_output_chunk", "terminalId": "term-1", "data": b64(&han[1..]) })));
+        c.receive(&update(json!({ "sessionUpdate": "terminal_update", "terminalId": "term-1", "exitStatus": { "exitCode": 0 } })));
+        let events = quiet(c.events());
+        assert!(
+            matches!(&events[..], [
+            Event::Doing(_),
+            Event::Terminal { command: Some(_), .. },
+            Event::TerminalChunk { text: a, .. },
+            Event::TerminalChunk { text: b, .. },
+            Event::Terminal { exit: Some(exit), .. },
+        ] if a == "ok " && b == "한" && exit == "exit 0"),
+            "{events:?}"
+        );
+        let tools: Vec<Event> =
+            c.events().into_iter().filter(|e| matches!(e, Event::Tool { .. })).collect();
+        assert!(tools.is_empty());
+        // Its stop, alone.
+        c.cancel_tool("t1");
+        let out = sent(&mut c);
+        assert_eq!(out[0].0, "tool_call/cancel");
+        assert_eq!(out[0].1["params"], json!({ "sessionId": "s1", "toolCallId": "t1" }));
+        c.cancel_terminal("term-1");
+        assert_eq!(sent(&mut c)[0].0, "terminal/cancel");
+    }
+
+    #[test]
+    fn a_tool_calls_diffs() {
+        let mut c = ready_v2();
+        c.prompt("edit".into());
+        c.events();
+        c.receive(&update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1",
+            "title": "Edit a.rs",
+            "content": [
+                { "type": "diff", "changes": [{ "operation": "modify", "path": "/w/a.rs" }],
+                  "patch": { "format": "git_patch", "text": "diff --git /w/a.rs /w/a.rs\n-a\n+b\n" } },
+                { "type": "diff", "path": "/w/b.rs", "oldText": "x", "newText": "y" },
+                { "type": "content", "content": { "type": "text", "text": "done" } },
+            ],
+        })));
+        let content = c.events().into_iter().find_map(|e| match e {
+            Event::Tool { content, .. } => content,
+            _ => None,
+        });
+        assert_eq!(
+            content,
+            Some(vec![
+                Piece::Patch {
+                    path: "/w/a.rs".into(),
+                    patch: "diff --git /w/a.rs /w/a.rs\n-a\n+b\n".into()
+                },
+                Piece::Patch {
+                    path: "/w/b.rs".into(),
+                    patch: "--- /w/b.rs\n+++ /w/b.rs\n-x\n+y\n".into()
+                },
+                Piece::Text("done".into()),
+            ])
+        );
     }
 }

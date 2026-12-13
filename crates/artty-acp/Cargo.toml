@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 artty-core = { path = "../artty-core" }
+# Agents' terminals' output.
+base64 = "0.22"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 # (A form's fields in the order the agent wrote them.)

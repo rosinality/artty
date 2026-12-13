@@ -360,6 +360,24 @@ noted. A question the agent withdraws (`$/cancel_request`) is dismissed.
 The pane's terminal shows the question and points to the view, and the
 pane waits in Needs you ("Asks: …").
 
+### Tool calls
+
+A tool call is a row (its title; what it was given, in short: its command,
+its file; its edits' size, `+a −b`; its command's exit; Stop, if it can
+be stopped alone) that opens to its content: its edits as diffs (v2's
+`git_patch`, or v1's text before and after; git's headers left out), what
+it said, and its command's output as the agent's terminal showed it
+(escape sequences left out, a carriage return's progress bar at its last
+state, the last lines kept). An edit starts open, as Claude Code's own UI
+shows it; a command at work shows its last line. The data: a tool call's
+`content` (v1 and v2 shapes, and `tool_call_content_chunk`), the agent's
+terminals (`terminal_update`, `terminal_output_chunk`, base64, a character
+split between chunks put together), linked to the tool call that shows
+them (either may come first), their output sent to apps as it's added
+(`Change::Output`) and kept to its last 64 KB. Stop sends
+`tool_call/cancel` or `terminal/cancel`, for what said it can be stopped
+(`capabilities.cancel`).
+
 The artty-code app stays for now, as a window of conversations alone.
 What's next is polish, in rounds, in artty: layout and type, tool calls
 that open, streaming (pinned to the end unless scrolled up), the box,

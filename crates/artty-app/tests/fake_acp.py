@@ -15,6 +15,9 @@ What a prompt does, by its text:
   which      answers "session: ID", the conversation it was given
   pid        answers "pid: PID", its process's
   later      answers "echo: later", two seconds after "echo: "
+  run        (v2) runs a command ("make all") in a terminal of its own,
+             its output shown, answers "ran"
+  runlong    (v2) as run, till its terminal's stopped (terminal/cancel)
   ask        (v2) asks a question (a form: "Which color?"), answers
              "answered: CONTENT" or "no answer: ACTION"
   delegate   (v2) starts a subagent, whose own session goes idle mid-turn,
@@ -29,6 +32,7 @@ answer, its `idle` is said twice, and a resume's current state follows its
 replay.
 """
 
+import base64
 import json
 import os
 import subprocess
@@ -39,6 +43,8 @@ import time
 lock = threading.Lock()
 answers = {}
 cancelled = threading.Event()
+# Stopped alone: terminals (terminal/cancel), tool calls (tool_call/cancel).
+stopped = set()
 next_id = [1000]
 v2 = [False]
 SESSION = "fake-acp-session"
@@ -138,7 +144,12 @@ def prompt(rid, session, text):
             state(session, "running")
         if outcome.get("optionId") in ("allow", "always"):
             open(path, "w").write("edited\n")
-            update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "completed"})
+            done = {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "completed"}
+            if v2[0]:
+                done["content"] = [{"type": "diff", "changes": [{"operation": "add", "path": path}],
+                                    "patch": {"format": "git_patch", "text":
+                                              f"diff --git {path} {path}\n--- /dev/null\n+++ {path}\n@@ -0,0 +1 @@\n+edited\n"}}]
+            update(session, done)
             say(session, "edited", "m-edit")
         else:
             update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "failed"})
@@ -189,6 +200,31 @@ def prompt(rid, session, text):
         say(session, "echo: ", "m-later")
         time.sleep(2)
         say(session, "later", "m-later")
+    elif text in ("run", "runlong") and v2[0]:
+        # A command, its output in a terminal of the agent's.
+        term = f"term-{rid}"
+        call = {"toolCallId": f"call-run-{rid}", "_meta": {"claudeCode": {"toolName": "Bash"}}}
+        tool(session, dict(call, title="make", kind="execute", status="in_progress",
+                           rawInput={"command": "make all"},
+                           content=[{"type": "terminal", "terminalId": term}]))
+        update(session, {"sessionUpdate": "terminal_update", "terminalId": term, "command": "make all",
+                         "capabilities": {"cancel": {}}})
+        chunk = lambda b: update(session, {"sessionUpdate": "terminal_output_chunk", "terminalId": term,
+                                           "data": base64.b64encode(b).decode()})
+        chunk(b"\x1b[32mbuilding\x1b[0m\r\n")
+        chunk("한글 ".encode()[:4])
+        chunk("한글 ".encode()[4:] + b"ok\r\n")
+        if text == "runlong":
+            while term not in stopped and not cancelled.wait(0.1):
+                pass
+            exit_status = {"signal": "SIGTERM"}
+            status = "failed"
+        else:
+            exit_status = {"exitCode": 0}
+            status = "completed"
+        update(session, {"sessionUpdate": "terminal_update", "terminalId": term, "exitStatus": exit_status})
+        update(session, dict(call, sessionUpdate="tool_call_update", status=status))
+        say(session, "ran", "m-run")
     elif text == "ask" and v2[0]:
         # A question, as Claude Code's AskUserQuestion asks one.
         state(session, "requires_action")
@@ -284,6 +320,12 @@ for line in sys.stdin:
     elif method == "session/prompt":
         text = "".join(p.get("text", "") for p in params.get("prompt", []))
         threading.Thread(target=prompt, args=(rid, params["sessionId"], text), daemon=True).start()
+    elif method == "terminal/cancel":
+        stopped.add(params.get("terminalId"))
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "tool_call/cancel":
+        stopped.add(params.get("toolCallId"))
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/cancel":
         cancelled.set()
         if v2[0]:
