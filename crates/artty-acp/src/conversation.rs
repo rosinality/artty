@@ -69,6 +69,12 @@ pub enum Phase {
     Working(bool),
 }
 
+/// Adapters that steer a turn with a message sent during it, though they
+/// don't say so (`_meta.steering`): Claude Code's takes it at its next tool
+/// call (or its reply's end), as Claude Code does (tried 2026-12-13, with
+/// 0.117.1).
+const STEERS_UNSAID: &[&str] = &["@agentclientprotocol/claude-agent-acp"];
+
 /// A terminal's way to sign in: the adapter's arguments, and environment.
 pub type TerminalSignIn = (Vec<String>, Vec<(String, String)>);
 
@@ -1141,9 +1147,11 @@ impl Conversation {
                     |path: &str| caps.and_then(|c| c.pointer(path)).is_some_and(|v| !v.is_null());
                 self.can_title = self.version >= 2 && on("/session/title");
                 self.can_delete = self.version >= 2 && on("/session/delete");
+                let name = result.pointer("/info/name").and_then(Value::as_str);
                 self.steers = self.version >= 2
-                    && result.pointer("/_meta/steering/supported").and_then(Value::as_bool)
-                        == Some(true);
+                    && (result.pointer("/_meta/steering/supported").and_then(Value::as_bool)
+                        == Some(true)
+                        || name.is_some_and(|name| STEERS_UNSAID.contains(&name)));
                 self.can_image = if self.version >= 2 {
                     on("/session/prompt/image")
                 } else {
@@ -3242,6 +3250,22 @@ mod tests {
         assert_eq!(out[0].0, "session/prompt");
         assert_eq!(out[0].1["params"]["prompt"][0]["text"], "left, not right");
         assert!(quiet(c.events()).iter().all(|e| !matches!(e, Event::Queue(_))));
+    }
+
+    #[test]
+    fn claude_codes_adapter_steers_though_it_doesnt_say() {
+        let mut c = Conversation::new(Setup { version: 2, ..setup() });
+        c.start();
+        sent(&mut c);
+        let info = json!({ "name": "@agentclientprotocol/claude-agent-acp", "version": "0.117.1" });
+        c.receive(&answer(1, json!({ "protocolVersion": 2, "info": info, "capabilities": {} })));
+        sent(&mut c);
+        c.receive(&answer(2, json!({ "sessionId": "s1" })));
+        c.prompt("work".into());
+        sent(&mut c);
+        c.receive(&state("running", None));
+        c.prompt("left, not right".into());
+        assert_eq!(sent(&mut c)[0].0, "session/prompt");
     }
 
     #[test]

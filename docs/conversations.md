@@ -671,18 +671,19 @@ are tested through the client library, not through the app itself.
 ### Messages during a turn (steering)
 
 ACP v2 lets a message go in at any time: the agent steers the turn with it,
-or holds it and takes it after, as it does. An agent that says it steers
+or holds it and takes it after, as it does. An agent that steers
+is sent a message written during a turn at once: one that says so
 (`_meta.steering.supported` in its `initialize` answer, as Codex's adapter
-does) is sent a message written during a turn at once. The others (Claude
-Code's adapter says nothing either way) have it held here, as before, over
-the box ("After this turn"), now with "Send now" beside Edit and ✕
-(`Input::SendNow`): sent during the turn, for the agent to take as it
-works or after. ACP v1 takes one message at a time: there, "Send now"
+does), and Claude Code's, which doesn't say but does (`STEERS_UNSAID`, by
+its adapter's name). Tried with both, real (2026-12-13): Codex took it
+within 1.3 s, mid-turn; Claude at its next tool call (after 1 of 8 file
+reads, 1.5 s), or at its reply's end in a turn with no tool call, as
+Claude Code does. The others have it held here, as before, over the box
+("After this turn"), with "Send now" beside Edit and ✕ (`Input::SendNow`):
+sent during the turn, for the agent to take as it works or after. ACP v1 takes one message at a time: there, "Send now"
 says it can't. Two messages may then be on their way at once; the tab
 names them by the agent's ids in the order they were sent (a refused one
-dropped), so fork points stay on the right message. Whether Claude's
-adapter steers with a message or holds it hasn't been tried with a real
-turn.
+dropped), so fork points stay on the right message. 
 
 ### Editing an earlier message
 
