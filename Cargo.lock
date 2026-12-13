@@ -190,6 +190,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-user-notifications",
  "postcard",
+ "raw-window-handle",
  "security-framework",
  "serde_json",
 ]

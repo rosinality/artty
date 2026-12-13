@@ -99,6 +99,50 @@ fn set_appearance(light: bool) {
     }
 }
 
+/// A window kept over the others without the app taking the keyboard (for
+/// an artty opened by a script, `ARTTY_OPEN_INACTIVE`): macOS stops drawing a
+/// window that's covered, so one opened behind would never show its state.
+pub fn float_unfocused(window: &gpui::Window) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return };
+    let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
+    // SAFETY: the window's own NSView, on the main thread; documented
+    // NSWindow calls (`NSFloatingWindowLevel` is 3).
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        if !ns_window.is_null() {
+            let _: () = msg_send![ns_window, setLevel: 3isize];
+            // (Clicks pass through it, to what's under it: never made the
+            // active app's by one.)
+            let _: () = msg_send![ns_window, setIgnoresMouseEvents: true];
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+        }
+    }
+    stay_in_background();
+}
+
+/// The app never the active one (for an artty opened by a script): an
+/// accessory app, and, made active anyway, made inactive again.
+pub fn stay_in_background() {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    // SAFETY: documented NSApplication calls on the main thread
+    // (`NSApplicationActivationPolicyAccessory` is 1).
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if !app.is_null() {
+            let _: bool = msg_send![app, setActivationPolicy: 1isize];
+            let active: bool = msg_send![app, isActive];
+            if active {
+                let _: () = msg_send![app, deactivate];
+            }
+        }
+    }
+}
+
 /// An app color written for dark (`0xRRGGBBAA`), as it should be now.
 pub fn ui(color: u32) -> Rgba {
     gpui::rgba(if light() { light_counterpart(color) } else { color })

@@ -24,6 +24,11 @@ and tests, with three changes for artty:
   items more than once), each truncation is kept, and the one painted is
   the one for the text's bounds, not the last measured.
 
+- `src/platform/mac/platform.rs`, `did_finish_launching`: with
+  `ARTTY_OPEN_INACTIVE=1` (artty opened by a script, for screenshots) the
+  app is an accessory one, not regular: macOS made a regular one the active
+  app as it launched, taking the keyboard from what you were typing in.
+
 To update GPUI, replace `src`, `resources`, `build.rs` and `Cargo.toml`
 (dropping `[[example]]` and `[[test]]` tables) from the new release and
 reapply the changes above.

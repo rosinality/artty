@@ -417,8 +417,9 @@ impl Pane {
         if state == AgentState::Waiting || state == AgentState::Done {
             self.attention = true;
         }
-        if message.is_some() {
-            self.message = message;
+        // (An empty message: none, as it was before one was said.)
+        if let Some(message) = message {
+            self.message = (!message.is_empty()).then_some(message);
         } else if state == AgentState::Working {
             self.message = None;
         }

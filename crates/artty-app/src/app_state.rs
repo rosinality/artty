@@ -1123,6 +1123,10 @@ pub fn source_cards(cx: &App) -> Vec<(ServerId, artty_core::protocol::SourceCard
 
 /// Bring the view of the server's `window` forward.
 pub fn activate(window: WindowId, cx: &mut App) {
+    // (Opened for a script: never the keyboard's.)
+    if open_inactive() {
+        return;
+    }
     if let Some(view) = view_for(window, cx) {
         let handle = view.read(cx).window_handle();
         let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -1199,6 +1203,12 @@ pub fn open_window(
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
+        // (Opened for a script: over other windows, to be drawn and seen,
+        // without the keyboard.)
+        #[cfg(target_os = "macos")]
+        if open_inactive() {
+            crate::chrome::float_unfocused(window);
+        }
         cx.new(|cx| WindowView::new(config, config_error, window, cx))
     });
     match opened {

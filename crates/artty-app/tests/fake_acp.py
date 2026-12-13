@@ -20,6 +20,8 @@ What a prompt does, by its text:
   quiet      (v2) its background work done: answers "quiet now"
   files?     (v2) answers what came with it: "got: image MIME Nb, link NAME
              True" (each image's base64 length; whether a link's a file URI)
+A working directory holding `slow-start`: initializing waits while it's
+there (for looking at a conversation starting).
 A working directory holding `needs-login` (v2): no session until signed in,
 by "Fake login" (the agent's own) or "Terminal login" (`--login`, run in a
 terminal, removes the file).
@@ -464,6 +466,10 @@ for line in sys.stdin:
                 answers[rid][1] = msg
                 answers[rid][0].set()
         continue
+    if method == "initialize" and os.path.exists("slow-start") and not os.environ.get("FAKE_STARTED"):
+        # (For looks: a slow start, held while the file is there.)
+        while os.path.exists("slow-start"):
+            time.sleep(0.2)
     if method == "initialize":
         if params.get("protocolVersion", 1) >= 2:
             v2[0] = True

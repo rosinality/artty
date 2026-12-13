@@ -2113,7 +2113,7 @@ impl WindowView {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.platform
             && let Some(pane) = self.conversation_typing(cx)
-            && matches!(keystroke.key.as_str(), "backspace" | "left" | "right")
+            && matches!(keystroke.key.as_str(), "backspace" | "left" | "right" | "up" | "down")
             && self.conversation_key(pane, event, cx)
         {
             cx.stop_propagation();

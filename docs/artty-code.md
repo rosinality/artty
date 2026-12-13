@@ -488,6 +488,25 @@ image's file is left in the temporary directory.
   everything at its longest, for looking at it; `ARTTY_OPEN_INACTIVE=1`
   opens artty without taking the keyboard, for a scripted look.
 
+### Polish: states, keys, light
+
+- **Starting, and ready.** Before anything's said, the conversation says
+  what's going on, centered: "Starting claude…" while its adapter sets up
+  (the pane told to artty at once as the agent's, "starting…", at work so
+  asks wait), then "claude is ready" with how it's used (⏎, ⇧⏎, `/` and
+  how many commands, dropping files, ⇧⌘V). Ended, it's its terminal (what
+  went wrong, kept there to read).
+- **Keys** (the box keeps its own): ⌘↑ and ⌘↓ go to your message before or
+  after (past the last, to the end, following it again), as ⌘↑ goes to the
+  prompt before in a terminal; Page Up and Page Down a page; ↑ in an empty
+  box brings back your last message.
+- **Light themes.** Every color the view uses is one `chrome::ui` turns
+  over for a light theme (its lists' panels, a diff's `@@`).
+- Cards in "Needs you" show a reply's words, not its markdown.
+- `ARTTY_OPEN_INACTIVE=1` (for a scripted look): artty an accessory app
+  (GPUI patched, see `vendor/gpui/ARTTY.md`), never the active one, its
+  window over the others, clicks passing through it.
+
 The code: `conversation_view/` (`mod.rs`: state and input; `items.rs`;
 `question.rs`; `composer.rs`; `words.rs`).
 

@@ -451,6 +451,9 @@ impl Tab<'_> {
         self.tell(vec![started, Change::State(Shown::Starting)]);
         self.conversation.start();
         self.flush();
+        // (Told to artty at once: the pane's an agent's while it starts; at
+        // work, so asks wait till it's ready.)
+        self.status(AgentState::Working, Some("starting…".into()), None);
         self.say(&format!("\x1b[2mstarting {} …\x1b[0m", self.agent));
         Ok(())
     }
@@ -621,7 +624,8 @@ impl Tab<'_> {
                 let source = if resumed { "resume" } else { "startup" };
                 self.status(
                     AgentState::Idle,
-                    None,
+                    // (Started: "starting…" said no more.)
+                    Some(String::new()),
                     Some(HookEvent { source: Some(source.into()), ..hook("SessionStart") }),
                 );
                 self.say(&format!(

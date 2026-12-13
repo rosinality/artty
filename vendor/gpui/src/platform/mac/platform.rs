@@ -1387,7 +1387,13 @@ extern "C" fn will_finish_launching(_this: &mut Object, _: Sel, _: id) {
 extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
     unsafe {
         let app: id = msg_send![APP_CLASS, sharedApplication];
-        app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+        // (artty: opened by a script, `ARTTY_OPEN_INACTIVE=1`: an accessory
+        // app, which isn't made the active one as it launches.)
+        if std::env::var_os("ARTTY_OPEN_INACTIVE").is_some_and(|v| v == "1") {
+            let _: bool = msg_send![app, setActivationPolicy: 1isize];
+        } else {
+            app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+        }
 
         let notification_center: *mut Object =
             msg_send![class!(NSNotificationCenter), defaultCenter];

@@ -29,5 +29,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 block2 = "0.6"
 security-framework = "3"
 objc2 = "0.6"
+raw-window-handle = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSBundle", "NSLocale", "NSString", "NSError", "NSProcessInfo"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger"] }

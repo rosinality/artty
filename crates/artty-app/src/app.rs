@@ -180,6 +180,21 @@ pub fn main() {
     // Programs ssh runs (a ProxyCommand's) are found as in the user's shell.
     artty_core::warm_tool_path();
     Application::new().run(move |cx: &mut App| {
+        // (GPUI made it a regular app as it finished launching: an
+        // accessory again, and kept one, never the active app.)
+        #[cfg(target_os = "macos")]
+        if app_state::open_inactive() {
+            crate::chrome::stay_in_background();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                    if cx.update(|_| crate::chrome::stay_in_background()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.on_action(|_: &Quit, cx| {
             crate::forward::stop_everything(cx);
             crate::askpass::stop(cx);

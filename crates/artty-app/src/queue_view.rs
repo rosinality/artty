@@ -64,12 +64,31 @@ fn ago(since_ms: u64) -> String {
 
 /// `text` on one line, at most `chars` characters.
 fn line(text: &str, chars: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = plain(text).split_whitespace().collect::<Vec<_>>().join(" ");
     let mut short: String = flat.chars().take(chars).collect();
     if short.len() < flat.len() {
         short.push('…');
     }
     short
+}
+
+/// Markdown as plain words, for a card's line: headings', lists' and
+/// quotes' marks, code fences, emphasis and code ticks left off.
+fn plain(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .map(|line| {
+            let mut line = line.trim_start();
+            line = line.trim_start_matches('#').trim_start();
+            for mark in ["- ", "* ", "+ ", "> "] {
+                if let Some(rest) = line.strip_prefix(mark) {
+                    line = rest;
+                }
+            }
+            line.replace("**", "").replace("__", "").replace('`', "")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl WindowView {
@@ -512,5 +531,16 @@ mod tests {
     fn lines() {
         assert_eq!(line("cargo  test\n -p x", 40), "cargo test -p x");
         assert_eq!(line("abcdef", 3), "abc…");
+    }
+}
+
+#[cfg(test)]
+mod plain_tests {
+    use super::*;
+
+    #[test]
+    fn markdown_as_a_line() {
+        let text = "## A heading\n\n- **bold** item\n```rust\nfn x() {}\n```\n> `code` quoted";
+        assert_eq!(line(text, 200), "A heading bold item fn x() {} code quoted");
     }
 }

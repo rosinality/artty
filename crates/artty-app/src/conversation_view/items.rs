@@ -42,7 +42,45 @@ impl WindowView {
                     .iter()
                     .map(|(id, item)| self.conversation_item(pane, id, item, shown, cx)),
             )
-            .child(div().text_size(px(12.)).text_color(ui(color)).child(mark))
+            .children(shown.items.is_empty().then(|| self.empty_view(shown)))
+            .when(!shown.items.is_empty(), |d| {
+                d.child(div().text_size(px(12.)).text_color(ui(color)).child(mark))
+            })
+    }
+
+    /// Nothing said yet: the agent starting, or ready, and how it's used.
+    fn empty_view(&self, shown: &Shown) -> gpui::Div {
+        let agent =
+            if shown.agent.is_empty() { "the agent".to_owned() } else { shown.agent.clone() };
+        let starting =
+            matches!(shown.state, None | Some(artty_core::conversation::State::Starting));
+        let line = |text: String| div().text_size(px(12.5)).text_color(ui(0xffffff60)).child(text);
+        let view = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .py(px(40.))
+            .child(div().text_size(px(15.)).text_color(ui(0xffffffc0)).child(if starting {
+                format!("Starting {agent}…")
+            } else {
+                format!("{agent} is ready")
+            }));
+        if starting {
+            return view.child(line("Its adapter is setting up the conversation.".into()));
+        }
+        let commands = match shown.commands.len() {
+            0 => String::new(),
+            1 => ", / its command".into(),
+            n => format!(", / lists its {n} commands"),
+        };
+        view.child(line(format!("Write below: ⏎ sends it, ⇧⏎ starts a new line{commands}."))).child(
+            line(
+                "Drop files or paste an image to send them with it; ⇧⌘V shows its terminal.".into(),
+            ),
+        )
     }
 
     /// An item; `root`: the pane's conversation (its subagents' own are in
@@ -692,7 +730,7 @@ impl WindowView {
                         } else if line.starts_with('-') {
                             (0xf7768eff, Some(0xf7768e1a))
                         } else if line.starts_with("@@") {
-                            (0x7dcfffff, None)
+                            (0x7aa2f7ff, None)
                         } else {
                             (0xffffff90, None)
                         };

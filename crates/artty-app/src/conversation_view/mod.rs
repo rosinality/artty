@@ -159,8 +159,31 @@ impl WindowView {
             cx.notify();
             return true;
         }
+        // Moving through it (the box keeps its own keys): ⌘↑ and ⌘↓ to your
+        // message before or after, Page Up and Page Down a page.
+        match event.keystroke.key.as_str() {
+            "up" if modifiers.platform => return self.jump_to_message(pane, false, cx),
+            "down" if modifiers.platform => return self.jump_to_message(pane, true, cx),
+            "pageup" => return self.page(pane, false, cx),
+            "pagedown" => return self.page(pane, true, cx),
+            _ => {},
+        }
         let draft = self.conversations.drafts.entry(pane).or_default();
         match event.keystroke.key.as_str() {
+            // Nothing written: your last message, to send again or change.
+            "up" if draft.text.is_empty() && !modifiers.modified() => {
+                let last = cx.global::<Shared>().conversations.get(&pane).and_then(|shown| {
+                    shown.items.iter().rev().find_map(|(_, item)| match item {
+                        artty_core::conversation::Item::User { text, from: None } => {
+                            Some(without_files(text))
+                        },
+                        _ => None,
+                    })
+                });
+                let Some(last) = last else { return false };
+                let draft = self.conversations.drafts.entry(pane).or_default();
+                draft.insert(&last);
+            },
             "enter" if modifiers.shift || modifiers.alt => draft.insert("\n"),
             "enter" if !modifiers.platform => {
                 let attached =
@@ -216,6 +239,61 @@ impl WindowView {
                 draft.cursor = draft.text.len();
             },
             _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// To your message before the one at the top (`next`: after it); past
+    /// the last, to the end (following it again).
+    fn jump_to_message(&mut self, pane: PaneId, next: bool, cx: &mut Context<Self>) -> bool {
+        let Some(shown) = cx.global::<Shared>().conversations.get(&pane) else { return false };
+        let mine: Vec<usize> = shown
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, item))| matches!(item, artty_core::conversation::Item::User { .. }))
+            .map(|(at, _)| at)
+            .collect();
+        let scroll = self.conversations.scrolls.entry(pane).or_default().clone();
+        let (top, into) = scroll.logical_scroll_top();
+        let target = if next {
+            mine.iter().copied().find(|&at| at > top)
+        } else {
+            // (One part scrolled past counts as before.)
+            mine.iter().copied().rev().find(|&at| at < top || at == top && into > px(1.))
+        };
+        match target {
+            Some(at) => {
+                scroll.scroll_to_top_of_item(at);
+                self.conversations.left_end.insert(pane);
+            },
+            None if next => {
+                scroll.scroll_to_bottom();
+                self.conversations.left_end.remove(&pane);
+            },
+            None => {
+                scroll.set_offset(point(px(0.), px(0.)));
+                self.conversations.left_end.insert(pane);
+            },
+        }
+        cx.notify();
+        true
+    }
+
+    /// A page up or down (`down`).
+    fn page(&mut self, pane: PaneId, down: bool, cx: &mut Context<Self>) -> bool {
+        let scroll = self.conversations.scrolls.entry(pane).or_default().clone();
+        let page = scroll.bounds().size.height * 0.85;
+        let offset = scroll.offset();
+        let lowest = -scroll.max_offset().height;
+        let y = if down { offset.y - page } else { offset.y + page };
+        let y = y.clamp(lowest, px(0.));
+        scroll.set_offset(point(offset.x, y));
+        if y <= lowest + px(4.) {
+            self.conversations.left_end.remove(&pane);
+        } else {
+            self.conversations.left_end.insert(pane);
         }
         cx.notify();
         true
@@ -329,4 +407,9 @@ impl WindowView {
         }
         self.deliver_paths(pane, vec![path], cx);
     }
+}
+
+/// A message as it was written: the files' names shown after it left off.
+fn without_files(text: &str) -> String {
+    text.lines().filter(|line| !line.starts_with("📎 ")).collect::<Vec<_>>().join("\n")
 }

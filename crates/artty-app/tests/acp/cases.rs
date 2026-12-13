@@ -62,7 +62,8 @@ fn started() -> (Scratch, String) {
     let pane = stdout(&out);
     wait_for("the agent to start", || {
         let agents = stdout(&scratch.artty(&["agents", "--json"]));
-        agents.contains("claude-acp")
+        // (Told as it starts, "starting…": till it's ready.)
+        agents.contains("claude-acp") && !agents.contains("starting")
     });
     if IN_SERVER {
         // Run by the server: no process in its tab (`artty acp` would be).
