@@ -7,6 +7,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+artty-acp = { path = "../artty-acp" }
 artty-core = { path = "../artty-core" }
 libc = "0.2"
 log = "0.4"

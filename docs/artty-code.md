@@ -8,8 +8,9 @@ through their Agent Client Protocol adapters; artty-code runs no model and
 no harness of its own.
 
 Status: a design, a skeleton (`crates/artty-code`, and the shapes in
-`artty_core::conversation`), and the ACP client in a crate of its own
-(`crates/artty-acp`), which `artty acp` runs on. The app shows nothing yet.
+`artty_core::conversation`), the ACP client in a crate of its own
+(`crates/artty-acp`), and conversation panes run by the server itself
+(`acp-in-server`, off by default; see Order). The app shows nothing yet.
 
 ## What's there already
 
@@ -211,16 +212,33 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
 ## Order
 
 1. ~~The ACP client apart from the tab (`artty-acp`), `artty acp` on it.~~
-2. A conversation pane in the server: the adapter started there, its
-   `Conversation` driven by the server's loop, its terminal drawn from
-   events, status and permission requests from it. `artty new --agent
-   claude-acp` makes one instead of running `artty acp` in a PTY. Tests:
-   `tests/acp.rs` as it is, against the server-owned pane.
-3. Its life as a pane: restore, sleep and wake, ^T in the server, then
-   the handover. `artty acp` is retired once nothing runs it.
+2. ~~A conversation pane in the server, behind `acp-in-server` (off by
+   default).~~ What's there:
+   - `artty-acp::tab` is the tab, for any terminal: `artty acp` runs it
+     on its own terminal, the server on a pane's (`Session::remote`, no
+     PTY), in a thread of its own (`artty-server/src/conversations.rs`).
+   - Any `artty acp …` command a pane would run is run that way: `artty
+     new --agent claude-acp`, `--fork`, a task (`headless-tasks`), and
+     the agent's resume command on restore and wake.
+   - It still tells the server what happens on the server's socket, as
+     `artty acp` does (`Request::Status`, `Request::Approve`): the
+     handlers are unchanged. Telling it in-process comes with step 4.
+   - ^T runs the terminal UI on a PTY of its own, bridged to the pane.
+   - Sleep stops the adapter (`Session::on_end`); waking resumes it.
+   - A new build taking over doesn't carry it: the pane is started again
+     as the id it had, resuming the conversation; a turn under way is
+     lost.
+   - The adapter's group is killed when it's stopped or dropped.
+   - `tests/acp.rs` and `tests/acp_in_server.rs` run the same cases
+     (`tests/acp/cases.rs`) on both.
+3. Its life as a pane: carried across a new build taking over (the
+   adapter's descriptors and the `Conversation`'s state in the handover
+   header); `acp-in-server` on by default; `artty acp` retired once
+   nothing runs it.
 4. `conversation.1` down to apps, read-only, and artty-code showing it as
-   messages and tool titles. The kind stays unreleased (a build-local
-   name) until step 5 has mapped v2 onto it: once released it's frozen.
+   messages and tool titles; status and permission requests told to the
+   server in-process. The kind stays unreleased (a build-local name)
+   until step 5 has mapped v2 onto it: once released it's frozen.
 5. ACP v2 in `Conversation`: resume with replay, `state_update`,
    subagents, idempotency keys.
 6. Input from apps; the conversation done properly (markdown, tool cards,

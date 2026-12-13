@@ -474,7 +474,10 @@ impl Pane {
             }
             Some(self.reported_agent.clone().or(says.map(str::to_owned)).unwrap_or(name))
         };
-        let Some(agent) = self.agent_name().or_else(reporter) else {
+        // A program run in the server (a conversation pane): the agent it
+        // reports runs till it ends.
+        let here = || self.session.runs_here().then(|| self.reported_agent.clone()).flatten();
+        let Some(agent) = self.agent_name().or_else(reporter).or_else(here) else {
             // What runs isn't known yet (a pane just taken over from an
             // earlier build, not yet looked at): nothing's exited.
             // (Nor one that's said what it's doing before it's looked at.)

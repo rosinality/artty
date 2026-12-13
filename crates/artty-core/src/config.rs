@@ -94,6 +94,11 @@ pub struct Config {
     /// Agents run without their terminal UI (`artty acp AGENT`): the
     /// command of each one's Agent Client Protocol adapter.
     pub acp: BTreeMap<String, String>,
+    /// Run those agents in the server itself (a conversation pane, see
+    /// docs/artty-code.md) rather than by `artty acp` in a terminal.
+    /// Unfinished: a new build taking over resumes their conversations
+    /// rather than carrying a turn under way on.
+    pub acp_in_server: bool,
     /// How many agents deep agents may start agents (`artty new --task`
     /// from an agent's pane); 0: no limit.
     pub max_agent_depth: usize,
@@ -428,6 +433,7 @@ impl Default for Config {
             resume_programs: true,
             max_agent_depth: 2,
             headless_tasks: true,
+            acp_in_server: false,
             acp: BTreeMap::from([(
                 "claude".to_owned(),
                 "npx -y @agentclientprotocol/claude-agent-acp@0.109.0".to_owned(),

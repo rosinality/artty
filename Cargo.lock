@@ -199,6 +199,8 @@ dependencies = [
 name = "artty-acp"
 version = "0.1.0"
 dependencies = [
+ "artty-core",
+ "libc",
  "serde_json",
 ]
 
@@ -261,6 +263,7 @@ dependencies = [
 name = "artty-server"
 version = "0.1.0"
 dependencies = [
+ "artty-acp",
  "artty-core",
  "libc",
  "log",

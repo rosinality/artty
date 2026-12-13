@@ -443,6 +443,8 @@ pub(crate) struct Server {
     handover_to: Option<PathBuf>,
     /// Panes taken over from a previous build, until `restored`.
     adopted: Vec<PaneId>,
+    /// Taking over from a previous build (see `adopt`).
+    taking_over: bool,
     /// Panes a previous build handed over, until their layout places them.
     handed: HashMap<PaneId, (HandedPane, Option<artty_core::vt::term::TermSnapshot>)>,
     /// Panes whose session sends its events under another id (woken
@@ -758,6 +760,7 @@ impl Server {
             server_usage: None,
             listener_fd,
             handover_to: None,
+            taking_over: false,
             handed: HashMap::new(),
             events_of: HashMap::new(),
             adopted: Vec::new(),
@@ -914,19 +917,29 @@ impl Server {
             return self.reopen_asleep(saved, initial_output);
         }
         let program = saved.resume.clone().filter(|_| self.config.resume_programs);
-        let spec = PaneSpec {
-            command: saved.command.clone(),
-            cwd: saved.cwd.clone(),
-            title: saved.title.clone(),
-        };
-        let id = self
-            .spawn_pane_as(into, spec, into, initial_output, defaults, program.clone())
-            .inspect_err(|err| log::error!("reopening: {err}"))
-            .ok()?;
-        let agent = saved.agent.filter(|_| self.config.resume_agents && program.is_none());
+        let agent = saved.agent.clone().filter(|_| self.config.resume_agents && program.is_none());
         let resume = agent.and_then(|agent| {
             self.config.resume.get(&agent.name)?.command(agent.session.as_deref())
         });
+        // A conversation the server runs (`acp-in-server`) is resumed as
+        // it starts, not typed into a shell.
+        let conversation = resume.as_deref().map(crate::conversations::words).filter(|argv| {
+            self.config.acp_in_server && crate::conversations::acp_args(argv).is_some()
+        });
+        let resume = resume.filter(|_| conversation.is_none());
+        let spec = PaneSpec {
+            command: conversation.or(saved.command.clone()),
+            cwd: saved.cwd.clone(),
+            title: saved.title.clone(),
+        };
+        // One a previous build couldn't hand over (a conversation pane, run
+        // in that build): started again, as the id it had.
+        let keep = into
+            .or_else(|| saved.pane.filter(|id| self.taking_over && !self.panes.contains_key(id)));
+        let id = self
+            .spawn_pane_as(keep, spec, into, initial_output, defaults, program.clone())
+            .inspect_err(|err| log::error!("reopening: {err}"))
+            .ok()?;
         if let (Some(resume), Some(pane)) = (resume, self.panes.get_mut(&id)) {
             pane.type_when_ready(resume);
         }
@@ -993,7 +1006,7 @@ impl Server {
         if pane.asleep.is_some() {
             return Ok(());
         }
-        if pane.session.shell_pid().is_none() {
+        if pane.session.shell_pid().is_none() && !pane.session.runs_here() {
             return Err("its programs run on another machine".into());
         }
         match &pane.status {
@@ -1220,6 +1233,12 @@ impl Server {
             events
         });
         let explicit = spec.command.clone().filter(|c| !c.is_empty());
+        // `artty acp …`, run by the server itself (see `conversations`).
+        let conversation = explicit
+            .as_deref()
+            .filter(|_| self.config.acp_in_server)
+            .and_then(crate::conversations::acp_args)
+            .map(<[String]>::to_vec);
         let mut command =
             explicit.clone().or_else(|| Some(self.config.shell.clone())).filter(|c| !c.is_empty());
         let near_cwd = near.and_then(|near| self.panes.get(&near)?.session.cwd());
@@ -1269,6 +1288,7 @@ impl Server {
             env.insert(artty_core::resume::TOKEN_ENV.to_owned(), token.clone());
         }
         if self.config.shell_integration
+            && conversation.is_none()
             && let Some(dir) = &self.integration_dir
             && let Some(injection) = artty_core::integration::inject(dir, command.as_deref())
         {
@@ -1293,6 +1313,9 @@ impl Server {
         }
         let size =
             near.and_then(|p| self.panes.get(&p)).map_or(DEFAULT_SIZE, |pane| pane.session.size());
+        let pane_env: Vec<(String, String)> =
+            env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let conversation_cwd = cwd.clone();
         let options = SessionOptions {
             command: command.map(|mut c| (c.remove(0), c)),
             working_directory: cwd.filter(|dir| dir.is_dir()),
@@ -1302,8 +1325,27 @@ impl Server {
             cursor_shape: self.cursor.shape(),
             events,
         };
-        let session = Session::spawn(id, options, size, self.theme.clone(), self.sink.clone())
-            .map_err(|err| format!("failed to start: {err}"))?;
+        let session = match &conversation {
+            Some(args) => {
+                let start = crate::conversations::Start {
+                    id,
+                    args,
+                    cwd: conversation_cwd,
+                    env: pane_env,
+                    adapters: &self.config.acp,
+                    socket: &self.socket,
+                };
+                crate::conversations::start(
+                    start,
+                    options,
+                    size,
+                    self.theme.clone(),
+                    self.sink.clone(),
+                )?
+            },
+            None => Session::spawn(id, options, size, self.theme.clone(), self.sink.clone())
+                .map_err(|err| format!("failed to start: {err}"))?,
+        };
         let mut pane = Pane::new(session, spec.title, explicit, self.agents.clone());
         pane.resume = token.map(Records::new);
         if let (Some(records), Some(program)) = (&mut pane.resume, program) {
@@ -4165,8 +4207,11 @@ impl Server {
                 _ => None,
             };
             let now = pane.session.process();
-            let still = pane.process.foreground_group.is_some()
-                && now.foreground_group == pane.process.foreground_group;
+            // (A program run in the server has no process to be seen: it
+            // runs till its pane's terminal ends.)
+            let still = pane.session.runs_here()
+                || pane.process.foreground_group.is_some()
+                    && now.foreground_group == pane.process.foreground_group;
             Some(crate::asks::PaneView {
                 agent: state.is_some() && still,
                 shell: now.foreground.as_deref().is_some_and(artty_core::pane::is_shell),
@@ -6399,6 +6444,7 @@ impl Server {
         mut snapshots: HashMap<PaneId, artty_core::vt::term::TermSnapshot>,
     ) {
         self.next_pane = self.next_pane.max(header.next_pane);
+        self.taking_over = true;
         for pane in header.panes {
             let id = pane.session.id;
             self.handed.insert(id, (pane, snapshots.remove(&id)));
@@ -6429,6 +6475,7 @@ impl Server {
         if !tabs.is_empty() {
             self.add_workspace(Workspace::new(Some("Recovered".into()), tabs, 0));
         }
+        self.taking_over = false;
         log::warn!("took over {} panes from the previous server", self.panes.len());
     }
 

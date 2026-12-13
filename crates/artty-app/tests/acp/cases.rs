@@ -1,0 +1,521 @@
+// Agents run through their Agent Client Protocol adapter, here a stand-in
+// (`fake_acp.py`), against a scratch server: asks, permission requests,
+// edits, interrupts, and turns of the agent's own. Included by `acp.rs`
+// (by `artty acp`, in a terminal) and `acp_in_server.rs` (by the server,
+// `acp-in-server`), each saying which (`IN_SERVER`).
+
+
+use std::time::{Duration, Instant};
+
+use common::{ARTTY, Scratch, stderr, stdout};
+use serde_json::Value;
+
+const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp.py");
+
+/// A scratch server's config, with conversations run by the server if
+/// that's what's tested.
+fn config(config: &str) -> String {
+    if IN_SERVER { format!("acp-in-server = true\n{config}") } else { config.to_owned() }
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "waited too long for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Each entry's kind and item.
+fn thread(scratch: &Scratch, pane: &str) -> Vec<(String, Value)> {
+    let out = scratch.artty(&["thread", "--tab", pane, "--json"]);
+    let entries: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let (kind, item) = e["item"].as_object().unwrap().iter().next().unwrap();
+            (kind.clone(), item.clone())
+        })
+        .collect()
+}
+
+/// An ask not waited for: its id.
+fn no_wait(scratch: &Scratch, pane: &str, text: &str) -> String {
+    let out = scratch.ask(&["--tab", pane, "--no-wait", text]);
+    let said = stderr(&out);
+    let id = said.split("ask ").nth(1).and_then(|s| s.split_whitespace().next());
+    id.unwrap_or_else(|| panic!("no ask id: {said}")).to_owned()
+}
+
+fn started() -> (Scratch, String) {
+    // (Resumed by this build: `artty` on the PATH may be another.)
+    let scratch = Scratch::with_config(&config(&format!(
+        "[acp]\nclaude = \"ARTTY_BIN='{ARTTY}' python3 '{ADAPTER}'\"\n[resume.claude-acp]\nsession = \"'{ARTTY}' acp \
+         claude --resume {{session}}\"\n"
+    )));
+    let out = scratch.artty(&["new", "--background", "--agent", "claude-acp"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let pane = stdout(&out);
+    wait_for("the agent to start", || {
+        let agents = stdout(&scratch.artty(&["agents", "--json"]));
+        agents.contains("claude-acp")
+    });
+    (scratch, pane)
+}
+
+#[test]
+fn asked_through_the_adapter() {
+    let (scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "hello there"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "echo: hello there");
+
+    // Multi-line, typed in as a paste.
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "one\ntwo"]);
+    assert_eq!(stdout(&out), "echo: one\ntwo");
+
+    let kinds: Vec<String> = thread(&scratch, &pane).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(kinds, ["Session", "Prompt", "Reply", "Prompt", "Reply"], "{kinds:?}");
+}
+
+#[test]
+fn permission_asked_in_artty() {
+    let (scratch, pane) = started();
+    let file = scratch.dir.join("notes.txt");
+    let ask = format!("edit {}", file.display());
+    let id = no_wait(&scratch, &pane, &ask);
+
+    let mut request = String::new();
+    wait_for("the permission request", || {
+        let out = stdout(&scratch.artty(&["approvals", "--json"]));
+        let list: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+        let pending = list
+            .as_array()
+            .and_then(|l| l.iter().find(|a| a["state"] == "pending" && a["tool_name"] == "Edit"));
+        if let Some(found) = pending {
+            request = found["id"].to_string();
+        }
+        pending.is_some()
+    });
+    let out = scratch.artty(&["approval", "allow", &request]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = scratch.artty(&["ask", "--result", &id, "--timeout", "20"]);
+    assert_eq!(stdout(&out), "edited", "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited\n");
+    let entries = thread(&scratch, &pane);
+    let edited = entries.iter().find(|(k, _)| k == "Edited").expect("files changed");
+    assert!(edited.1.to_string().contains("notes.txt"), "{edited:?}");
+    let permission = entries.iter().find(|(k, _)| k == "Permission").expect("its request");
+    assert_eq!(permission.1["state"], "allowed", "{permission:?}");
+}
+
+#[test]
+fn interrupted_with_esc() {
+    let (scratch, pane) = started();
+    let id = no_wait(&scratch, &pane, "slow");
+    wait_for("the turn to start", || thread(&scratch, &pane).iter().any(|(k, _)| k == "Prompt"));
+    std::thread::sleep(Duration::from_millis(500));
+    let out = scratch.artty(&["send", "--tab", &pane, "--no-enter", "\x1b"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = scratch.artty(&["ask", "--result", &id, "--timeout", "20"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("interrupted"), "{}", stderr(&out));
+    assert!(thread(&scratch, &pane).iter().any(|(k, _)| k == "Interrupted"));
+
+    // The next goes on.
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "still there?"]);
+    assert_eq!(stdout(&out), "echo: still there?", "{}", stderr(&out));
+}
+
+#[test]
+fn a_turn_of_its_own() {
+    let (scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "bg"]);
+    assert_eq!(stdout(&out), "started", "{}", stderr(&out));
+    wait_for("the agent's own turn", || {
+        let entries = thread(&scratch, &pane);
+        entries.iter().any(|(k, _)| k == "Notice")
+            && entries.last().is_some_and(|(k, v)| k == "Reply" && v["text"] == "background done")
+    });
+    // Its own turn is over: an ask is answered as usual.
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "after"]);
+    assert_eq!(stdout(&out), "echo: after", "{}", stderr(&out));
+}
+
+#[test]
+fn resumed_after_a_restart() {
+    let (mut scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "before"]);
+    assert_eq!(stdout(&out), "echo: before", "{}", stderr(&out));
+    let before = thread(&scratch, &pane).len();
+
+    scratch.restart();
+    wait_for("the agent to resume", || {
+        stdout(&scratch.artty(&["agents", "--json"])).contains("claude-acp")
+    });
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "after"]);
+    assert_eq!(stdout(&out), "echo: after", "{}", stderr(&out));
+    // The conversation replayed as it loads isn't taken for new.
+    let entries = thread(&scratch, &pane);
+    assert!(!entries.iter().any(|(_, v)| v.to_string().contains("an old")), "{entries:?}");
+    assert_eq!(entries.len(), before + 3, "{entries:?}");
+}
+
+#[test]
+fn started_with_a_task() {
+    let scratch = Scratch::with_config(&config(&format!("[acp]\nclaude = \"python3 '{ADAPTER}'\"\n")));
+    // Started with a task, plain `claude` runs headless (`headless-tasks`).
+    let out = scratch.artty(&["new", "--background", "--agent", "claude", "--task", "first"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let pane = stdout(&out);
+    wait_for("its answer", || {
+        thread(&scratch, &pane).iter().any(|(k, v)| k == "Reply" && v["text"] == "echo: first")
+    });
+    assert!(stdout(&scratch.artty(&["agents"])).contains("claude-acp"));
+}
+
+#[test]
+fn a_long_ask() {
+    let (scratch, pane) = started();
+    // Read in pieces: the paste's end may come split across them.
+    let long: String = (0..400).map(|n| format!("line {n} of a long message\n")).collect();
+    let long = long.trim_end();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "30", long]);
+    assert_eq!(stdout(&out), format!("echo: {long}"), "{}", stderr(&out));
+}
+
+#[test]
+fn its_own_turn_interrupted() {
+    let (scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "bgslow"]);
+    assert_eq!(stdout(&out), "started", "{}", stderr(&out));
+    wait_for("its own turn", || thread(&scratch, &pane).iter().any(|(k, _)| k == "Notice"));
+    let out = scratch.artty(&["send", "--tab", &pane, "--no-enter", "\x1b"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // Over: asks go on.
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "after"]);
+    assert_eq!(stdout(&out), "echo: after", "{}", stderr(&out));
+    assert!(thread(&scratch, &pane).iter().any(|(k, _)| k == "Interrupted"));
+}
+
+#[test]
+fn its_hooks_keep_quiet() {
+    let (scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "hook"]);
+    assert_eq!(stdout(&out), "echo: hook", "{}", stderr(&out));
+    let replies: Vec<Value> = thread(&scratch, &pane)
+        .into_iter()
+        .filter(|(k, _)| k == "Reply")
+        .map(|(_, v)| v["text"].clone())
+        .collect();
+    assert_eq!(replies, ["echo: hook"]);
+}
+
+#[test]
+fn an_adapter_that_fails_says_why() {
+    let scratch =
+        Scratch::with_config(&config("[acp]\nclaude = \"echo no such adapter here >&2; exit 1\"\n"));
+    let out = scratch.artty(&["new", "--background", "--agent", "claude-acp"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let pane = stdout(&out);
+    // The tab stays, saying why.
+    wait_for("the adapter's error", || {
+        let screen = stdout(&scratch.artty(&["read", "--tab", &pane, "--screen"]));
+        screen.contains("no such adapter here") && screen.contains("a key closes this")
+    });
+}
+
+#[test]
+fn what_it_is_doing() {
+    let (scratch, pane) = started();
+    no_wait(&scratch, &pane, "busy");
+    // The tool in use, by its own title (not the generic first one).
+    wait_for("its activity", || {
+        stdout(&scratch.artty(&["agents", "--json"]))
+            .contains("\"message\": \"cargo test --workspace\"")
+    });
+    scratch.artty(&["send", "--tab", &pane, "--no-enter", "\x1b"]);
+    wait_for("it to stop", || {
+        let agents = stdout(&scratch.artty(&["agents", "--json"]));
+        agents.contains("\"state\": \"idle\"")
+    });
+}
+
+#[test]
+fn an_edit_shown_before_it_is_allowed() {
+    let (scratch, pane) = started();
+    let file = scratch.dir.join("draft.md");
+    no_wait(&scratch, &pane, &format!("edit {}", file.display()));
+    wait_for("its permission request", || {
+        thread(&scratch, &pane).iter().any(|(k, _)| k == "Permission")
+    });
+    let entries = thread(&scratch, &pane);
+    let (_, permission) = entries.iter().find(|(k, _)| k == "Permission").unwrap();
+    assert_eq!(permission["input"]["new_string"], "edited\n", "{permission:?}");
+}
+
+#[test]
+fn a_thread_cleared() {
+    let (mut scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "to be forgotten"]);
+    assert_eq!(stdout(&out), "echo: to be forgotten", "{}", stderr(&out));
+    let out = scratch.artty(&["thread", "--clear", "--tab", &pane]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let left = thread(&scratch, &pane);
+    assert!(left.is_empty(), "{left:?}");
+    // Gone on disk too; the agent goes on.
+    scratch.restart();
+    wait_for("the agent to resume", || {
+        stdout(&scratch.artty(&["agents", "--json"])).contains("claude-acp")
+    });
+    let entries = thread(&scratch, &pane);
+    assert!(!entries.iter().any(|(_, v)| v.to_string().contains("forgotten")), "{entries:?}");
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "again"]);
+    assert_eq!(stdout(&out), "echo: again", "{}", stderr(&out));
+}
+
+#[test]
+fn a_copy_of_a_conversation() {
+    let (scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "which"]);
+    assert_eq!(stdout(&out), "session: fake-acp-session", "{}", stderr(&out));
+    let before = thread(&scratch, &pane);
+
+    let out = scratch.artty(&[
+        "new",
+        "--background",
+        "--agent",
+        "claude",
+        "--fork",
+        "fake-acp-session",
+        "--task",
+        "which",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let copy = stdout(&out);
+    wait_for("the copy's answer", || {
+        thread(&scratch, &copy)
+            .iter()
+            .any(|(k, v)| k == "Reply" && v["text"] == "session: fork-of-fake-acp-session")
+    });
+    // The conversation copied isn't given anything.
+    assert_eq!(thread(&scratch, &pane), before);
+    // The copy is listed under the agent it's a copy of, with its own id.
+    let agents: Value =
+        serde_json::from_str(&stdout(&scratch.artty(&["agents", "--json"]))).unwrap();
+    let listed = agents.as_array().unwrap();
+    let find =
+        |p: &str| listed.iter().find(|a| a["pane"] == p.parse::<u64>().unwrap()).unwrap().clone();
+    assert_eq!(find(&copy)["session"], "fork-of-fake-acp-session", "{listed:?}");
+    assert_eq!(find(&copy)["parent"].to_string(), pane, "{listed:?}");
+    assert_eq!(find(&pane)["session"], "fake-acp-session");
+
+    // Not another agent's, nor anything but an id.
+    let out = scratch.artty(&["new", "--background", "--agent", "codex", "--fork", "x"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("only Claude Code"), "{}", stderr(&out));
+    let out = scratch.artty(&["new", "--background", "--agent", "claude", "--fork", "a b;c"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn who_started_whom_kept_in_a_restart() {
+    let (mut scratch, pane) = started();
+    let out =
+        scratch.artty(&["new", "--background", "--agent", "claude", "--fork", "fake-acp-session"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let copy = stdout(&out);
+    let parent_of = |scratch: &Scratch| {
+        let agents: Value =
+            serde_json::from_str(&stdout(&scratch.artty(&["agents", "--json"]))).unwrap();
+        agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["session"] == "fork-of-fake-acp-session")
+            .map(|a| (a["pane"].to_string(), a["parent"].to_string()))
+    };
+    wait_for("the copy to start", || parent_of(&scratch).is_some());
+    assert_eq!(parent_of(&scratch), Some((copy, pane)));
+
+    scratch.restart();
+    wait_for("both to resume", || {
+        let agents = stdout(&scratch.artty(&["agents", "--json"]));
+        agents.contains("\"fake-acp-session\"") && agents.contains("fork-of-fake-acp-session")
+    });
+    let (copy, parent) = parent_of(&scratch).unwrap();
+    let agents: Value =
+        serde_json::from_str(&stdout(&scratch.artty(&["agents", "--json"]))).unwrap();
+    let source = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["session"] == "fake-acp-session")
+        .map(|a| a["pane"].to_string())
+        .unwrap();
+    assert_ne!(copy, source);
+    assert_eq!(parent, source);
+}
+
+#[test]
+fn past_conversations_listed() {
+    let (scratch, pane) = started();
+    // Two conversations had here: one's the agent's own (going on: not
+    // listed), one's over.
+    let project = scratch.dir.join(".claude/projects/-src");
+    std::fs::create_dir_all(&project).unwrap();
+    let transcript = |title: &str| {
+        [
+            r#"{"type":"user","uuid":"a","parentUuid":null,"cwd":"/src","message":{"role":"user","content":"Plan the parser"}}"#.to_owned(),
+            r#"{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":[{"type":"text","text":"Table-driven."}]}}"#.to_owned(),
+            format!(r#"{{"type":"ai-title","aiTitle":"{title}"}}"#),
+        ]
+        .join("\n")
+    };
+    std::fs::write(project.join("fake-acp-session.jsonl"), transcript("Going on")).unwrap();
+    std::fs::write(project.join("over-1.jsonl"), transcript("Parser plan")).unwrap();
+
+    let out = scratch.artty(&["sessions", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let listed: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let ids: Vec<&str> =
+        listed.as_array().unwrap().iter().filter_map(|h| h["session"].as_str()).collect();
+    assert_eq!(ids, ["over-1"], "{listed}");
+    assert_eq!(listed[0]["title"], "Parser plan");
+    let out = scratch.artty(&["sessions", "--search", "table-driven"]);
+    assert!(
+        stdout(&out).contains("over-1") && !stdout(&out).contains("fake-acp"),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = scratch.artty(&["sessions", "over-1"]);
+    assert_eq!(stdout(&out), "── user\nPlan the parser\n\n── agent\nTable-driven.");
+    let out = scratch.artty(&["sessions", "nothing-1"]);
+    assert!(!out.status.success());
+    let _ = pane;
+}
+
+/// A pane whose "shell" says a command ran (shell integration's marks):
+/// "hello", "world", then exit 3; and stays.
+fn a_command_that_fails(scratch: &Scratch) -> String {
+    let script = r#"sleep 2; printf '\033]133;A\007$ \033]133;B\007'; printf '\033]133;C\007'; echo hello; echo world; printf '\033]133;D;3\007'; sleep 60"#;
+    let out = scratch.artty(&["new", "--background", "--", "sh", "-c", script]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    stdout(&out)
+}
+
+#[test]
+fn a_command_finishing_handed_to_an_agent() {
+    let (scratch, agent) = started();
+    let watched = a_command_that_fails(&scratch);
+    let out =
+        scratch.artty(&["when", "--tab", &watched, "--failed", "--ask", &agent, "Look at why."]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let listed = stdout(&scratch.artty(&["when", "--list"]));
+    assert!(listed.contains(&format!("if it fails → ask pane {agent}: Look at why.")), "{listed}");
+    // The agent is asked: what ran, how it ended, its last lines, the note.
+    wait_for("the agent asked", || {
+        thread(&scratch, &agent).iter().any(|(k, v)| {
+            k == "Reply" && v["text"].as_str().is_some_and(|t| t.contains("failed (exit 3)"))
+        })
+    });
+    let entries = thread(&scratch, &agent);
+    let prompt = entries
+        .iter()
+        .find_map(|(k, v)| {
+            (k == "Prompt").then(|| v["text"].as_str().unwrap_or_default().to_owned())
+        })
+        .filter(|t| t.contains("exit 3"))
+        .expect("asked");
+    assert!(prompt.contains("hello\nworld"), "{prompt}");
+    assert!(prompt.ends_with("Look at why."), "{prompt}");
+    // Once: gone.
+    assert_eq!(stdout(&scratch.artty(&["when", "--list"])), "");
+}
+
+#[test]
+fn a_command_finishing_handed_to_a_new_agent() {
+    let scratch = Scratch::with_config(&config(&format!(
+        "[acp]\nclaude = \"ARTTY_BIN='{ARTTY}' python3 '{ADAPTER}'\"\n"
+    )));
+    let watched = a_command_that_fails(&scratch);
+    let out = scratch.artty(&["when", "--tab", &watched, "--new"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    wait_for("a new agent with it", || {
+        let agents: Value = serde_json::from_str(&stdout(&scratch.artty(&["agents", "--json"])))
+            .unwrap_or(Value::Null);
+        agents.as_array().is_some_and(|list| {
+            list.iter().any(|a| {
+                let pane = a["pane"].to_string();
+                thread(&scratch, &pane).iter().any(|(k, v)| {
+                    k == "Reply" && v["text"].as_str().is_some_and(|t| t.contains("in tab"))
+                })
+            })
+        })
+    });
+    // Asking nobody, from outside a pane: refused, saying so.
+    let out = scratch.artty(&["when", "--tab", &watched]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("who handles it"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_when_kept_in_a_restart() {
+    let (mut scratch, agent) = started();
+    let out = scratch.artty(&["new", "--background", "--", "sleep", "600"]);
+    let watched = stdout(&out);
+    let out = scratch.artty(&["when", "--tab", &watched, "--every", "--ask", &agent, "Check it."]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    scratch.restart();
+    wait_for("it back", || {
+        stdout(&scratch.artty(&["when", "--list"])).contains("every time it finishes")
+    });
+    assert!(stdout(&scratch.artty(&["when", "--list"])).ends_with("Check it."));
+    // And cancelled.
+    let id =
+        stdout(&scratch.artty(&["when", "--list"])).split_whitespace().next().unwrap().to_owned();
+    assert!(scratch.artty(&["when", "--cancel", &id]).status.success());
+    assert_eq!(stdout(&scratch.artty(&["when", "--list"])), "");
+}
+
+/// A tab's status, as `artty list` has it.
+fn status(scratch: &Scratch, pane: &str) -> String {
+    let out = scratch.artty(&["list", "--json"]);
+    let list: Value = serde_json::from_str(&stdout(&out)).unwrap_or(Value::Null);
+    let tabs = list.as_array().cloned().unwrap_or_default();
+    let tab = tabs.iter().find(|t| t["id"] == pane.parse::<u64>().unwrap_or(0));
+    tab.and_then(|t| t["status"].as_str()).unwrap_or_default().to_owned()
+}
+
+#[test]
+fn asleep_and_woken_into_its_conversation() {
+    let (scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "before"]);
+    assert_eq!(stdout(&out), "echo: before", "{}", stderr(&out));
+    let out = scratch.artty(&["sleep", &pane]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    wait_for("it to sleep", || status(&scratch, &pane) == "asleep");
+    // An ask wakes it, into the same conversation, and waits for it.
+    let out = scratch.artty(&["ask", "--tab", &pane, "--timeout", "30", "after"]);
+    assert_eq!(stdout(&out), "echo: after", "{}", stderr(&out));
+    let screen = stdout(&scratch.artty(&["read", "--tab", &pane, "--screen"]));
+    assert!(screen.contains("conversation fake-acp-session"), "{screen}");
+}
+
+#[test]
+fn a_new_build_taking_over() {
+    let (scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "before"]);
+    assert_eq!(stdout(&out), "echo: before", "{}", stderr(&out));
+    scratch.hand_over();
+    wait_for("the agent to run again", || {
+        stdout(&scratch.artty(&["agents", "--json"])).contains("claude-acp")
+    });
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "after"]);
+    assert_eq!(stdout(&out), "echo: after", "{}", stderr(&out));
+}

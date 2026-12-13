@@ -171,6 +171,11 @@ impl Conversation {
         self.phase
     }
 
+    /// The directory it runs in.
+    pub fn cwd(&self) -> &str {
+        &self.setup.cwd
+    }
+
     pub fn session(&self) -> Option<&str> {
         self.session.as_deref()
     }

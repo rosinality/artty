@@ -178,6 +178,9 @@ pub struct Session {
     reported_cwd: Option<PathBuf>,
     search: Option<(String, RegexSearch)>,
     term_config: Config,
+    /// How its program is ended, when it has no PTY of its own here (see
+    /// [`Session::on_end`]).
+    ender: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Session {
@@ -239,6 +242,7 @@ impl Session {
             reported_cwd: None,
             search: None,
             term_config,
+            ender: None,
         })
     }
 
@@ -254,9 +258,14 @@ impl Session {
         sink: Arc<dyn Fn(SessionId, Event) + Send + Sync>,
         mut resize: Box<dyn FnMut(TerminalSize) + Send>,
     ) -> io::Result<(Self, tty::RemoteEnds)> {
+        let events = options.events.unwrap_or(id);
         let answering = Arc::new(std::sync::RwLock::new(theme.clone()));
-        let proxy =
-            EventProxy { id, pty: Arc::new(OnceLock::new()), theme: answering.clone(), sink };
+        let proxy = EventProxy {
+            id: events,
+            pty: Arc::new(OnceLock::new()),
+            theme: answering.clone(),
+            sink,
+        };
         let (term, term_config) = new_term(&options, size, proxy.clone());
         let (remote, ends) = tty::Remote::new(Box::new(move |window: WindowSize| {
             resize(TerminalSize {
@@ -273,7 +282,7 @@ impl Session {
         event_loop.spawn();
         let session = Self {
             id,
-            events: id,
+            events,
             term,
             pty: sender,
             probe: None,
@@ -284,6 +293,7 @@ impl Session {
             reported_cwd: None,
             search: None,
             term_config,
+            ender: None,
         };
         Ok((session, ends))
     }
@@ -335,9 +345,14 @@ impl Session {
         use std::os::fd::{FromRawFd, OwnedFd};
         let SessionHandover { id, fd, pid, size, shell, reported_cwd, prompt_line } = handover;
         let redraw = snapshot.is_none();
+        let events = options.events.unwrap_or(id);
         let answering = Arc::new(std::sync::RwLock::new(theme.clone()));
-        let proxy =
-            EventProxy { id, pty: Arc::new(OnceLock::new()), theme: answering.clone(), sink };
+        let proxy = EventProxy {
+            id: events,
+            pty: Arc::new(OnceLock::new()),
+            theme: answering.clone(),
+            sink,
+        };
         let mut config = term_config();
         if let Some(scrollback) = options.scrollback {
             config.scrolling_history = scrollback;
@@ -378,6 +393,7 @@ impl Session {
             reported_cwd,
             search: None,
             term_config,
+            ender: None,
         })
     }
 
@@ -638,7 +654,12 @@ impl Session {
     /// pane's session (its first process's, the shell's, the foreground
     /// job's, background jobs'), or with `force`, kill them. Its reader then
     /// sees the first process exit.
-    pub fn end_programs(&self, force: bool) {
+    /// One with no PTY here ([`Session::remote`]) is ended as
+    /// [`Session::on_end`] said.
+    pub fn end_programs(&mut self, force: bool) {
+        if let Some(end) = self.ender.take() {
+            return end();
+        }
         let Some(pid) = self.shell_pid() else { return };
         // (Only while it's still ours: see `hang_up`.)
         if crate::process::parent_pid(pid) != Some(std::process::id() as i32) {
@@ -664,6 +685,18 @@ impl Session {
             // SAFETY: plain syscall, on the pane's own groups.
             unsafe { libc::killpg(group, signal) };
         }
+    }
+
+    /// How to end its program (one with no PTY here): when its programs
+    /// are ended ([`Session::end_programs`]), or it's dropped.
+    pub fn on_end(&mut self, end: Box<dyn FnOnce() + Send>) {
+        self.ender = Some(end);
+    }
+
+    /// Its program runs in this process (a conversation pane's), not on a
+    /// PTY: no foreground process says what runs, only the program does.
+    pub fn runs_here(&self) -> bool {
+        self.ender.is_some()
     }
 
     /// Let go of its PTY, its program having ended (a pane asleep): the
@@ -1039,6 +1072,9 @@ impl Drop for Session {
         // (A restart hands sessions over by `exec`, without dropping them.)
         if let Some(pid) = self.shell_pid() {
             hang_up(pid);
+        }
+        if let Some(end) = self.ender.take() {
+            end();
         }
         let _ = self.pty.send(Msg::Shutdown);
     }

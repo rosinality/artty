@@ -1,0 +1,696 @@
+//! The conversation in a terminal: drawn there as text, a message typed
+//! there (or an ask, typed in as a paste), Esc to interrupt, y / n to answer
+//! a permission request, ^T to hand it to the agent's terminal UI and back.
+//! What happens is told to the artty server as the agent's hooks would tell
+//! it (`Request::Status`), and permission requests are put to it
+//! (`Request::Approve`), on its socket.
+//!
+//! The terminal is the owner's ([`Screen`]): `artty acp`'s own (its stdin
+//! and stdout), or a pane the server draws into. So is reading its keys:
+//! the owner sends them in as [`Input::Keys`].
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+use artty_core::SessionId;
+use artty_core::control::{AgentState, Decision, HookEvent, Request, Response};
+use serde_json::Value;
+
+use crate::{Adapter, Conversation, Phase, Setup};
+
+/// Set for the adapter (and so the agent): its hooks don't report to artty,
+/// this does.
+pub const HOST_ENV: &str = "ARTTY_ACP_HOST";
+
+/// What comes in, in order.
+pub enum Input {
+    /// A message from the adapter (of this start: see `Tab::started`).
+    Rpc(u64, Value),
+    /// The adapter exited (or closed its output).
+    AdapterGone(u64),
+    Keys(Vec<u8>),
+    /// A permission request (the adapter's request id) put to artty, decided
+    /// there, or not (`None`: dismissed, expired, artty not running).
+    Decided(Value, Option<Decision>),
+    /// End it (its pane closed, or put to sleep).
+    Quit,
+}
+
+/// The terminal it's shown in.
+pub trait Screen {
+    fn write(&mut self, bytes: &[u8]);
+    /// Run the agent's terminal UI (`command`) on this terminal until it
+    /// ends, with `env` (without [`HOST_ENV`]). Keys typed meanwhile are
+    /// its, not sent as [`Input::Keys`].
+    fn terminal_ui(&mut self, command: &[String], env: &[(String, String)]) -> Result<(), String>;
+}
+
+/// What to run, and where to report.
+pub struct Options {
+    pub agent: String,
+    /// The adapter's command (the `acp` setting's).
+    pub adapter: String,
+    pub setup: Setup,
+    /// For the adapter (and the agent's terminal UI): the pane's.
+    pub env: Vec<(String, String)>,
+    /// The PATH the adapter's found on (the login shell's).
+    pub path: String,
+    /// Where the adapter's own messages go (not onto the terminal).
+    pub log: PathBuf,
+    /// The artty server's socket and this tab's id there; none: nothing
+    /// told.
+    pub artty: Option<(PathBuf, SessionId)>,
+}
+
+/// `artty acp`'s arguments: `[AGENT] [--resume ID | --fork ID] [--model M]
+/// [--mode MODE]`. `None`: help asked for.
+pub fn parse(args: &[String]) -> Result<Option<(String, Setup)>, String> {
+    let mut agent = "claude".to_owned();
+    let mut setup = Setup::default();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--resume" => {
+                setup.resume = Some(rest.next().ok_or("--resume: which conversation?")?.clone())
+            },
+            "--fork" => {
+                setup.fork = Some(rest.next().ok_or("--fork: which conversation?")?.clone())
+            },
+            "--model" => setup.model = Some(rest.next().ok_or("--model: which?")?.clone()),
+            "--mode" => setup.mode = Some(rest.next().ok_or("--mode: which?")?.clone()),
+            "-h" | "--help" => return Ok(None),
+            name if !name.starts_with('-') => agent = name.to_owned(),
+            other => return Err(format!("acp: unknown option {other}")),
+        }
+    }
+    if setup.resume.is_some() && setup.fork.is_some() {
+        return Err("acp: --resume or --fork, not both".into());
+    }
+    Ok(Some((agent, setup)))
+}
+
+pub const HELP: &str = "artty acp [AGENT] [--resume ID | --fork ID] [--model M] [--mode MODE]\n  \
+                        runs AGENT (claude) through its Agent Client Protocol adapter, in this \
+                        tab (--fork: on a copy of conversation ID):\n  Enter sends, Esc \
+                        interrupts, ^T opens the conversation in its terminal UI, ^D quits.\n  \
+                        The adapter's command is the `acp` setting (acp.AGENT).";
+
+/// The agent as artty names it: not its terminal UI's name (restoring a
+/// tab resumes it here, not there).
+fn reported_name(agent: &str) -> String {
+    format!("{agent}-acp")
+}
+
+/// The command for the agent's terminal UI, resuming a conversation.
+fn terminal_ui(agent: &str, session: &str) -> Option<Vec<String>> {
+    match agent {
+        "claude" => Some(vec!["claude".into(), "--resume".into(), session.into()]),
+        _ => None,
+    }
+}
+
+fn hook(event: &str) -> HookEvent {
+    HookEvent { event: event.to_owned(), ..Default::default() }
+}
+
+/// One request to the server at `socket`, and its answer.
+fn send(socket: &PathBuf, request: &Request, timeout: Duration) -> Result<Response, String> {
+    let mut stream = UnixStream::connect(socket).map_err(|err| err.to_string())?;
+    stream.set_read_timeout(Some(timeout)).map_err(|err| err.to_string())?;
+    let mut line = serde_json::to_string(request).map_err(|err| err.to_string())?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).map_err(|err| err.to_string())?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).map_err(|err| err.to_string())?;
+    serde_json::from_str(&reply).map_err(|err| err.to_string())
+}
+
+/// What's told to the artty server, in order, off the main loop.
+fn reporter(socket: PathBuf, tab: SessionId) -> Sender<Request> {
+    let (tx, rx) = mpsc::channel::<Request>();
+    std::thread::spawn(move || {
+        for mut request in rx {
+            if let Request::Status { tab: t, .. } = &mut request {
+                *t = Some(tab);
+            }
+            let _ = send(&socket, &request, Duration::from_secs(10));
+        }
+    });
+    tx
+}
+
+/// Run the conversation on `screen` till it's quit (^D, [`Input::Quit`]) or
+/// its adapter fails (kept on the screen, saying why, till a key). `events`
+/// sends into `rx`: the owner's keys go in by it too.
+pub fn run(
+    options: Options,
+    screen: &mut dyn Screen,
+    events: Sender<Input>,
+    rx: &Receiver<Input>,
+) -> Result<(), String> {
+    let Options { agent, adapter, setup, env, path, log, artty } = options;
+    let report = artty.as_ref().map(|(socket, tab)| reporter(socket.clone(), *tab));
+    let mut tab = Tab {
+        agent,
+        command: adapter,
+        env,
+        path,
+        log,
+        artty,
+        events,
+        adapter: None,
+        started: 0,
+        conversation: Conversation::new(setup),
+        report,
+        input: String::new(),
+        paste: None,
+        partial: Vec::new(),
+        unshown: String::new(),
+        asked: None,
+        quit: false,
+        failed: false,
+        screen,
+    };
+    // Pastes (and asks) come bracketed.
+    tab.screen.write(b"\x1b[?2004h");
+    tab.start()?;
+    tab.main(rx);
+    tab.adapter.take();
+    if tab.failed {
+        // Kept open, to be read.
+        let text = std::fs::read_to_string(&tab.log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        for line in &lines[lines.len().saturating_sub(15)..] {
+            tab.say(&format!("\x1b[2m{line}\x1b[0m"));
+        }
+        let shown =
+            format!("\x1b[2m(the adapter's log: {}) · a key closes this\x1b[0m", tab.log.display());
+        tab.say(&shown);
+        tab.status(AgentState::Idle, None, Some(hook("SessionEnd")));
+        while let Ok(input) = rx.recv() {
+            if matches!(input, Input::Keys(_) | Input::Quit) {
+                break;
+            }
+        }
+    } else {
+        let _ = std::fs::remove_file(&tab.log);
+    }
+    tab.status(AgentState::Idle, None, Some(hook("SessionEnd")));
+    // (Let the reporter finish.)
+    drop(tab.report.take());
+    std::thread::sleep(Duration::from_millis(200));
+    tab.screen.write(b"\x1b[?2004l\r\n");
+    Ok(())
+}
+
+struct Tab<'a> {
+    agent: String,
+    command: String,
+    env: Vec<(String, String)>,
+    path: String,
+    log: PathBuf,
+    artty: Option<(PathBuf, SessionId)>,
+    events: Sender<Input>,
+    adapter: Option<Adapter>,
+    /// How many times the adapter's been started (each hand-over back):
+    /// what an earlier one said is stale.
+    started: u64,
+    conversation: Conversation,
+    report: Option<Sender<Request>>,
+    /// The message being typed, and a paste coming in.
+    input: String,
+    paste: Option<Vec<u8>>,
+    /// What a read ended in the middle of (an escape, a paste's end).
+    partial: Vec<u8>,
+    /// What of the reply isn't shown yet (a line at a time).
+    unshown: String,
+    /// The connection a permission request waiting is put to artty on
+    /// (closed when it's answered here).
+    asked: Option<UnixStream>,
+    quit: bool,
+    /// The adapter failed (the tab's kept open to say why).
+    failed: bool,
+    screen: &'a mut dyn Screen,
+}
+
+impl Tab<'_> {
+    fn start(&mut self) -> Result<(), String> {
+        self.started += 1;
+        let (events, started) = (self.events.clone(), self.started);
+        let mut env = self.env.clone();
+        env.push((HOST_ENV.to_owned(), "1".to_owned()));
+        env.push(("PATH".to_owned(), self.path.clone()));
+        let cwd = PathBuf::from(&self.conversation_cwd());
+        let adapter = Adapter::start(&self.command, Some(&cwd), &env, Some(&self.log), move |m| {
+            let input = match m {
+                Some(message) => Input::Rpc(started, message),
+                None => Input::AdapterGone(started),
+            };
+            events.send(input).is_ok()
+        })?;
+        self.adapter = Some(adapter);
+        self.conversation.start();
+        self.flush();
+        self.say(&format!("\x1b[2mstarting {} …\x1b[0m", self.agent));
+        Ok(())
+    }
+
+    fn conversation_cwd(&self) -> String {
+        self.conversation.cwd().to_owned()
+    }
+
+    fn main(&mut self, rx: &Receiver<Input>) {
+        while !self.quit {
+            let Ok(input) = rx.recv() else { break };
+            match input {
+                Input::Rpc(started, _) | Input::AdapterGone(started) if started != self.started => {
+                },
+                Input::Rpc(_, message) => {
+                    self.conversation.receive(&message);
+                    self.flush();
+                },
+                Input::AdapterGone(_) => {
+                    if self.adapter.is_some() {
+                        self.say("\x1b[31mthe agent's adapter exited\x1b[0m");
+                        self.conversation.adapter_gone();
+                        self.flush();
+                        self.adapter.take();
+                        self.failed = true;
+                        self.quit = true;
+                    }
+                },
+                Input::Keys(keys) => self.keys(&keys),
+                Input::Decided(id, decision) => self.decided(id, decision),
+                Input::Quit => self.quit = true,
+            }
+        }
+    }
+
+    /// What the conversation has to send, sent; what happened, shown and
+    /// told to artty.
+    fn flush(&mut self) {
+        loop {
+            let outgoing = self.conversation.outgoing();
+            let events = self.conversation.events();
+            if outgoing.is_empty() && events.is_empty() {
+                return;
+            }
+            if let Some(adapter) = &mut self.adapter {
+                for message in &outgoing {
+                    adapter.write(message);
+                }
+            }
+            for event in events {
+                self.happened(event);
+            }
+        }
+    }
+
+    fn happened(&mut self, event: crate::Event) {
+        use crate::Event as E;
+        match event {
+            E::Error { what, text } => self.say(&format!("\x1b[31m{what}: {text}\x1b[0m")),
+            E::Failed => {
+                self.failed = true;
+                self.quit = true;
+            },
+            E::Ready { session, resumed } => {
+                let source = if resumed { "resume" } else { "startup" };
+                self.status(
+                    AgentState::Idle,
+                    None,
+                    Some(HookEvent { source: Some(source.into()), ..hook("SessionStart") }),
+                );
+                self.say(&format!(
+                    "\x1b[2m{} · conversation {} · Enter sends · Esc interrupts · ^T opens it in \
+                     its terminal UI · ^D quits\x1b[0m",
+                    self.agent,
+                    session.as_deref().unwrap_or("?")
+                ));
+            },
+            E::PromptSent { text } => {
+                self.say(&format!("\x1b[1m›\x1b[0m {text}"));
+                self.status(
+                    AgentState::Working,
+                    None,
+                    Some(HookEvent { prompt: Some(text), ..hook("UserPromptSubmit") }),
+                );
+            },
+            E::Queued { text } => self.say(&format!("\x1b[2m(after this turn) {text}\x1b[0m")),
+            E::OwnTurn => {
+                let notice = "<task-notification>\n<summary>The agent went on by itself (a \
+                              background task finished)</summary>\n</task-notification>";
+                self.status(
+                    AgentState::Working,
+                    None,
+                    Some(HookEvent { prompt: Some(notice.to_owned()), ..hook("UserPromptSubmit") }),
+                );
+                self.say("\x1b[2m(the agent goes on by itself)\x1b[0m");
+            },
+            E::Chunk { text, new_message } => {
+                if new_message {
+                    self.show_reply(true);
+                }
+                self.unshown.push_str(&text);
+                self.show_reply(false);
+            },
+            E::Doing(doing) => self.status(AgentState::Working, Some(doing), None),
+            E::ToolDone { name, input, title, failed } => {
+                self.show_reply(true);
+                let mark = if failed { "\x1b[31m✕\x1b[0m" } else { "\x1b[2m⏺\x1b[0m" };
+                self.say(&format!("{mark} \x1b[2m{title}\x1b[0m"));
+                if !failed && !name.is_empty() {
+                    // As Claude Code's PostToolUse: files changed, a
+                    // permission request answered.
+                    self.status(
+                        AgentState::Working,
+                        None,
+                        Some(HookEvent {
+                            tool_name: Some(name),
+                            tool_input: Some(input),
+                            ..hook("PostToolUse")
+                        }),
+                    );
+                } else {
+                    // (Not doing it any more.)
+                    self.status(AgentState::Working, None, None);
+                }
+            },
+            E::Permission { id, title, tool_name, tool_input } => {
+                self.show_reply(true);
+                self.say(&format!(
+                    "\x1b[33m? {title}: allow? y / n (or in artty, beside this tab)\x1b[0m"
+                ));
+                self.asked = self.put_to_artty(id, tool_name, tool_input);
+                self.status(AgentState::Waiting, Some(format!("Approve {title}?")), None);
+            },
+            E::PermissionAnswered { title, kind, working } => {
+                if let Some(stream) = self.asked.take() {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+                let shown = match kind.as_deref() {
+                    Some(k) if k.starts_with("allow") => "allowed",
+                    Some(_) => "denied",
+                    None => "cancelled",
+                };
+                self.say(&format!("\x1b[2m  {title} — {shown}\x1b[0m"));
+                if working {
+                    self.status(AgentState::Working, None, None);
+                }
+            },
+            E::TurnEnded { reply } => {
+                self.show_reply(true);
+                self.status(
+                    AgentState::Done,
+                    None,
+                    Some(HookEvent { reply: Some(reply), ..hook("Stop") }),
+                );
+            },
+            E::Interrupted { how } => {
+                self.show_reply(true);
+                self.say("\x1b[2m(interrupted)\x1b[0m");
+                self.asked = None;
+                self.status(
+                    AgentState::Idle,
+                    None,
+                    Some(HookEvent { reply: Some(how), ..hook("Interrupt") }),
+                );
+            },
+            E::Title(title) => self.screen.write(format!("\x1b]0;{title}\x07").as_bytes()),
+        }
+        self.prompt_line();
+    }
+
+    // --- What's shown -----------------------------------------------------
+
+    /// A line above the one being typed.
+    fn say(&mut self, line: &str) {
+        let text = format!("\r\x1b[2K{}\r\n", line.replace('\n', "\r\n"));
+        self.screen.write(text.as_bytes());
+        self.prompt_line();
+    }
+
+    fn prompt_line(&mut self) {
+        let phase = self.conversation.phase();
+        let waits = self.conversation.waits_for_permission();
+        let mark = match phase {
+            Phase::Working(_) if !waits => "\x1b[2m…\x1b[0m ",
+            _ if waits => "\x1b[33m?\x1b[0m ",
+            _ => "\x1b[1m›\x1b[0m ",
+        };
+        let shown = self.input.replace('\n', "⏎");
+        // Nothing typed, at work: what it's doing (dim, till typing).
+        let doing = match (self.conversation.doing(), phase) {
+            (Some(doing), Phase::Working(_)) if shown.is_empty() && !waits => {
+                let line = doing.lines().next().unwrap_or_default();
+                format!("\x1b[2m{}\x1b[0m", line.chars().take(100).collect::<String>())
+            },
+            _ => String::new(),
+        };
+        self.screen.write(format!("\r\x1b[2K{mark}{shown}{doing}").as_bytes());
+    }
+
+    /// The reply so far, its complete lines shown.
+    fn show_reply(&mut self, all: bool) {
+        while let Some(at) = self.unshown.find('\n') {
+            let line: String = self.unshown.drain(..=at).collect();
+            self.say(line.trim_end_matches('\n'));
+        }
+        if all && !self.unshown.is_empty() {
+            let line = std::mem::take(&mut self.unshown);
+            self.say(&line);
+        }
+    }
+
+    // --- Told to artty ----------------------------------------------------
+
+    fn status(&self, state: AgentState, message: Option<String>, hook: Option<HookEvent>) {
+        let Some(report) = &self.report else { return };
+        let _ = report.send(Request::Status {
+            tab: None,
+            state,
+            message,
+            agent_session: self.conversation.session().map(str::to_owned),
+            agent: Some(reported_name(&self.agent)),
+            hook,
+        });
+    }
+
+    /// A permission request put to artty, on a connection of its own: its
+    /// decision comes back as `Input::Decided`.
+    fn put_to_artty(&self, id: Value, tool_name: String, tool_input: Value) -> Option<UnixStream> {
+        let (socket, tab) = self.artty.as_ref()?;
+        let stream = UnixStream::connect(socket).ok()?;
+        let request = Request::Approve {
+            tab: Some(*tab),
+            agent: Some(reported_name(&self.agent)),
+            tool_name,
+            tool_input,
+            suggestions: Vec::new(),
+        };
+        let mut line = serde_json::to_string(&request).ok()?;
+        line.push('\n');
+        (&stream).write_all(line.as_bytes()).ok()?;
+        let reader = stream.try_clone().ok()?;
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let mut reply = String::new();
+            let _ = BufReader::new(reader).read_line(&mut reply);
+            let decision = match serde_json::from_str::<Response>(&reply) {
+                Ok(Response::Decision { decision }) => decision,
+                _ => None,
+            };
+            let _ = events.send(Input::Decided(id, decision));
+        });
+        Some(stream)
+    }
+
+    fn decided(&mut self, id: Value, decision: Option<Decision>) {
+        // Not decided in artty: it's for this tab (y / n), still.
+        let Some(decision) = decision else { return };
+        let kind = match (decision.allow, decision.permissions.is_empty()) {
+            (true, true) => "allow_once",
+            (true, false) => "allow_always",
+            (false, _) => "reject_once",
+        };
+        self.conversation.decide(&id, kind);
+        self.flush();
+    }
+
+    fn cancel(&mut self) {
+        self.conversation.cancel();
+        self.flush();
+    }
+
+    // --- Keys -------------------------------------------------------------
+
+    fn keys(&mut self, read: &[u8]) {
+        // (A key alone: Esc, as the user pressed it, not an escape's start.)
+        let alone = read == b"\x1b" && self.partial.is_empty();
+        let mut keys = std::mem::take(&mut self.partial);
+        keys.extend_from_slice(read);
+        let mut at = 0;
+        while at < keys.len() {
+            let rest = &keys[at..];
+            if let Some(paste) = &mut self.paste {
+                match find(rest, PASTE_END) {
+                    Some(end) => {
+                        paste.extend_from_slice(&rest[..end]);
+                        let paste = self.paste.take().unwrap();
+                        self.input.push_str(&String::from_utf8_lossy(&paste).replace('\r', "\n"));
+                        at += end + 6;
+                        self.prompt_line();
+                    },
+                    None => {
+                        // (The end may come split, in the next read.)
+                        let keep = (1..PASTE_END.len())
+                            .rev()
+                            .find(|&n| rest.ends_with(&PASTE_END[..n]))
+                            .unwrap_or(0);
+                        paste.extend_from_slice(&rest[..rest.len() - keep]);
+                        self.partial = rest[rest.len() - keep..].to_vec();
+                        at = keys.len();
+                    },
+                }
+                continue;
+            }
+            // An escape cut short by the read: the rest comes next.
+            if rest[0] == 0x1b && !alone && unfinished_escape(rest) {
+                self.partial = rest.to_vec();
+                break;
+            }
+            if rest.starts_with(b"\x1b[200~") {
+                self.paste = Some(Vec::new());
+                at += 6;
+                continue;
+            }
+            match rest[0] {
+                // Esc alone: interrupt. (Other escapes, as arrows: ignored.)
+                0x1b => {
+                    if alone {
+                        if matches!(self.conversation.phase(), Phase::Working(_)) {
+                            self.cancel();
+                        }
+                        at += 1;
+                    } else {
+                        // Skip the sequence: ESC [ ... final, or ESC x.
+                        let len = if rest[1] == b'[' || rest[1] == b'O' {
+                            rest[2..]
+                                .iter()
+                                .position(|b| (0x40..=0x7e).contains(b))
+                                .map_or(rest.len(), |p| p + 3)
+                        } else {
+                            2
+                        };
+                        at += len;
+                    }
+                    continue;
+                },
+                b'\r' | b'\n' => self.submit(),
+                // ^C: interrupt, else clear, else quit.
+                0x03 => {
+                    if matches!(self.conversation.phase(), Phase::Working(_)) {
+                        self.cancel();
+                    } else if !self.input.is_empty() {
+                        self.input.clear();
+                    } else {
+                        self.quit = true;
+                    }
+                },
+                0x04 if self.input.is_empty() => self.quit = true,
+                0x14 => self.hand_over(),
+                0x15 => self.input.clear(),
+                0x7f | 0x08 => {
+                    self.input.pop();
+                },
+                b'y' | b'n'
+                    if self.conversation.waits_for_permission() && self.input.is_empty() =>
+                {
+                    let kind = if rest[0] == b'y' { "allow_once" } else { "reject_once" };
+                    self.conversation.decide_waiting(kind);
+                    self.flush();
+                },
+                byte if byte >= 0x20 || byte == b'\t' => {
+                    // A character (UTF-8: its whole sequence).
+                    let len = match byte {
+                        0xf0.. => 4,
+                        0xe0.. => 3,
+                        0xc0.. => 2,
+                        _ => 1,
+                    }
+                    .min(rest.len());
+                    self.input.push_str(&String::from_utf8_lossy(&rest[..len]));
+                    at += len;
+                    self.prompt_line();
+                    continue;
+                },
+                _ => {},
+            }
+            at += 1;
+            self.prompt_line();
+        }
+    }
+
+    fn submit(&mut self) {
+        let text = std::mem::take(&mut self.input).trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.conversation.prompt(text);
+        self.flush();
+    }
+
+    /// ^T: the conversation to the agent's terminal UI on this terminal,
+    /// and back here once that's quit.
+    fn hand_over(&mut self) {
+        let (Phase::Idle, Some(session)) =
+            (self.conversation.phase(), self.conversation.session().map(str::to_owned))
+        else {
+            self.say("\x1b[2m(once the turn is over)\x1b[0m");
+            return;
+        };
+        let Some(command) = terminal_ui(&self.agent, &session) else {
+            self.say(&format!("\x1b[2m(no terminal UI known for {})\x1b[0m", self.agent));
+            return;
+        };
+        self.say(&format!("\x1b[2mopening it in {} (quit it to come back) …\x1b[0m", command[0]));
+        // One at a time: the adapter goes first.
+        self.adapter.take();
+        self.screen.write(b"\x1b[?2004l\r\n");
+        let mut env = self.env.clone();
+        env.push(("PATH".to_owned(), self.path.clone()));
+        let ran = self.screen.terminal_ui(&command, &env);
+        self.screen.write(b"\x1b[?2004h");
+        if let Err(err) = ran {
+            self.say(&format!("\x1b[31m{}: {err}\x1b[0m", command[0]));
+        }
+        self.say(&format!("\x1b[2mback from {} …\x1b[0m", command[0]));
+        if let Some(title) = self.conversation.title() {
+            let title = format!("\x1b]0;{title}\x07");
+            self.screen.write(title.as_bytes());
+        }
+        if let Err(err) = self.start() {
+            self.say(&format!("\x1b[31m{err}\x1b[0m"));
+            self.failed = true;
+            self.quit = true;
+        }
+    }
+}
+
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Whether `rest` (from an ESC) ends before its escape does.
+fn unfinished_escape(rest: &[u8]) -> bool {
+    match rest {
+        [_] => true,
+        [_, b'[' | b'O', tail @ ..] => !tail.iter().any(|b| (0x40..=0x7e).contains(b)),
+        _ => false,
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
