@@ -182,6 +182,9 @@ pub struct SavedPane {
     /// When it was put to sleep (Unix seconds).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slept_at: Option<u64>,
+    /// A new session's tab not started yet: reopened as one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

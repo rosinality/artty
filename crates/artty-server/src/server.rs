@@ -506,6 +506,9 @@ pub(crate) struct Server {
     /// whose program (`true`) has ended, shown as a conversation in
     /// `State::Draft` till `Input::Begin` starts it in its place.
     drafts: HashSet<PaneId>,
+    /// The folder each draft was opened in (beside the pane focused then):
+    /// its project, as first offered.
+    draft_dirs: HashMap<PaneId, PathBuf>,
     /// Drafts starting (their worktree being made): the key of the message
     /// starting each, so it starts once.
     drafts_starting: HashMap<PaneId, String>,
@@ -850,6 +853,7 @@ impl Server {
             conversation_log: HashMap::new(),
             drafts: HashSet::new(),
             drafts_starting: HashMap::new(),
+            draft_dirs: HashMap::new(),
             draft_notices: 0,
             received_keys: HashMap::new(),
             watching: HashSet::new(),
@@ -1016,6 +1020,17 @@ impl Server {
             .then(|| format!("{}{banner}", saved.scrollback).into_bytes());
         if saved.asleep && into.is_none() {
             return self.reopen_asleep(saved, initial_output);
+        }
+        // A new session's tab: one again (its `true` run anew).
+        if saved.draft && into.is_none() {
+            let spec = PaneSpec {
+                command: Some(vec!["true".to_owned()]),
+                cwd: saved.cwd.clone(),
+                title: Some("New session".to_owned()),
+            };
+            let id = self.spawn_pane(spec, None, None, defaults).ok()?;
+            self.made_draft(id, saved.cwd.clone());
+            return Some(id);
         }
         let program = saved.resume.clone().filter(|_| self.config.resume_programs);
         let agent = saved.agent.clone().filter(|_| self.config.resume_agents && program.is_none());
@@ -1509,21 +1524,34 @@ impl Server {
         window: WindowId,
         workspace: Option<WorkspaceId>,
     ) -> Result<PaneId, String> {
-        use artty_core::conversation::{Change, State};
         let spec = PaneSpec {
             command: Some(vec!["true".to_owned()]),
             cwd: None,
             title: Some("New session".to_owned()),
         };
+        let near = workspace
+            .and_then(|w| self.workspaces.get(&w)?.active_tab().map(|t| t.focused))
+            .or_else(|| self.window_focused_pane(window));
+        let dir = near.and_then(|near| self.panes.get(&near)?.session.cwd());
         let id = self.open_tab_running(window, workspace, spec, true, None)?;
+        self.made_draft(id, dir);
+        Ok(id)
+    }
+
+    /// Pane `id` (its program `true`) made a new session's tab, opened in
+    /// `dir`.
+    fn made_draft(&mut self, id: PaneId, dir: Option<PathBuf>) {
+        use artty_core::conversation::{Change, State};
         self.drafts.insert(id);
+        if let Some(dir) = dir {
+            self.draft_dirs.insert(id, dir);
+        }
         let started = Change::Started {
             agent: String::new(),
             parent: None,
             title: Some("New session".into()),
         };
         self.conversation_changed(id, vec![started, Change::State(State::Draft)]);
-        Ok(id)
     }
 
     /// Message `key` an app sent to `pane`'s conversation: said to be had
@@ -1661,6 +1689,11 @@ impl Server {
             let spec = PaneSpec { command: None, cwd: Some(dir), title: None };
             (spec, Some(Record { argv: vec![program], cwd: None, first: false }))
         } else {
+            if !self.config.acp_in_server {
+                let why = "conversations run in terminals here (acp-in-server is off): \
+                           start it with artty new --agent";
+                return self.draft_failed(pane, &key, why.to_owned());
+            }
             let mut command = vec![format!("{agent}-acp")];
             self.acp_command(&mut command, false);
             if command.len() == 1 {
@@ -1670,6 +1703,7 @@ impl Server {
             (PaneSpec { command: Some(command), cwd: Some(dir), title: None }, None)
         };
         self.drafts.remove(&pane);
+        self.draft_dirs.remove(&pane);
         if let Err(why) = self.spawn_pane_as(Some(pane), spec, None, None, &defaults, program) {
             self.drafts.insert(pane);
             if let Some(tree) = tree {
@@ -1684,8 +1718,13 @@ impl Server {
         if terminal {
             // No conversation: the draft's is over (the message, had).
             self.conversation_changed(pane, vec![Change::Received(key), Change::Ended]);
-        } else if let Some(input) = self.keyed_message(pane, key, text, files)
-            && let Some(handle) = self.conversations.get(&pane)
+        } else if let Some(input) = {
+            // Started (said with its message's being had, so the app never
+            // takes that for a draft that didn't start).
+            let starting = Change::State(artty_core::conversation::State::Starting);
+            self.conversation_changed(pane, vec![starting]);
+            self.keyed_message(pane, key, text, files)
+        } && let Some(handle) = self.conversations.get(&pane)
         {
             // (Held till the agent's ready, as any message then.)
             handle.input(input);
@@ -2441,6 +2480,7 @@ impl Server {
         // own to say so).
         if self.drafts.remove(&pane) {
             self.drafts_starting.remove(&pane);
+            self.draft_dirs.remove(&pane);
             self.conversation_changed(pane, vec![artty_core::conversation::Change::Ended]);
         }
         for run in self.runs.extract_if(.., |run| run.pane == pane) {
@@ -3409,9 +3449,14 @@ impl Server {
             // (Conversations had: read from their transcripts, off the loop.)
             Request::RecentFolders { near } => {
                 let mut folders: Vec<PathBuf> = Vec::new();
-                let near = near.and_then(|n| self.panes.get(&n)).and_then(|p| p.session.cwd());
+                let near = near.and_then(|n| {
+                    self.draft_dirs.get(&n).cloned().or_else(|| self.panes.get(&n)?.session.cwd())
+                });
                 folders.extend(near);
-                folders.extend(self.panes.values().filter_map(|p| p.session.cwd()));
+                // (The panes used last first.)
+                let mut panes: Vec<&Pane> = self.panes.values().collect();
+                panes.sort_by_key(|p| std::cmp::Reverse(p.active));
+                folders.extend(panes.iter().filter_map(|p| p.session.cwd()));
                 let live: HashSet<String> = self
                     .panes
                     .values()
@@ -6682,6 +6727,13 @@ impl Server {
                             pane: Some(*id),
                             thread: self.threads.key_of(*id),
                             ..p.saved(0)
+                        },
+                        // (A new session's tab: one again, its `true` anew.)
+                        _ if self.drafts.contains(id) => SavedPane {
+                            title: Some("New session".to_owned()),
+                            cwd: self.draft_dirs.get(id).cloned(),
+                            draft: true,
+                            ..SavedPane::default()
                         },
                         true => SavedPane {
                             pane: Some(*id),

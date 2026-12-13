@@ -332,7 +332,14 @@ impl WindowView {
             "enter" if !modifiers.platform => {
                 let attached =
                     self.conversations.attachments.get(&pane).is_some_and(|a| !a.is_empty());
-                if draft.text.trim().is_empty() && !attached {
+                let is_draft = cx
+                    .global::<Shared>()
+                    .conversations
+                    .get(&pane)
+                    .is_some_and(|s| s.state == Some(artty_core::conversation::State::Draft));
+                // (A draft starts with nothing written too: an agent in its
+                // terminal UI takes no message.)
+                if draft.text.trim().is_empty() && !attached && !is_draft {
                     *draft = Default::default();
                 } else {
                     let text = std::mem::take(&mut draft.text);

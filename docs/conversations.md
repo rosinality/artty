@@ -692,10 +692,14 @@ opens in its terminal UI instead (no message); one not installed offers
 its install. The choices go with it: what the pane header shows. If it
 can't start (no such folder, not a git folder, a bad branch, no adapter),
 the tab stays a draft, says why, and the message is back in the box.
-Closed, nothing ran; a worktree it made is removed as `artty new
---worktree`'s are. Drafts aren't kept across a restart or a new build
-(their pane's `true` is gone). The choices are the app's (not other
-windows', not across its restart).
+Started, the tab is said to be starting in the same batch as its message's
+being had (so an app never takes it for one that failed). Closed, nothing
+ran; a worktree it made is removed as `artty new --worktree`'s are. A
+restart or a new build reopens it as a draft (`SavedPane::draft`), in the
+folder it was opened in. Its Project's first choice is that folder (the
+pane focused when it was opened), then the panes used last. The choices
+made in it are the app's (not other windows', not across its restart).
+Not built: Tab between its controls, Esc closing an empty one.
 
 ### Messages during a turn (steering)
 

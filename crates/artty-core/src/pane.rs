@@ -786,6 +786,7 @@ impl Pane {
             resume: self.resume.as_ref().and_then(|r| r.best()).cloned(),
             asleep: false,
             slept_at: None,
+            draft: false,
         }
     }
 

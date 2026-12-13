@@ -45,13 +45,19 @@ impl Setup {
         self.folder.as_deref().or_else(|| self.folders.as_ref()?.first()?.path.to_str())
     }
 
-    fn git(&self) -> bool {
+    /// Whether its folder is in a git repository (`local`: the tab's on
+    /// this Mac, so a folder typed or chosen can be looked at here; on
+    /// another machine its server says when it starts).
+    fn git(&self, local: bool) -> bool {
         let Some(folder) = self.folder() else { return false };
         match self.folders.as_ref().and_then(|f| f.iter().find(|f| f.path.to_str() == Some(folder)))
         {
             Some(found) => found.git,
             // (One typed or chosen: as far as can be told here.)
-            None => std::path::Path::new(folder).ancestors().any(|d| d.join(".git").exists()),
+            None if local => {
+                std::path::Path::new(folder).ancestors().any(|d| d.join(".git").exists())
+            },
+            None => true,
         }
     }
 }
@@ -159,7 +165,7 @@ impl WindowView {
         if terminal && !offer.terminal {
             return false;
         }
-        let worktree = setup.worktree.then(|| {
+        let worktree = (setup.worktree && setup.git(ids::server_of(pane) == LOCAL)).then(|| {
             self.conversations
                 .forms
                 .get(&(pane, DRAFT_FORM))
@@ -357,7 +363,7 @@ impl WindowView {
         }
         // Where: the folder itself, or a new worktree of it (a branch).
         let worktree = setup.is_some_and(|s| s.worktree);
-        let git = setup.is_some_and(Setup::git);
+        let git = setup.is_some_and(|s| s.git(ids::server_of(pane) == LOCAL));
         let branch = self
             .conversations
             .forms

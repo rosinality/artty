@@ -508,8 +508,10 @@ fn standing(change: &Change) -> Option<u8> {
 /// by one would (but outputs' earlier bytes).
 pub fn merge_into(waiting: &mut Vec<Change>, change: Change) {
     match change {
+        // (What an app sent and is waiting to hear was had stays: it's not
+        // the conversation's.)
         Change::Started { .. } => {
-            waiting.clear();
+            waiting.retain(|c| matches!(c, Change::Received(_)));
             waiting.push(change);
         },
         Change::Child { session, change } => {
@@ -944,6 +946,16 @@ mod tests {
             Change::State(State::Idle { stop: None }),
         ]);
         assert_eq!((merged, waiting), (one_by_one, 2));
+    }
+
+    #[test]
+    fn what_an_app_was_said_to_have_outlasts_a_new_start() {
+        let mut waiting = Vec::new();
+        merge_into(&mut waiting, Change::Received("k".into()));
+        merge_into(&mut waiting, Change::Title("old".into()));
+        let started = Change::Started { agent: "claude".into(), parent: None, title: None };
+        merge_into(&mut waiting, started.clone());
+        assert_eq!(waiting, [Change::Received("k".into()), started]);
     }
 
     #[test]

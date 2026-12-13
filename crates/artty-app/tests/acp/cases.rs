@@ -1826,3 +1826,164 @@ fn a_new_session_that_cant_start_stays_a_draft() {
         }
     }
 }
+
+#[test]
+fn a_started_draft_is_never_taken_for_one_that_failed() {
+    use artty_core::conversation::{Change, Shown, State};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, app, pane) = with_a_draft();
+    let id: u64 = pane.parse().unwrap();
+    // (Another app, following every change as it comes.)
+    let (other, events) = numbered(&scratch);
+    other.watch_conversations_since(Vec::new()).unwrap();
+    let work = scratch.dir.join("project");
+    std::fs::create_dir_all(&work).unwrap();
+    app.client.conversation_input(id, begin("claude", &work, None, "s1", "hello")).unwrap();
+    // When it hears the message was had, the tab isn't a draft any more.
+    let mut shown = Shown::default();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "never had: {shown:?}");
+        let Ok(artty_client::Event::ConversationAt(numbered)) = events.recv_timeout(left) else {
+            continue;
+        };
+        if numbered.changed.pane != id {
+            continue;
+        }
+        if numbered.changed.whole {
+            shown = Shown::default();
+        }
+        for change in &numbered.changed.changes {
+            shown.apply(change);
+        }
+        if numbered.changed.changes.contains(&Change::Received("s1".into())) {
+            assert_ne!(shown.state, Some(State::Draft), "{shown:?}");
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_draft_opened_in_its_agents_terminal_ui() {
+    use artty_core::conversation::Input;
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, mut app, pane) = with_a_draft();
+    let id: u64 = pane.parse().unwrap();
+    let work = scratch.dir.join("project");
+    std::fs::create_dir_all(&work).unwrap();
+    // (`env`: a program, as an agent's terminal UI would be, that ends.)
+    let input = Input::Begin {
+        agent: "env".into(),
+        cwd: work.display().to_string(),
+        worktree: None,
+        terminal: true,
+        key: "t1".into(),
+        text: String::new(),
+        files: Vec::new(),
+    };
+    app.client.conversation_input(id, input).unwrap();
+    // No conversation: the draft's ended; the tab, a terminal, still there.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "the draft's conversation not ended");
+        if let Ok(artty_client::Event::Conversation(changed)) =
+            app.events.recv_timeout(Duration::from_millis(200))
+            && changed.pane == id
+            && changed.changes.contains(&artty_core::conversation::Change::Ended)
+        {
+            break;
+        }
+    }
+    assert!(panes_listed(&scratch).contains(&pane));
+    let _ = &mut app;
+}
+
+#[test]
+fn a_drafts_project_is_the_folder_it_was_opened_beside() {
+    use artty_core::control::{Request, Response};
+    if !IN_SERVER {
+        return;
+    }
+    let scratch = Scratch::with_config(&config(&format!(
+        "[acp]\nclaude = \"ARTTY_BIN='{ARTTY}' python3 '{ADAPTER}'\"\n"
+    )));
+    let (a, b) = (scratch.dir.join("a"), scratch.dir.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    // (Each says its folder, as a shell does: OSC 7; this test's shells
+    // can't be asked the OS's way.)
+    let new_in = |dir: &std::path::Path| {
+        let dir = dir.display().to_string();
+        let script = format!("printf '\\033]7;file://localhost{dir}\\007'; sleep 100");
+        let out = scratch.artty(&["new", "--background", "--cwd", &dir, "--", "sh", "-c", &script]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let pane = stdout(&out);
+        wait_for("its folder said", || {
+            stdout(&scratch.artty(&["list", "--json"])).contains(&format!("\"cwd\": \"{dir}\""))
+        });
+        pane
+    };
+    // B's pane focused, though A's is the newer.
+    let older = new_in(&b);
+    new_in(&a);
+    let out = scratch.artty(&["focus", &older]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let app = Watching::new(&scratch);
+    app.client.list_windows().unwrap();
+    let window = loop {
+        if let Ok(artty_client::Event::Windows(windows)) =
+            app.events.recv_timeout(Duration::from_secs(10))
+        {
+            break windows[0].window;
+        }
+    };
+    let before = panes_listed(&scratch);
+    app.client.new_draft_tab(window, None).unwrap();
+    wait_for("the draft", || panes_listed(&scratch).len() > before.len());
+    let draft: u64 =
+        panes_listed(&scratch).into_iter().find(|p| !before.contains(p)).unwrap().parse().unwrap();
+    let Ok(Response::Folders { folders }) =
+        app.client.control(&Request::RecentFolders { near: Some(draft) })
+    else {
+        panic!("no folders");
+    };
+    let first = std::fs::canonicalize(&folders[0].path).unwrap();
+    assert_eq!(first, std::fs::canonicalize(&b).unwrap(), "{folders:?}");
+}
+
+#[test]
+fn a_draft_kept_across_a_restart() {
+    use artty_core::conversation::State;
+    if !IN_SERVER {
+        return;
+    }
+    let (mut scratch, app, pane) = with_a_draft();
+    drop(app);
+    scratch.restart();
+    // Reopened: a draft again (its tab, "New session").
+    let mut app = Watching::new(&scratch);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(Instant::now() < deadline, "no draft after the restart: {:?}", app.shown);
+        if app.shown.values().any(|s| s.state == Some(State::Draft)) {
+            break;
+        }
+        if let Ok(artty_client::Event::Conversation(changed)) =
+            app.events.recv_timeout(Duration::from_millis(200))
+        {
+            let shown = app.shown.entry(changed.pane).or_default();
+            if changed.whole {
+                *shown = Default::default();
+            }
+            for change in &changed.changes {
+                shown.apply(change);
+            }
+        }
+    }
+    let _ = pane;
+}
