@@ -1362,6 +1362,7 @@ impl Server {
                     socket: &self.socket,
                     cli_dir: self.cli_dir.as_deref(),
                     updates: self.conversation_updates(id),
+                    version: self.config.acp_version,
                 };
                 let (session, handle) = crate::conversations::start(
                     start,

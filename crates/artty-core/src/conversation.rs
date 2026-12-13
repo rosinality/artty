@@ -209,11 +209,9 @@ pub struct Shown {
 impl Shown {
     pub fn apply(&mut self, change: &Change) {
         match change {
+            // (Told again from its start: what was shown goes.)
             Change::Started { agent, title, .. } => {
-                self.agent = agent.clone();
-                if title.is_some() {
-                    self.title = title.clone();
-                }
+                *self = Shown { agent: agent.clone(), title: title.clone(), ..Shown::default() };
             },
             Change::State(state) => self.state = Some(state.clone()),
             Change::Item { id, item } => match self.items.iter_mut().find(|(i, _)| i == id) {
@@ -221,8 +219,12 @@ impl Shown {
                 None => self.items.push((id.clone(), item.clone())),
             },
             Change::Chunk { id, text } => {
-                if let Some((_, Item::Agent { text: shown } | Item::Thought { text: shown })) =
-                    self.items.iter_mut().find(|(i, _)| i == id)
+                if let Some((
+                    _,
+                    Item::Agent { text: shown }
+                    | Item::Thought { text: shown }
+                    | Item::User { text: shown, .. },
+                )) = self.items.iter_mut().find(|(i, _)| i == id)
                 {
                     shown.push_str(text);
                 }

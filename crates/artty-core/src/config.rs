@@ -97,6 +97,10 @@ pub struct Config {
     /// Run those agents in the server itself (a conversation pane, see
     /// docs/artty-code.md); off, by `artty acp` in a terminal.
     pub acp_in_server: bool,
+    /// The Agent Client Protocol version to ask adapters for: 1, or 2 (a
+    /// preview: conversations resumed with their history, turns as the
+    /// agent says they go). An adapter may agree to less.
+    pub acp_version: u8,
     /// How many agents deep agents may start agents (`artty new --task`
     /// from an agent's pane); 0: no limit.
     pub max_agent_depth: usize,
@@ -432,6 +436,7 @@ impl Default for Config {
             max_agent_depth: 2,
             headless_tasks: true,
             acp_in_server: true,
+            acp_version: 1,
             acp: BTreeMap::from([(
                 "claude".to_owned(),
                 "npx -y @agentclientprotocol/claude-agent-acp@0.109.0".to_owned(),

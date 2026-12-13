@@ -34,6 +34,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     };
     setup.cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
     let (config, _) = artty_core::Config::load();
+    setup.version = config.acp_version;
     let adapter = config
         .acp
         .get(&agent)

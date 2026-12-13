@@ -265,15 +265,13 @@ pub fn run(
         unshown: String::new(),
         updates,
         told: Told::default(),
-        asked: None,
+        asked: Vec::new(),
         quit: false,
         failed: false,
         screen,
     };
     // Pastes (and asks) come bracketed.
     tab.screen.write(b"\x1b[?2004h");
-    let started = Change::Started { agent: tab.agent.clone(), parent: None, title: None };
-    tab.tell(vec![started, Change::State(Shown::Starting)]);
     tab.start()?;
     finish(tab, rx);
     Ok(())
@@ -329,14 +327,14 @@ pub fn resume(
         unshown: state.unshown,
         updates,
         told: state.shown,
-        asked: None,
+        asked: Vec::new(),
         quit: false,
         failed: false,
         screen,
     };
     // A permission request waiting: put to artty again (what it was put to
     // went with the earlier build).
-    if let Some(waiting) = tab.conversation.permission_waiting() {
+    for waiting in tab.conversation.permissions_waiting() {
         tab.happened(waiting);
     }
     tab.prompt_line();
@@ -403,7 +401,7 @@ struct Tab<'a> {
     told: Told,
     /// The connection a permission request waiting is put to artty on
     /// (closed when it's answered here).
-    asked: Option<UnixStream>,
+    asked: Vec<(Value, UnixStream)>,
     quit: bool,
     /// The adapter failed (the tab's kept open to say why).
     failed: bool,
@@ -440,6 +438,11 @@ impl Tab<'_> {
             group.store(adapter.group().unwrap_or(0), Ordering::SeqCst);
         }
         self.adapter = Some(adapter);
+        // The conversation told again from its start: as it's resumed, the
+        // adapter replays it.
+        self.told = Told::default();
+        let started = Change::Started { agent: self.agent.clone(), parent: None, title: None };
+        self.tell(vec![started, Change::State(Shown::Starting)]);
         self.conversation.start();
         self.flush();
         self.say(&format!("\x1b[2mstarting {} …\x1b[0m", self.agent));
@@ -627,7 +630,7 @@ impl Tab<'_> {
                 );
                 self.say("\x1b[2m(the agent goes on by itself)\x1b[0m");
             },
-            E::Chunk { text, new_message } => {
+            E::Chunk { text, new_message, .. } => {
                 if new_message {
                     self.show_reply(true);
                 }
@@ -636,6 +639,32 @@ impl Tab<'_> {
             },
             E::Doing(doing) => self.status(AgentState::Working, Some(doing), None),
             E::Tool { .. } => {},
+            E::Message { text, new_message, .. } => {
+                // (One said again whole can't be drawn again: what it said
+                // first stays on the screen.)
+                if new_message {
+                    self.show_reply(true);
+                    self.unshown.push_str(&text);
+                    self.show_reply(true);
+                }
+            },
+            E::Plan { entries, .. } => {
+                self.show_reply(true);
+                for (text, status) in entries {
+                    let mark = match status.as_str() {
+                        "completed" => "☑",
+                        "in_progress" => "▸",
+                        _ => "☐",
+                    };
+                    self.say(&format!("\x1b[2m{mark} {text}\x1b[0m"));
+                }
+            },
+            E::Subagent { title, .. } => {
+                self.show_reply(true);
+                self.say(&format!("\x1b[2m↳ {title}\x1b[0m"));
+            },
+            // Told as data only (see `Event::Replay`).
+            E::UserText { .. } | E::Replay(_) | E::Replayed => {},
             E::ToolDone { name, input, title, failed } => {
                 self.show_reply(true);
                 let mark = if failed { "\x1b[31m✕\x1b[0m" } else { "\x1b[2m⏺\x1b[0m" };
@@ -662,11 +691,14 @@ impl Tab<'_> {
                 self.say(&format!(
                     "\x1b[33m? {title}: allow? y / n (or in artty, beside this tab)\x1b[0m"
                 ));
-                self.asked = self.put_to_artty(id, tool_name, tool_input);
+                if let Some(stream) = self.put_to_artty(id.clone(), tool_name, tool_input) {
+                    self.asked.push((id, stream));
+                }
                 self.status(AgentState::Waiting, Some(format!("Approve {title}?")), None);
             },
-            E::PermissionAnswered { title, kind, working } => {
-                if let Some(stream) = self.asked.take() {
+            E::PermissionAnswered { id, title, kind, working } => {
+                if let Some(at) = self.asked.iter().position(|(asked, _)| *asked == id) {
+                    let (_, stream) = self.asked.remove(at);
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                 }
                 let shown = match kind.as_deref() {
@@ -690,7 +722,7 @@ impl Tab<'_> {
             E::Interrupted { how } => {
                 self.show_reply(true);
                 self.say("\x1b[2m(interrupted)\x1b[0m");
-                self.asked = None;
+                self.asked.clear();
                 self.status(
                     AgentState::Idle,
                     None,
@@ -981,9 +1013,10 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// What's been told of the conversation as data: its items' numbering, and
-/// which are under way (the reply being written, the permission request
-/// waiting). Carried across a hand-over with it ([`State`]).
+/// What's been told of the conversation as data: its items, by the agent's
+/// ids where it has them (else numbered), and which are under way (the
+/// reply being written, the permission requests waiting). Carried across a
+/// hand-over with it ([`State`]).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Told {
     next: u64,
@@ -991,8 +1024,15 @@ pub struct Told {
     last: Option<String>,
     /// The reply being written, its item's id.
     reply: Option<String>,
-    /// The permission request waiting: its item's id, request id, title.
-    permission: Option<(String, u64, String)>,
+    /// The user's message being replayed, its item's id.
+    #[serde(default)]
+    user: Option<String>,
+    /// The agent's messages told of, by item id.
+    #[serde(default)]
+    said: std::collections::HashSet<String>,
+    /// The permission requests waiting: request, item id, title.
+    #[serde(default)]
+    permissions: Vec<(Value, String, String)>,
 }
 
 impl Told {
@@ -1030,16 +1070,43 @@ impl Told {
                 let notice = self.notice("The agent went on by itself.".into());
                 vec![notice, Change::State(Shown::Running)]
             },
-            E::Chunk { text, new_message } => match &self.reply {
-                // The same message, nothing told since: added to.
-                Some(id) if !new_message && self.last.as_ref() == Some(id) => {
-                    vec![Change::Chunk { id: id.clone(), text: text.clone() }]
-                },
-                _ => {
-                    let id = self.id("a");
-                    self.reply = Some(id.clone());
-                    vec![self.item(id, Item::Agent { text: text.clone() })]
-                },
+            E::Chunk { id, text, new_message } => {
+                let item = match id {
+                    Some(id) => format!("a:{id}"),
+                    // (No id: one message while nothing else is told.)
+                    None => match &self.reply {
+                        Some(reply) if !new_message && self.last.as_ref() == Some(reply) => {
+                            reply.clone()
+                        },
+                        _ => self.id("a"),
+                    },
+                };
+                self.reply = Some(item.clone());
+                if self.said.contains(&item) {
+                    vec![Change::Chunk { id: item, text: text.clone() }]
+                } else {
+                    self.said.insert(item.clone());
+                    vec![self.item(item, Item::Agent { text: text.clone() })]
+                }
+            },
+            E::Message { id, text, .. } => {
+                let item = format!("a:{id}");
+                self.reply = Some(item.clone());
+                self.said.insert(item.clone());
+                vec![self.item(item, Item::Agent { text: text.clone() })]
+            },
+            E::UserText { id, text, new_message } => {
+                let item = match (id, &self.user) {
+                    (Some(id), _) => format!("u:{id}"),
+                    (None, Some(user)) if !new_message => user.clone(),
+                    (None, _) => self.id("u"),
+                };
+                if self.user.as_ref() == Some(&item) && !new_message {
+                    vec![Change::Chunk { id: item, text: text.clone() }]
+                } else {
+                    self.user = Some(item.clone());
+                    vec![self.item(item, Item::User { text: text.clone(), from: None })]
+                }
             },
             E::Doing(_) | E::ToolDone { .. } => Vec::new(),
             E::Tool { id, title, kind, status } => {
@@ -1047,6 +1114,8 @@ impl Told {
                     Some("in_progress") => ToolStatus::Running,
                     Some("completed") => ToolStatus::Done,
                     Some("failed") => ToolStatus::Failed,
+                    Some("cancelled") => ToolStatus::Cancelled,
+                    Some("paused") => ToolStatus::Paused,
                     _ => ToolStatus::Pending,
                 };
                 let tool = Item::Tool {
@@ -1058,10 +1127,30 @@ impl Told {
                 };
                 vec![self.item(format!("t:{id}"), tool)]
             },
+            E::Plan { id, entries } => {
+                let entries = entries
+                    .iter()
+                    .map(|(text, status)| artty_core::conversation::PlanEntry {
+                        text: text.clone(),
+                        status: status.clone(),
+                    })
+                    .collect();
+                vec![self.item(format!("plan:{id}"), Item::Plan { entries })]
+            },
+            E::Subagent { session, title } => {
+                let tool = Item::Tool {
+                    title: title.clone(),
+                    kind: Some("subagent".into()),
+                    status: ToolStatus::Running,
+                    content: Vec::new(),
+                    child: Some(session.clone()),
+                };
+                vec![self.item(format!("s:{session}"), tool)]
+            },
             E::Permission { id, title, .. } => {
                 let item_id = format!("p:{id}");
                 let request = id.as_u64().unwrap_or(0);
-                self.permission = Some((item_id.clone(), request, title.clone()));
+                self.permissions.push((id.clone(), item_id.clone(), title.clone()));
                 let item = Item::Permission {
                     request,
                     title: title.clone(),
@@ -1070,9 +1159,10 @@ impl Told {
                 };
                 vec![self.item(item_id, item), Change::State(Shown::NeedsYou)]
             },
-            E::PermissionAnswered { kind, working, .. } => {
-                let mut changes = self.permission_decided(kind.as_deref().unwrap_or("cancelled"));
-                if *working {
+            E::PermissionAnswered { id, kind, working, .. } => {
+                let decided = kind.as_deref().unwrap_or("cancelled");
+                let mut changes = self.permission_decided(Some(id), decided);
+                if *working && self.permissions.is_empty() {
                     changes.push(Change::State(Shown::Running));
                 }
                 changes
@@ -1081,23 +1171,33 @@ impl Told {
                 vec![Change::State(Shown::Idle { stop: Some("end_turn".into()) })]
             },
             E::Interrupted { how } => {
-                let mut changes = self.permission_decided("cancelled");
+                let mut changes = self.permission_decided(None, "cancelled");
                 changes.push(Change::State(Shown::Idle { stop: Some(how.clone()) }));
                 changes
             },
             E::Title(title) => vec![Change::Title(title.clone())],
+            E::Replay(event) => self.changes(event),
+            E::Replayed => vec![Change::Replayed],
         }
     }
 
-    fn permission_decided(&mut self, decided: &str) -> Vec<Change> {
-        let Some((id, request, title)) = self.permission.take() else { return Vec::new() };
-        let item = Item::Permission {
-            request,
-            title,
-            options: Vec::new(),
-            decided: Some(decided.to_owned()),
-        };
-        // (Not `item`: it changes one told before, not the last.)
-        vec![Change::Item { id, item }]
+    /// The permission request `id` (none: every one waiting) decided.
+    fn permission_decided(&mut self, id: Option<&Value>, decided: &str) -> Vec<Change> {
+        let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.permissions)
+            .into_iter()
+            .partition(|(request, _, _)| id.is_none_or(|id| id == request));
+        self.permissions = waiting;
+        done.into_iter()
+            .map(|(request, id, title)| {
+                let item = Item::Permission {
+                    request: request.as_u64().unwrap_or(0),
+                    title,
+                    options: Vec::new(),
+                    decided: Some(decided.to_owned()),
+                };
+                // (Not `item`: it changes one told before, not the last.)
+                Change::Item { id, item }
+            })
+            .collect()
     }
 }

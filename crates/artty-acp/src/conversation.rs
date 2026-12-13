@@ -1,7 +1,29 @@
 //! What an adapter's messages mean, and what to send it: a conversation's
-//! start (new, loaded, or a copy), its turns (sent, the agent's own,
+//! start (new, resumed, or a copy), its turns (sent, the agent's own,
 //! interrupted), its tools' use, and its permission requests. No I/O: see
 //! the crate's documentation.
+//!
+//! It speaks ACP v1 or v2, as the adapter agrees ([`Setup::version`] is the
+//! most it asks for). What differs:
+//!
+//! - **A turn's end.** v1: the answer to `session/prompt`. v2: the
+//!   foreground state (`state_update`) going to `idle`, with its stop
+//!   reason; the answer only says the message went in.
+//! - **The agent's own turns** (after a background task). v1: guessed (it
+//!   speaks while idle; its cost comes at the end). v2: `state_update`
+//!   says so.
+//! - **Resuming.** v1: `session/load`. v2: `session/resume`, replaying the
+//!   conversation from its start, then `replay_complete`. Either way, the
+//!   replay is told as [`Event::Replay`]: for the conversation's data, not
+//!   for drawing again (a restored tab shows it already) nor for artty's
+//!   hooks.
+//! - **Permission requests.** v2's say their own `title`, and what they're
+//!   for as a `subject`; the agent may withdraw one (`$/cancel_request`).
+//! - **Settings.** v2 has no modes: the mode is a config option.
+//!
+//! Subagents' sessions (v2's `subagent_update`, and updates for another
+//! session) are kept apart: one is told as an item of the conversation,
+//! and nothing of its own changes this conversation's turn.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -21,13 +43,17 @@ pub struct Setup {
     /// Its permission mode (`default`, `acceptEdits`, `plan`, ...), else
     /// the agent's own setting.
     pub mode: Option<String>,
+    /// The protocol version to ask for (1 or 2; 0 is 1). The adapter may
+    /// agree to less.
+    #[serde(default)]
+    pub version: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     /// Starting the adapter, or its session.
     Starting,
-    /// Loading a conversation: the adapter replays it, already shown.
+    /// Loading a conversation: the adapter replays it.
     Loading,
     Idle,
     /// A turn: from a message sent (`true`), or the agent's own (a
@@ -59,9 +85,23 @@ pub enum Event {
     },
     /// The agent went on by itself (a background task finished).
     OwnTurn,
-    /// Some of the agent's message; the first of a new one (`new_message`)
-    /// ends the one before.
+    /// Some of the agent's message `id` (the agent's, if it said); the first
+    /// of a new one (`new_message`) ends the one before.
     Chunk {
+        id: Option<String>,
+        text: String,
+        new_message: bool,
+    },
+    /// The agent's message `id` whole: new (`new_message`), or in place of
+    /// what it said of it so far.
+    Message {
+        id: String,
+        text: String,
+        new_message: bool,
+    },
+    /// Some of a user's message, replayed (see [`Event::Replay`]).
+    UserText {
+        id: Option<String>,
         text: String,
         new_message: bool,
     },
@@ -69,7 +109,7 @@ pub enum Event {
     Doing(String),
     /// A tool call, new or changed: its id, title, kind (`read`, `edit`,
     /// `execute`, …) and status (`pending`, `in_progress`, `completed`,
-    /// `failed`).
+    /// `failed`, `cancelled`, `paused`).
     Tool {
         id: String,
         title: String,
@@ -84,6 +124,16 @@ pub enum Event {
         title: String,
         failed: bool,
     },
+    /// Its plan, whole: each entry's text and status.
+    Plan {
+        id: String,
+        entries: Vec<(String, String)>,
+    },
+    /// A subagent (a session of its own), new or changed.
+    Subagent {
+        session: String,
+        title: String,
+    },
     /// It asks permission: answered by [`Conversation::decide`] (or
     /// cancelled with the turn).
     Permission {
@@ -93,8 +143,10 @@ pub enum Event {
         tool_input: Value,
     },
     /// A permission request answered: an option of `kind` (`allow_once`,
-    /// ...) or cancelled (`None`); `working`: the turn goes on.
+    /// ...) or cancelled (`None`: by the user, or withdrawn by the agent);
+    /// `working`: the turn goes on.
     PermissionAnswered {
+        id: Value,
         title: String,
         kind: Option<String>,
         working: bool,
@@ -104,12 +156,17 @@ pub enum Event {
         reply: String,
     },
     /// The turn ended early: `interrupted`, `failed`, `ended` (the adapter
-    /// gone). A permission request waiting goes with it.
+    /// gone). The permission requests waiting go with it.
     Interrupted {
         how: String,
     },
     /// The conversation's title, as the agent named it.
     Title(String),
+    /// What the conversation said before, replayed as it's resumed: for
+    /// its data only (it's on the screen already, and it's no news).
+    Replay(Box<Event>),
+    /// The replay's over: what follows is live.
+    Replayed,
 }
 
 /// What a request to the adapter was, for its answer.
@@ -134,12 +191,20 @@ struct Permission {
     tool_input: Value,
 }
 
+fn one() -> u8 {
+    1
+}
+
 /// It's all its state: serialized, it carries on in another process (a
 /// new server build taking over), what to send and what happened aside
 /// (taken by then).
 #[derive(Serialize, Deserialize)]
 pub struct Conversation {
     setup: Setup,
+    /// The protocol version the adapter agreed to (a build before v2 spoke
+    /// only v1).
+    #[serde(default = "one")]
+    version: u8,
     session: Option<String>,
     phase: Phase,
     next_id: u64,
@@ -150,8 +215,17 @@ pub struct Conversation {
     doing: Option<String>,
     /// Tools in use: name, input and title, by call id.
     tools: HashMap<String, (String, Value, String)>,
-    permission: Option<Permission>,
+    /// The permission requests waiting, oldest first.
+    #[serde(default)]
+    permissions: Vec<Permission>,
     title: Option<String>,
+    /// v2: it said it's at work while it was being loaded (resumed mid-turn).
+    #[serde(default)]
+    working_on_load: bool,
+    /// Replaying: the last message's kind and id (chunks of one message go
+    /// together).
+    #[serde(default)]
+    replayed: Option<(String, Option<String>)>,
     #[serde(skip)]
     outgoing: Vec<Value>,
     #[serde(skip)]
@@ -162,6 +236,7 @@ impl Conversation {
     pub fn new(setup: Setup) -> Self {
         Self {
             setup,
+            version: 1,
             session: None,
             phase: Phase::Starting,
             next_id: 0,
@@ -170,8 +245,10 @@ impl Conversation {
             reply: (None, String::new()),
             doing: None,
             tools: HashMap::new(),
-            permission: None,
+            permissions: Vec::new(),
             title: None,
+            working_on_load: false,
+            replayed: None,
             outgoing: Vec::new(),
             events: Vec::new(),
         }
@@ -193,6 +270,11 @@ impl Conversation {
         self.phase
     }
 
+    /// The protocol version the adapter agreed to.
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
     /// The directory it runs in.
     pub fn cwd(&self) -> &str {
         &self.setup.cwd
@@ -211,18 +293,20 @@ impl Conversation {
     }
 
     pub fn waits_for_permission(&self) -> bool {
-        self.permission.is_some()
+        !self.permissions.is_empty()
     }
 
-    /// The permission request waiting, as [`Event::Permission`] told it.
-    pub fn permission_waiting(&self) -> Option<Event> {
-        let p = self.permission.as_ref()?;
-        Some(Event::Permission {
-            id: p.id.clone(),
-            title: p.title.clone(),
-            tool_name: p.tool_name.clone(),
-            tool_input: p.tool_input.clone(),
-        })
+    /// The permission requests waiting, as [`Event::Permission`] told them.
+    pub fn permissions_waiting(&self) -> Vec<Event> {
+        self.permissions
+            .iter()
+            .map(|p| Event::Permission {
+                id: p.id.clone(),
+                title: p.title.clone(),
+                tool_name: p.tool_name.clone(),
+                tool_input: p.tool_input.clone(),
+            })
+            .collect()
     }
 
     // --- Its start ----------------------------------------------------------
@@ -233,13 +317,23 @@ impl Conversation {
         self.next_id = 0;
         self.asked.clear();
         self.phase = Phase::Starting;
-        let capabilities =
-            json!({ "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false });
-        self.request(
-            "initialize",
-            json!({ "protocolVersion": 1, "clientCapabilities": capabilities }),
-            Asked::Initialize,
-        );
+        self.permissions.clear();
+        self.initialize(self.setup.version.max(1));
+    }
+
+    fn initialize(&mut self, version: u8) {
+        let params = if version >= 2 {
+            let info = json!({ "name": "artty", "version": env!("CARGO_PKG_VERSION") });
+            json!({ "protocolVersion": 2, "info": info, "capabilities": {} })
+        } else {
+            let capabilities = json!({
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false,
+            });
+            json!({ "protocolVersion": 1, "clientCapabilities": capabilities })
+        };
+        self.version = version;
+        self.request("initialize", params, Asked::Initialize);
     }
 
     /// The adapter's gone: a turn at work ends with it.
@@ -262,15 +356,19 @@ impl Conversation {
         }
     }
 
-    /// Interrupt the turn (a permission request waiting, cancelled).
+    /// Interrupt the turn (the permission requests waiting, cancelled).
     pub fn cancel(&mut self) {
         let Some(session) = self.session.clone() else { return };
-        if let Some(permission) = self.permission.take() {
-            self.answer_permission(permission, None);
+        // (v2: the agent withdraws the requests its turn no longer needs.)
+        if self.version < 2 {
+            for permission in std::mem::take(&mut self.permissions) {
+                self.answer_permission(permission, None);
+            }
         }
         self.notify("session/cancel", json!({ "sessionId": session }));
-        // A turn of the agent's own has no answer to say it's over: over now.
-        if self.phase == Phase::Working(false) {
+        // v1: a turn of the agent's own has no answer to say it's over:
+        // over now. (v2's ends as any turn does, said by its state.)
+        if self.version < 2 && self.phase == Phase::Working(false) {
             self.interrupted("interrupted");
         }
     }
@@ -278,15 +376,16 @@ impl Conversation {
     /// Answer the permission request `id` (if it still waits): an option of
     /// `kind` (`allow_once`, `allow_always`, `reject_once`, ...).
     pub fn decide(&mut self, id: &Value, kind: &str) {
-        if self.permission.as_ref().is_some_and(|p| &p.id == id) {
-            let permission = self.permission.take().unwrap();
+        if let Some(at) = self.permissions.iter().position(|p| &p.id == id) {
+            let permission = self.permissions.remove(at);
             self.answer_permission(permission, Some(kind));
         }
     }
 
-    /// Answer the permission request waiting, whichever it is.
+    /// Answer the oldest permission request waiting.
     pub fn decide_waiting(&mut self, kind: &str) {
-        if let Some(permission) = self.permission.take() {
+        if !self.permissions.is_empty() {
+            let permission = self.permissions.remove(0);
             self.answer_permission(permission, Some(kind));
         }
     }
@@ -304,7 +403,28 @@ impl Conversation {
             },
             (Some(method), Some(id)) => self.requested(&method, id.clone(), &message["params"]),
             (Some(method), None) if method == "session/update" => {
+                // Another session's (a subagent's): not this conversation's.
+                let session = message.pointer("/params/sessionId").and_then(Value::as_str);
+                if let (Some(theirs), Some(ours)) = (session, self.session.as_deref())
+                    && theirs != ours
+                {
+                    return;
+                }
                 self.update(&message["params"]["update"])
+            },
+            // A request of the agent's withdrawn (v2): a permission request
+            // no longer needed.
+            (Some(method), None) if method == "$/cancel_request" => {
+                let id = &message["params"]["requestId"];
+                if let Some(at) = self.permissions.iter().position(|p| &p.id == id) {
+                    let permission = self.permissions.remove(at);
+                    self.events.push(Event::PermissionAnswered {
+                        id: permission.id,
+                        title: permission.title,
+                        kind: None,
+                        working: matches!(self.phase, Phase::Working(_)),
+                    });
+                }
             },
             // (Others, as the account's sign-in status: not shown, not kept.)
             _ => {},
@@ -334,12 +454,18 @@ impl Conversation {
 
     fn answered(&mut self, asked: Asked, message: &Value) {
         if let Some(error) = message.get("error") {
+            // Asked for v2 by an adapter that won't have it: v1, then.
+            if asked == Asked::Initialize && self.version >= 2 {
+                self.initialize(1);
+                return;
+            }
             let text = error.get("message").and_then(Value::as_str).unwrap_or("failed");
             self.events.push(Event::Error { what: format!("{asked:?}"), text: text.to_owned() });
             match asked {
                 Asked::Initialize | Asked::NewSession | Asked::LoadSession => {
                     self.events.push(Event::Failed)
                 },
+                // (v2: it never went in, and its turn never started.)
                 Asked::Prompt => self.interrupted("failed"),
                 Asked::Other => {},
             }
@@ -349,6 +475,10 @@ impl Conversation {
         let cwd = self.setup.cwd.clone();
         match asked {
             Asked::Initialize => {
+                self.version = match result.get("protocolVersion").and_then(Value::as_u64) {
+                    Some(2..) if self.version >= 2 => 2,
+                    _ => 1,
+                };
                 if let Some(source) = self.setup.fork.take() {
                     // A copy: the adapter's to make (it copies the
                     // transcript); it starts as a new conversation.
@@ -362,11 +492,20 @@ impl Conversation {
                 match self.setup.resume.clone().or(self.session.clone()) {
                     Some(session) => {
                         self.phase = Phase::Loading;
-                        self.request(
-                            "session/load",
-                            json!({ "sessionId": session, "cwd": cwd, "mcpServers": [] }),
-                            Asked::LoadSession,
-                        );
+                        self.replayed = None;
+                        self.working_on_load = false;
+                        let (method, params) = if self.version >= 2 {
+                            let from = json!({ "type": "start" });
+                            let params = json!({
+                                "sessionId": session, "cwd": cwd, "replayFrom": from,
+                            });
+                            ("session/resume", params)
+                        } else {
+                            let params =
+                                json!({ "sessionId": session, "cwd": cwd, "mcpServers": [] });
+                            ("session/load", params)
+                        };
+                        self.request(method, params, Asked::LoadSession);
                     },
                     None => self.request(
                         "session/new",
@@ -384,24 +523,30 @@ impl Conversation {
                     .or(self.session.clone());
                 self.session = session.clone();
                 self.phase = Phase::Idle;
-                if let (Some(model), Some(session)) = (self.setup.model.clone(), &session) {
-                    self.request(
-                        "session/set_config_option",
-                        json!({ "sessionId": session, "configId": "model", "value": model }),
-                        Asked::Other,
-                    );
+                if self.replayed.take().is_some() {
+                    self.events.push(Event::Replayed);
                 }
-                if let (Some(mode), Some(session)) = (self.setup.mode.clone(), &session) {
-                    self.request(
-                        "session/set_mode",
-                        json!({ "sessionId": session, "modeId": mode }),
-                        Asked::Other,
-                    );
+                if let Some(session) = &session {
+                    let model = self.setup.model.clone();
+                    let mode = self.setup.mode.clone();
+                    for (config, value) in [("model", model), ("mode", mode)] {
+                        let Some(value) = value else { continue };
+                        self.set_option(session, config, &value);
+                    }
                 }
                 self.events.push(Event::Ready { session, resumed: asked == Asked::LoadSession });
-                self.next_queued();
+                if std::mem::take(&mut self.working_on_load) {
+                    // Resumed while it was at work: on with it.
+                    self.own_turn();
+                } else {
+                    self.next_queued();
+                }
             },
             Asked::Prompt => {
+                // v2: it went in; its turn's end is its state's to say.
+                if self.version >= 2 {
+                    return;
+                }
                 let reason = result.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn");
                 if reason == "cancelled" {
                     self.interrupted("interrupted");
@@ -413,33 +558,61 @@ impl Conversation {
         }
     }
 
+    fn set_option(&mut self, session: &str, config: &str, value: &str) {
+        let (method, params) = match (self.version, config) {
+            (2.., _) => (
+                "session/set_config_option",
+                json!({ "sessionId": session, "configId": config, "type": "id", "value": value }),
+            ),
+            (_, "mode") => ("session/set_mode", json!({ "sessionId": session, "modeId": value })),
+            _ => (
+                "session/set_config_option",
+                json!({ "sessionId": session, "configId": config, "value": value }),
+            ),
+        };
+        self.request(method, params, Asked::Other);
+    }
+
     fn requested(&mut self, method: &str, id: Value, params: &Value) {
         if method != "session/request_permission" {
-            self.refuse(&id, "not supported by artty acp");
+            self.refuse(&id, "not supported by artty");
             return;
         }
-        let call = &params["toolCall"];
+        // v2: what it's for is its subject (a tool call's); v1: the tool
+        // call itself.
+        let call = params
+            .pointer("/subject/toolCall")
+            .or_else(|| params.get("toolCall"))
+            .cloned()
+            .unwrap_or(Value::Null);
         let call_id = call.get("toolCallId").and_then(Value::as_str).unwrap_or_default();
         let known = self.tools.get(call_id).cloned();
+        let command = params
+            .pointer("/subject/command")
+            .and_then(Value::as_str)
+            .map(|command| ("Bash".to_owned(), json!({ "command": command })));
         let tool_name = call
             .pointer("/_meta/claudeCode/toolName")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .or(known.as_ref().map(|k| k.0.clone()))
+            .or(command.as_ref().map(|c| c.0.clone()))
             .unwrap_or_else(|| "a tool".to_owned());
         let tool_input = call
             .get("rawInput")
             .cloned()
             .or(known.as_ref().map(|k| k.1.clone()))
+            .or(command.map(|c| c.1))
             .unwrap_or(Value::Null);
         let title = call
             .get("title")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .or(known.map(|k| k.2))
+            .or(known.map(|k| k.2).filter(|t| !t.is_empty()))
+            .or(params.get("title").and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_else(|| tool_name.clone());
         let options = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
-        self.permission = Some(Permission {
+        self.permissions.push(Permission {
             id: id.clone(),
             title: title.clone(),
             options,
@@ -465,6 +638,7 @@ impl Conversation {
         };
         self.answer(&permission.id, json!({ "outcome": outcome }));
         self.events.push(Event::PermissionAnswered {
+            id: permission.id,
             title: permission.title,
             kind: kind.map(str::to_owned),
             working: matches!(self.phase, Phase::Working(_)),
@@ -473,18 +647,19 @@ impl Conversation {
 
     fn update(&mut self, update: &Value) {
         let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or_default();
-        // A conversation loading is replayed: shown already, or before.
-        if self.phase == Phase::Loading || self.phase == Phase::Starting {
-            return;
+        match self.phase {
+            Phase::Starting => return,
+            Phase::Loading => return self.replay(kind, update),
+            _ => {},
         }
         let text = |key: &str| update.get(key).and_then(Value::as_str).map(str::to_owned);
-        // The agent at work with no message sent: its own turn.
-        if self.phase == Phase::Idle
+        // v1: the agent at work with no message sent: its own turn. (v2
+        // says so: `state_update`.)
+        if self.version < 2
+            && self.phase == Phase::Idle
             && matches!(kind, "agent_message_chunk" | "tool_call" | "agent_thought_chunk")
         {
-            self.phase = Phase::Working(false);
-            self.reply = (None, String::new());
-            self.events.push(Event::OwnTurn);
+            self.own_turn();
         }
         match kind {
             "agent_message_chunk" => {
@@ -493,68 +668,203 @@ impl Conversation {
                 let new_message = id != self.reply.0;
                 if new_message {
                     // A new message: the turn's last so far.
-                    self.reply = (id, String::new());
+                    self.reply = (id.clone(), String::new());
                 }
                 self.reply.1.push_str(chunk);
-                self.events.push(Event::Chunk { text: chunk.to_owned(), new_message });
+                self.events.push(Event::Chunk { id, text: chunk.to_owned(), new_message });
             },
-            "tool_call" | "tool_call_update" => {
-                let Some(call) = text("toolCallId") else { return };
-                let entry = self
-                    .tools
-                    .entry(call.clone())
-                    .or_insert_with(|| (String::new(), Value::Null, String::new()));
-                if let Some(name) =
-                    update.pointer("/_meta/claudeCode/toolName").and_then(Value::as_str)
-                {
-                    entry.0 = name.to_owned();
-                }
-                if let Some(input) = update.get("rawInput").filter(|v| !v.is_null()) {
-                    entry.1 = input.clone();
-                }
-                if let Some(title) = text("title").filter(|t| !t.is_empty()) {
-                    entry.2 = title;
-                }
-                let status = text("status");
-                let finished = matches!(status.as_deref(), Some("completed" | "failed"));
-                self.events.push(Event::Tool {
-                    id: call.clone(),
-                    title: entry.2.clone(),
-                    kind: text("kind"),
-                    status: status.clone(),
-                });
-                // What it's doing now (a tool's generic title, as
-                // "Terminal", comes first: its own, with its input, next).
-                let doing = entry.2.clone();
-                if !finished
-                    && !doing.is_empty()
-                    && self.permission.is_none()
-                    && self.doing.as_deref() != Some(doing.as_str())
-                {
-                    self.doing = Some(doing.clone());
-                    self.events.push(Event::Doing(doing));
-                }
-                if finished {
-                    self.doing = None;
-                    let (name, input, title) = self.tools.remove(&call).unwrap_or_default();
-                    let failed = status.as_deref() == Some("failed");
-                    self.events.push(Event::ToolDone { name, input, title, failed });
-                }
+            // v2: a message whole (in place of what's been said of it).
+            "agent_message" => {
+                let Some(id) = text("messageId") else { return };
+                let whole = content_text(update.get("content"));
+                let new_message = self.reply.0.as_deref() != Some(id.as_str());
+                self.reply = (Some(id.clone()), whole.clone());
+                self.events.push(Event::Message { id, text: whole, new_message });
             },
+            "tool_call" | "tool_call_update" => self.tool(update),
+            "plan" | "plan_update" => self.plan(update),
+            "subagent_update" => self.subagent(update),
             "session_info_update" => {
                 if let Some(title) = text("title") {
                     self.title = Some(title.clone());
                     self.events.push(Event::Title(title));
                 }
             },
-            // The end of a turn of the agent's own: its cost, once it's done.
+            // v2: the foreground's state (only changes count: it may say
+            // the same again).
+            "state_update" => match update.get("state").and_then(Value::as_str) {
+                Some("running" | "requires_action") if self.phase == Phase::Idle => self.own_turn(),
+                Some("idle") if matches!(self.phase, Phase::Working(_)) => {
+                    match update.get("stopReason").and_then(Value::as_str) {
+                        Some("cancelled") => self.interrupted("interrupted"),
+                        Some("error") => {
+                            let text = update
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("failed");
+                            let what = "Turn".to_owned();
+                            self.events.push(Event::Error { what, text: text.to_owned() });
+                            self.interrupted("failed")
+                        },
+                        _ => self.turn_ended(),
+                    }
+                },
+                _ => {},
+            },
+            // v1: the end of a turn of the agent's own: its cost, once it's
+            // done.
             "usage_update"
-                if self.phase == Phase::Working(false) && update.get("cost").is_some() =>
+                if self.version < 2
+                    && self.phase == Phase::Working(false)
+                    && update.get("cost").is_some() =>
             {
                 self.turn_ended()
             },
             _ => {},
         }
+    }
+
+    fn tool(&mut self, update: &Value) {
+        let text = |key: &str| update.get(key).and_then(Value::as_str).map(str::to_owned);
+        let Some(call) = text("toolCallId") else { return };
+        let entry = self
+            .tools
+            .entry(call.clone())
+            .or_insert_with(|| (String::new(), Value::Null, String::new()));
+        if let Some(name) = update.pointer("/_meta/claudeCode/toolName").and_then(Value::as_str) {
+            entry.0 = name.to_owned();
+        }
+        if let Some(input) = update.get("rawInput").filter(|v| !v.is_null()) {
+            entry.1 = input.clone();
+        }
+        if let Some(title) = text("title").filter(|t| !t.is_empty()) {
+            entry.2 = title;
+        }
+        let status = text("status");
+        let finished = matches!(status.as_deref(), Some("completed" | "failed" | "cancelled"));
+        self.events.push(Event::Tool {
+            id: call.clone(),
+            title: entry.2.clone(),
+            kind: text("kind"),
+            status: status.clone(),
+        });
+        // What it's doing now (a tool's generic title, as "Terminal", comes
+        // first: its own, with its input, next).
+        let doing = entry.2.clone();
+        if !finished
+            && !doing.is_empty()
+            && self.permissions.is_empty()
+            && self.doing.as_deref() != Some(doing.as_str())
+        {
+            self.doing = Some(doing.clone());
+            self.events.push(Event::Doing(doing));
+        }
+        if finished {
+            self.doing = None;
+            let (name, input, title) = self.tools.remove(&call).unwrap_or_default();
+            let failed = status.as_deref() != Some("completed");
+            self.events.push(Event::ToolDone { name, input, title, failed });
+        }
+    }
+
+    /// v1's `plan` (its entries), or v2's `plan_update` (a checklist by its
+    /// id, or Markdown).
+    fn plan(&mut self, update: &Value) {
+        let plan = update.get("plan").unwrap_or(update);
+        let id = plan.get("planId").and_then(Value::as_str).unwrap_or("plan").to_owned();
+        let entries = match plan.get("entries").and_then(Value::as_array) {
+            Some(entries) => entries
+                .iter()
+                .map(|e| {
+                    let text = e.get("content").and_then(Value::as_str).unwrap_or_default();
+                    let status = e.get("status").and_then(Value::as_str).unwrap_or("pending");
+                    (text.to_owned(), status.to_owned())
+                })
+                .collect(),
+            None => {
+                let text = plan.get("content").and_then(Value::as_str).unwrap_or_default();
+                vec![(text.to_owned(), "pending".to_owned())]
+            },
+        };
+        self.events.push(Event::Plan { id, entries });
+    }
+
+    fn subagent(&mut self, update: &Value) {
+        let Some(session) = update.get("sessionId").and_then(Value::as_str) else { return };
+        let title = update
+            .get("title")
+            .or_else(|| update.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or("a subagent");
+        self.events.push(Event::Subagent { session: session.to_owned(), title: title.to_owned() });
+    }
+
+    /// The conversation so far, replayed as it's loaded: told for its data
+    /// ([`Event::Replay`]), and nothing else changes for it.
+    fn replay(&mut self, kind: &str, update: &Value) {
+        let id = update.get("messageId").and_then(Value::as_str).map(str::to_owned);
+        let message = |this: &mut Self, of: &str| {
+            let key = Some((of.to_owned(), id.clone()));
+            // (Chunks with no id go together while one kind follows another.)
+            let new_message = this.replayed != key || id.is_none() && this.replayed.is_none();
+            this.replayed = key;
+            new_message
+        };
+        let event = match kind {
+            "user_message_chunk" | "agent_message_chunk" => {
+                let text = update.pointer("/content/text").and_then(Value::as_str).unwrap_or("");
+                let new_message = message(self, kind);
+                let text = text.to_owned();
+                match kind {
+                    "user_message_chunk" => Event::UserText { id, text, new_message },
+                    _ => Event::Chunk { id, text, new_message },
+                }
+            },
+            "user_message" | "agent_message" => {
+                let Some(message_id) = id.clone() else { return };
+                let text = content_text(update.get("content"));
+                message(self, kind);
+                match kind {
+                    "user_message" => {
+                        Event::UserText { id: Some(message_id), text, new_message: true }
+                    },
+                    _ => Event::Message { id: message_id, text, new_message: true },
+                }
+            },
+            "tool_call" | "tool_call_update" => {
+                let text = |key: &str| update.get(key).and_then(Value::as_str).map(str::to_owned);
+                let Some(id) = text("toolCallId") else { return };
+                let title = text("title").unwrap_or_default();
+                Event::Tool { id, title, kind: text("kind"), status: text("status") }
+            },
+            "plan" | "plan_update" => {
+                self.plan(update);
+                let Some(plan) = self.events.pop() else { return };
+                plan
+            },
+            "subagent_update" => {
+                self.subagent(update);
+                let Some(subagent) = self.events.pop() else { return };
+                subagent
+            },
+            "session_info_update" => {
+                let Some(title) = update.get("title").and_then(Value::as_str) else { return };
+                self.title = Some(title.to_owned());
+                Event::Title(title.to_owned())
+            },
+            // v2: the state after the replay (resumed mid-turn, it's at
+            // work).
+            "state_update" => {
+                let state = update.get("state").and_then(Value::as_str);
+                self.working_on_load = matches!(state, Some("running" | "requires_action"));
+                return;
+            },
+            _ => return,
+        };
+        if self.replayed.is_none() {
+            self.replayed = Some((String::new(), None));
+        }
+        self.events.push(Event::Replay(Box::new(event)));
     }
 
     // --- Turns ------------------------------------------------------------
@@ -572,6 +882,12 @@ impl Conversation {
         );
     }
 
+    fn own_turn(&mut self) {
+        self.phase = Phase::Working(false);
+        self.reply = (None, String::new());
+        self.events.push(Event::OwnTurn);
+    }
+
     fn turn_ended(&mut self) {
         self.doing = None;
         self.phase = Phase::Idle;
@@ -583,7 +899,7 @@ impl Conversation {
     fn interrupted(&mut self, how: &str) {
         self.doing = None;
         self.phase = Phase::Idle;
-        self.permission = None;
+        self.permissions.clear();
         self.events.push(Event::Interrupted { how: how.to_owned() });
         self.next_queued();
     }
@@ -592,6 +908,17 @@ impl Conversation {
         if let Some(text) = self.queued.pop_front() {
             self.send_prompt(text);
         }
+    }
+}
+
+/// The text of a message's content (v2's array of blocks, or one block).
+fn content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::Array(blocks)) => {
+            blocks.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect()
+        },
+        Some(block) => block.get("text").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        None => String::new(),
     }
 }
 
@@ -669,9 +996,9 @@ mod tests {
             quiet(c.events()),
             [
                 Event::PromptSent { text: "hello".into() },
-                Event::Chunk { text: "one ".into(), new_message: true },
-                Event::Chunk { text: "two".into(), new_message: false },
-                Event::Chunk { text: "last".into(), new_message: true },
+                Event::Chunk { id: Some("m1".into()), text: "one ".into(), new_message: true },
+                Event::Chunk { id: Some("m1".into()), text: "two".into(), new_message: false },
+                Event::Chunk { id: Some("m2".into()), text: "last".into(), new_message: true },
                 Event::TurnEnded { reply: "last".into() },
             ]
         );
@@ -737,6 +1064,7 @@ mod tests {
         assert_eq!(
             quiet(c.events()),
             [Event::PermissionAnswered {
+                id: json!("p1"),
                 title: "Edit notes.txt".into(),
                 kind: Some("allow_once".into()),
                 working: true,
@@ -798,7 +1126,11 @@ mod tests {
             quiet(c.events()),
             [
                 Event::OwnTurn,
-                Event::Chunk { text: "done in the background".into(), new_message: true },
+                Event::Chunk {
+                    id: Some("m1".into()),
+                    text: "done in the background".into(),
+                    new_message: true,
+                },
                 Event::TurnEnded { reply: "done in the background".into() },
             ]
         );
@@ -878,12 +1210,20 @@ mod tests {
         assert_eq!(out[0].0, "session/load");
         assert_eq!(out[0].1["params"]["sessionId"], "old");
         assert_eq!(c.phase(), Phase::Loading);
-        // The replay isn't news.
+        // The replay: told as such, for its data only.
         c.receive(&chunk("m1", "said before"));
         c.receive(&answer(2, Value::Null));
         assert_eq!(
             quiet(c.events()),
-            [Event::Ready { session: Some("old".into()), resumed: true }]
+            [
+                Event::Replay(Box::new(Event::Chunk {
+                    id: Some("m1".into()),
+                    text: "said before".into(),
+                    new_message: true,
+                })),
+                Event::Replayed,
+                Event::Ready { session: Some("old".into()), resumed: true },
+            ]
         );
         assert_eq!(c.session(), Some("old"));
         // Started again (back from the terminal UI): loaded again.
@@ -936,5 +1276,254 @@ mod tests {
         );
         let out = c.outgoing();
         assert_eq!(out[0]["error"]["code"], -32601);
+    }
+
+    // --- v2 ----------------------------------------------------------------
+
+    fn state(state: &str, stop: Option<&str>) -> Value {
+        let mut body = json!({ "sessionUpdate": "state_update", "state": state });
+        if let Some(stop) = stop {
+            body["stopReason"] = json!(stop);
+        }
+        update(body)
+    }
+
+    /// Started on v2, on a new conversation `s1`; its events taken.
+    fn ready_v2() -> Conversation {
+        let mut c = Conversation::new(Setup { version: 2, ..setup() });
+        c.start();
+        let out = sent(&mut c);
+        assert_eq!(out[0].1["params"]["protocolVersion"], 2);
+        assert!(out[0].1["params"]["info"]["name"].is_string());
+        c.receive(&answer(1, json!({ "protocolVersion": 2, "capabilities": { "session": {} } })));
+        assert_eq!(c.version(), 2);
+        let out = sent(&mut c);
+        assert_eq!(out[0].0, "session/new");
+        c.receive(&answer(2, json!({ "sessionId": "s1" })));
+        c.events();
+        c
+    }
+
+    #[test]
+    fn a_v2_turn_ends_when_idle() {
+        let mut c = ready_v2();
+        c.prompt("hello".into());
+        let id = sent(&mut c)[0].1["id"].as_u64().unwrap();
+        // Its state may come before the answer; the answer only says it
+        // went in.
+        c.receive(&state("running", None));
+        c.receive(&answer(id, json!({ "messageId": "u-1" })));
+        c.receive(&update(json!({
+            "sessionUpdate": "user_message",
+            "messageId": "u-1",
+            "content": [{ "type": "text", "text": "hello" }],
+        })));
+        assert_eq!(c.phase(), Phase::Working(true));
+        c.receive(&chunk("m1", "hi"));
+        c.receive(&state("idle", Some("end_turn")));
+        // Said again: no second end.
+        c.receive(&state("idle", Some("end_turn")));
+        assert_eq!(
+            quiet(c.events()),
+            [
+                Event::PromptSent { text: "hello".into() },
+                Event::Chunk { id: Some("m1".into()), text: "hi".into(), new_message: true },
+                Event::TurnEnded { reply: "hi".into() },
+            ]
+        );
+        assert_eq!(c.phase(), Phase::Idle);
+    }
+
+    #[test]
+    fn a_v2_turn_of_its_own_and_its_cancel() {
+        let mut c = ready_v2();
+        // Speaking while idle isn't a turn by itself in v2: its state says.
+        c.receive(&state("running", None));
+        assert_eq!(c.phase(), Phase::Working(false));
+        c.receive(&chunk("m1", "background done"));
+        c.cancel();
+        let out = sent(&mut c);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "session/cancel");
+        // Over when its state says so.
+        assert_eq!(c.phase(), Phase::Working(false));
+        c.receive(&state("idle", Some("cancelled")));
+        assert_eq!(
+            quiet(c.events()),
+            [
+                Event::OwnTurn,
+                Event::Chunk {
+                    id: Some("m1".into()),
+                    text: "background done".into(),
+                    new_message: true,
+                },
+                Event::Interrupted { how: "interrupted".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_v2_turn_that_fails() {
+        let mut c = ready_v2();
+        c.prompt("hello".into());
+        sent(&mut c);
+        c.receive(&update(json!({
+            "sessionUpdate": "state_update",
+            "state": "idle",
+            "stopReason": "error",
+            "error": { "code": -32603, "message": "overloaded" },
+        })));
+        let events = quiet(c.events());
+        assert!(events.contains(&Event::Error { what: "Turn".into(), text: "overloaded".into() }));
+        assert_eq!(events.last(), Some(&Event::Interrupted { how: "failed".into() }));
+    }
+
+    #[test]
+    fn a_v2_permission_request_and_one_withdrawn() {
+        let mut c = ready_v2();
+        c.prompt("edit".into());
+        sent(&mut c);
+        c.events();
+        let request = |id: u64| {
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "title": "Allow editing?",
+                    "subject": { "type": "tool_call", "toolCall": {
+                        "toolCallId": format!("t{id}"),
+                        "title": "Edit notes.txt",
+                        "rawInput": { "file_path": "notes.txt" },
+                        "_meta": { "claudeCode": { "toolName": "Edit" } },
+                    }},
+                    "options": [{ "optionId": "yes", "name": "Yes", "kind": "allow_once" }],
+                },
+            })
+        };
+        c.receive(&request(7));
+        c.receive(&request(8));
+        assert_eq!(
+            quiet(c.events())[0],
+            Event::Permission {
+                id: json!(7),
+                title: "Edit notes.txt".into(),
+                tool_name: "Edit".into(),
+                tool_input: json!({ "file_path": "notes.txt" }),
+            }
+        );
+        assert_eq!(c.permissions_waiting().len(), 2);
+        // The agent withdraws one: gone, unanswered.
+        c.receive(&json!({
+            "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "requestId": 7 },
+        }));
+        assert!(sent(&mut c).is_empty());
+        assert!(matches!(&quiet(c.events())[..], [Event::PermissionAnswered { kind: None, .. }]));
+        c.decide_waiting("allow_once");
+        let out = c.outgoing();
+        assert_eq!(out[0]["id"], 8);
+        assert_eq!(out[0]["result"]["outcome"]["optionId"], "yes");
+        assert!(!c.waits_for_permission());
+    }
+
+    #[test]
+    fn a_v2_conversation_resumed_with_its_replay() {
+        let mut c = Conversation::new(Setup {
+            version: 2,
+            resume: Some("old".into()),
+            mode: Some("plan".into()),
+            ..setup()
+        });
+        c.start();
+        sent(&mut c);
+        c.receive(&answer(1, json!({ "protocolVersion": 2 })));
+        let out = sent(&mut c);
+        assert_eq!(out[0].0, "session/resume");
+        assert_eq!(out[0].1["params"]["replayFrom"], json!({ "type": "start" }));
+        c.receive(&update(json!({
+            "sessionUpdate": "user_message",
+            "messageId": "u1",
+            "content": [{ "type": "text", "text": "before" }],
+        })));
+        c.receive(&chunk("m1", "said "));
+        c.receive(&chunk("m1", "before"));
+        c.receive(&update(json!({ "sessionUpdate": "replay_complete" })));
+        // Its state now: still at work.
+        c.receive(&state("running", None));
+        c.receive(&answer(2, json!({})));
+        let out = sent(&mut c);
+        assert_eq!(out[0].0, "session/set_config_option");
+        assert_eq!(
+            out[0].1["params"],
+            json!({ "sessionId": "old", "configId": "mode", "type": "id", "value": "plan" })
+        );
+        let replay = |e: Event| Event::Replay(Box::new(e));
+        assert_eq!(
+            quiet(c.events()),
+            [
+                replay(Event::UserText {
+                    id: Some("u1".into()),
+                    text: "before".into(),
+                    new_message: true,
+                }),
+                replay(Event::Chunk {
+                    id: Some("m1".into()),
+                    text: "said ".into(),
+                    new_message: true,
+                }),
+                replay(Event::Chunk {
+                    id: Some("m1".into()),
+                    text: "before".into(),
+                    new_message: false,
+                }),
+                Event::Replayed,
+                Event::Ready { session: Some("old".into()), resumed: true },
+                Event::OwnTurn,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_subagents_own_state_isnt_this_ones() {
+        let mut c = ready_v2();
+        c.prompt("delegate".into());
+        sent(&mut c);
+        c.receive(&update(json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-1",
+            "title": "Test investigator",
+        })));
+        // The child's own updates: its idle isn't this turn's end.
+        c.receive(&json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": { "sessionId": "child-1", "update": {
+                "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn",
+            }},
+        }));
+        assert_eq!(c.phase(), Phase::Working(true));
+        let subagent =
+            Event::Subagent { session: "child-1".into(), title: "Test investigator".into() };
+        assert!(quiet(c.events()).contains(&subagent));
+    }
+
+    #[test]
+    fn v1_when_v2_isnt_spoken() {
+        // An adapter answering v1 to v2.
+        let mut c = Conversation::new(Setup { version: 2, ..setup() });
+        c.start();
+        sent(&mut c);
+        c.receive(&answer(1, json!({ "protocolVersion": 1 })));
+        assert_eq!(c.version(), 1);
+        assert_eq!(sent(&mut c)[0].0, "session/new");
+        // One refusing it: asked again, for v1.
+        let mut c = Conversation::new(Setup { version: 2, ..setup() });
+        c.start();
+        sent(&mut c);
+        c.receive(
+            &json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32022, "message": "no" } }),
+        );
+        let out = sent(&mut c);
+        assert_eq!(out[0].0, "initialize");
+        assert_eq!(out[0].1["params"]["protocolVersion"], 1);
+        assert!(quiet(c.events()).is_empty());
     }
 }

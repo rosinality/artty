@@ -15,7 +15,9 @@ const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp.py");
 /// A scratch server's config, with conversations run by the server if
 /// that's what's tested.
 fn config(config: &str) -> String {
-    format!("acp-in-server = {IN_SERVER}\n{config}")
+    // (The server's on ACP v2; `artty acp`'s stays on v1: both are tested.)
+    let version = if IN_SERVER { 2 } else { 1 };
+    format!("acp-in-server = {IN_SERVER}\nacp-version = {version}\n{config}")
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -738,4 +740,38 @@ fn its_conversation_sent_to_apps() {
     let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "more"]);
     assert_eq!(stdout(&out), "echo: more", "{}", stderr(&out));
     after.until(&pane, |shown| says(shown, "echo: more"));
+}
+
+#[test]
+fn a_subagents_own_end_isnt_its_turns() {
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "delegate"]);
+    assert_eq!(stdout(&out), "delegated", "{}", stderr(&out));
+}
+
+#[test]
+fn resumed_with_its_history_for_apps() {
+    use artty_core::conversation::Item;
+    if !IN_SERVER {
+        return;
+    }
+    let (mut scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "before"]);
+    assert_eq!(stdout(&out), "echo: before", "{}", stderr(&out));
+    scratch.restart();
+    wait_for("the agent to resume", || {
+        stdout(&scratch.artty(&["agents", "--json"])).contains("claude-acp")
+    });
+    // Its history, as the adapter replays it.
+    let mut app = Watching::new(&scratch);
+    app.until(&pane, |shown| {
+        let user = shown
+            .items
+            .iter()
+            .any(|(_, i)| matches!(i, Item::User { text, .. } if text == "an old message"));
+        user && says(shown, "an old reply")
+    });
 }

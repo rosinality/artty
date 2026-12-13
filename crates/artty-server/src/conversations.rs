@@ -85,6 +85,8 @@ pub struct Start<'a> {
     pub cli_dir: Option<&'a Path>,
     /// Where its conversation goes as data.
     pub updates: tab::Updates,
+    /// The protocol version to ask for (`acp-version`).
+    pub version: u8,
 }
 
 /// What the server keeps of a conversation pane, to hand it over.
@@ -143,6 +145,7 @@ pub fn start(
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("/"));
     setup.cwd = cwd.display().to_string();
+    setup.version = start.version;
     // What a terminal gives its programs, as a PTY pane's are given it.
     let mut env = start.env;
     env.extend([

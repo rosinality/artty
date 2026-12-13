@@ -277,8 +277,30 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
      its socket (as `artty acp`'s do); a conversation resumed shows from
      where it was resumed (its replay isn't kept: v2's is, step 5);
      permission requests' options aren't sent.
-5. ACP v2 in `Conversation`: resume with replay, `state_update`,
-   subagents, idempotency keys.
+5. ~~ACP v2 in `Conversation`.~~ Beside v1, as `acp-version` asks (1
+   by default while v2 is a preview); an adapter answering v1, or
+   refusing v2, gets v1. What's there:
+   - A turn's end is its state going `idle` (a repeat ends nothing; its
+     `stopReason`: `end_turn`, `cancelled`, `error`), and the agent's own
+     turns are its state going `running`: v1's guesses (speaking while
+     idle; its cost) only on v1. The prompt's answer says it went in.
+   - Resuming is `session/resume` from the start: the replay (and v1's
+     `session/load`'s) is told as data (`Event::Replay`), not drawn or
+     reported again, so apps get a resumed conversation's history. Each
+     start tells the conversation again from nothing (`Started` clears
+     it). The state that follows a replay says whether it's mid-turn.
+   - Permission requests in v2's shape (`title`, `subject`), several at
+     once, and withdrawn by the agent (`$/cancel_request`): on cancel the
+     agent withdraws what it no longer needs.
+   - The mode and model as config options (`type: "id"`).
+   - Plans (`plan`, `plan_update`), and subagents (`subagent_update`) as
+     items; a subagent's own session is kept apart (its updates don't
+     touch this conversation's turn). Its conversation isn't shown yet.
+   - Items are keyed by the agent's ids where it has them.
+   - Not done: idempotency keys (nothing resends a prompt); the real
+     adapter on v2 (the fake speaks both, awkwardly: `running` before the
+     answer, `idle` twice, a child's `idle` mid-turn, the state after a
+     replay).
 6. Input from apps; the conversation done properly (markdown, tool cards,
    diffs per turn, plans, settings); conversations from every server,
    Needs you, notifications.
