@@ -843,7 +843,10 @@ pub fn connect(
                     },
                     Event::Stopping { .. } => continue,
                     // Shown once the app has a queue screen.
-                    Event::Queue(_) | Event::Sources(_) | Event::Conversation(_) => continue,
+                    Event::Queue(_)
+                    | Event::Sources(_)
+                    | Event::Conversation(_)
+                    | Event::ConversationAt(_) => continue,
                 };
                 events.event(event);
             }

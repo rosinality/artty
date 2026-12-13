@@ -302,6 +302,10 @@ pub struct Shared {
     pub touched: HashMap<PaneId, Touched>,
     /// Counts what conversations' changes came in: a [`Touched`]'s times.
     pub conversation_changes: u64,
+    /// Where each conversation is, as its server numbers its changes (its
+    /// run, the last change's number), to resume from after a lost
+    /// connection (`extension::CONVERSATIONS_RESUME`).
+    pub conversation_at: HashMap<PaneId, (u64, u64)>,
     /// Typing shown before its echo comes back, per pane (see `echo`).
     pub echoes: HashMap<PaneId, crate::echo::Echo>,
     /// Views by the server windows they show (a view shows one window of
@@ -426,6 +430,7 @@ pub fn init(spec: PaneSpec, cx: &mut App) {
         conversations: HashMap::new(),
         touched: HashMap::new(),
         conversation_changes: 0,
+        conversation_at: HashMap::new(),
         panes: HashMap::new(),
         statuses: HashMap::new(),
         queues: HashMap::new(),
@@ -553,7 +558,10 @@ fn connect_once(cx: &mut App, may_restart: bool, retries: u32) -> std::io::Resul
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
         extensions: ServerExtension::KINDS
             .iter()
-            .chain(&[artty_core::protocol::extension::CONVERSATIONS])
+            .chain(&[
+                artty_core::protocol::extension::CONVERSATIONS,
+                artty_core::protocol::extension::CONVERSATIONS_RESUME,
+            ])
             .map(|&k| k.to_owned())
             .collect(),
     })?;
@@ -755,8 +763,8 @@ fn server_lost(cx: &mut App) {
     }
     shared.connections[LOCAL as usize].close();
     shared.screens.retain(|&pane, _| ids::server_of(pane) != LOCAL);
-    shared.conversations.retain(|&pane, _| ids::server_of(pane) != LOCAL);
-    shared.touched.retain(|&pane, _| ids::server_of(pane) != LOCAL);
+    // (Its conversations kept: the next connection resumes them, where
+    // the server can; see `ServerMessage::Extensions`.)
     shared.panes.retain(|&pane, _| ids::server_of(pane) != LOCAL);
     let views = app_views(cx);
     if views.is_empty() && !cx.global::<Shared>().reconnecting {
@@ -846,48 +854,49 @@ fn handle(server: ServerId, message: ServerMessage, cx: &mut App) {
                 cx.refresh_windows();
             },
             // (The pane's id is tagged already: see `ids`.)
-            Some(ServerExtension::Conversation(changed)) => {
+            Some(ServerExtension::ConversationAt(at)) => {
                 let shared = cx.global_mut::<Shared>();
-                if changed
-                    .changes
-                    .iter()
-                    .any(|c| matches!(c, artty_core::conversation::Change::Ended))
-                {
-                    shared.conversations.remove(&changed.pane);
-                    shared.touched.remove(&changed.pane);
-                } else {
-                    shared.conversation_changes += 1;
-                    let now = shared.conversation_changes;
-                    let shown = std::rc::Rc::make_mut(
-                        shared.conversations.entry(changed.pane).or_default(),
-                    );
-                    let touched = shared.touched.entry(changed.pane).or_default();
-                    if changed.whole {
-                        *shown = Default::default();
-                        touched.whole(now);
-                    }
-                    for change in &changed.changes {
-                        shown.apply(change);
-                        touched.note(change, shown, now);
-                    }
-                }
-                cx.refresh_windows();
+                let pane = at.changed.pane;
+                shared.conversation_at.insert(pane, (at.epoch, at.seq));
+                conversation_changed(at.changed, cx);
             },
+            Some(ServerExtension::Conversation(changed)) => conversation_changed(changed, cx),
             None => {},
         },
         // What the server sends and reads: the app sends it only those.
         ServerMessage::Extensions { kinds } => {
             let conversations =
                 kinds.iter().any(|k| k == artty_core::protocol::extension::CONVERSATIONS);
+            let resumes =
+                kinds.iter().any(|k| k == artty_core::protocol::extension::CONVERSATIONS_RESUME);
             let known = &mut cx.global_mut::<Shared>().kinds;
             let connection = known.get(&server).map_or(0, |(_, n)| n + 1);
             known.insert(server, (kinds, connection));
             // Its conversations, whole, then as they change (a new
-            // connection: asked again).
-            if conversations {
+            // connection: asked again); or, kept from the last connection,
+            // what was missed of them.
+            if conversations && resumes {
+                let shared = cx.global_mut::<Shared>();
+                let since = shared
+                    .conversations
+                    .keys()
+                    .filter(|&&pane| ids::server_of(pane) == server)
+                    .filter_map(|&pane| {
+                        let &(epoch, seq) = shared.conversation_at.get(&pane)?;
+                        Some(artty_core::conversation::Since {
+                            pane: ids::local_id(pane),
+                            epoch,
+                            seq,
+                        })
+                    })
+                    .collect();
+                let watch = artty_core::conversation::ToServer::WatchSince(since).message();
+                deliver(server, watch, cx);
+            } else if conversations {
                 let shared = cx.global_mut::<Shared>();
                 shared.conversations.retain(|&pane, _| ids::server_of(pane) != server);
                 shared.touched.retain(|&pane, _| ids::server_of(pane) != server);
+                shared.conversation_at.retain(|&pane, _| ids::server_of(pane) != server);
                 let watch = artty_core::conversation::ToServer::Watch(true).message();
                 deliver(server, watch, cx);
             }
@@ -1070,6 +1079,31 @@ pub fn peek(server: ServerId, pane: Option<PaneId>, cx: &App) -> Option<u64> {
 
 /// Do `input` in conversation pane `pane`'s conversation (its id tagged),
 /// on its server.
+/// A conversation pane's conversation changed, as its server says (the
+/// pane's id tagged).
+fn conversation_changed(changed: artty_core::conversation::Changed, cx: &mut App) {
+    let shared = cx.global_mut::<Shared>();
+    if changed.changes.iter().any(|c| matches!(c, artty_core::conversation::Change::Ended)) {
+        shared.conversations.remove(&changed.pane);
+        shared.touched.remove(&changed.pane);
+        shared.conversation_at.remove(&changed.pane);
+    } else {
+        shared.conversation_changes += 1;
+        let now = shared.conversation_changes;
+        let shown = std::rc::Rc::make_mut(shared.conversations.entry(changed.pane).or_default());
+        let touched = shared.touched.entry(changed.pane).or_default();
+        if changed.whole {
+            *shown = Default::default();
+            touched.whole(now);
+        }
+        for change in &changed.changes {
+            shown.apply(change);
+            touched.note(change, shown, now);
+        }
+    }
+    cx.refresh_windows();
+}
+
 pub fn conversation_input(pane: PaneId, input: artty_core::conversation::Input, cx: &App) {
     let server = ids::server_of(pane);
     let pane = ids::local_id(pane);
@@ -2176,6 +2210,7 @@ fn drop_remote(server: ServerId, cx: &mut App) {
     shared.screens.retain(|&pane, _| ids::server_of(pane) != server);
     shared.conversations.retain(|&pane, _| ids::server_of(pane) != server);
     shared.touched.retain(|&pane, _| ids::server_of(pane) != server);
+    shared.conversation_at.retain(|&pane, _| ids::server_of(pane) != server);
     shared.panes.retain(|&pane, _| ids::server_of(pane) != server);
     shared.kinds.remove(&server);
     shared.images.retain(|&image, _| ids::server_of(image) != server);

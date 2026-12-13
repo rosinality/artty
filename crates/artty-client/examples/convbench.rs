@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use artty_client::{Client, Event, Link};
-use artty_core::conversation::{Change, Input, Item, Shown};
+use artty_core::conversation::{Change, Changed, Input, Item, Shown, Since};
 use artty_core::protocol::extension;
 
 fn main() {
@@ -28,6 +28,10 @@ fn main() {
         }
     });
     let mut shown: HashMap<u64, Shown> = HashMap::new();
+    // Where each is (its server's run, its last change's number), to resume
+    // from; unless `CONVBENCH_NO_RESUME` is set (as an older app).
+    let resume = std::env::var_os("CONVBENCH_NO_RESUME").is_none();
+    let mut at: HashMap<u64, (u64, u64)> = HashMap::new();
     let say = |what: serde_json::Value| {
         let mut what = what;
         what["t"] = serde_json::json!(start.elapsed().as_secs_f64());
@@ -35,9 +39,20 @@ fn main() {
     };
     'connect: loop {
         let link = Link::command(&command).expect("link");
-        let (client, events) =
-            Client::start_with(link, "convbench", &[extension::CONVERSATIONS]).expect("start");
-        client.watch_conversations().expect("watch");
+        let kinds: &[&str] = if resume {
+            &[extension::CONVERSATIONS, extension::CONVERSATIONS_RESUME]
+        } else {
+            &[extension::CONVERSATIONS]
+        };
+        let (client, events) = Client::start_with(link, "convbench", kinds).expect("start");
+        if resume {
+            let since =
+                at.iter().map(|(&pane, &(epoch, seq))| Since { pane, epoch, seq }).collect();
+            client.watch_conversations_since(since).expect("watch");
+        } else {
+            shown.clear();
+            client.watch_conversations().expect("watch");
+        }
         say(serde_json::json!({ "event": "connected" }));
         loop {
             while let Ok(line) = lines.try_recv() {
@@ -60,7 +75,15 @@ fn main() {
                 }
             }
             match events.recv_timeout(Duration::from_millis(20)) {
-                Ok(Event::Conversation(changed)) => {
+                Ok(event @ (Event::Conversation(_) | Event::ConversationAt(_))) => {
+                    let changed: Changed = match event {
+                        Event::ConversationAt(numbered) => {
+                            at.insert(numbered.changed.pane, (numbered.epoch, numbered.seq));
+                            numbered.changed
+                        },
+                        Event::Conversation(changed) => changed,
+                        _ => unreachable!(),
+                    };
                     let bytes = postcard::to_stdvec(&changed.changes).map_or(0, |b| b.len());
                     let conversation = shown.entry(changed.pane).or_default();
                     if changed.whole {

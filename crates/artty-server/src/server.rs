@@ -201,6 +201,45 @@ impl Window {
     }
 }
 
+/// A conversation pane's latest changes, numbered (its last
+/// [`CONVERSATION_LOG_KEPT`] batches).
+#[derive(Default)]
+struct ConversationLog {
+    /// The last change's number.
+    seq: u64,
+    changes: VecDeque<(u64, Vec<artty_core::conversation::Change>)>,
+}
+
+const CONVERSATION_LOG_KEPT: usize = 2000;
+
+impl ConversationLog {
+    /// `changes` kept as the next: their number.
+    fn add(&mut self, changes: Vec<artty_core::conversation::Change>) -> u64 {
+        self.seq += 1;
+        self.changes.push_back((self.seq, changes));
+        if self.changes.len() > CONVERSATION_LOG_KEPT {
+            self.changes.pop_front();
+        }
+        self.seq
+    }
+
+    /// The changes after number `seq`, if they're all kept (none: too far
+    /// back, or a number this log never gave).
+    fn after(&self, seq: u64) -> Option<Vec<artty_core::conversation::Change>> {
+        let first = self.changes.front().map_or(self.seq + 1, |(first, _)| *first);
+        if seq > self.seq || seq + 1 < first {
+            return None;
+        }
+        Some(
+            self.changes
+                .iter()
+                .filter(|(at, _)| *at > seq)
+                .flat_map(|(_, changes)| changes.iter().cloned())
+                .collect(),
+        )
+    }
+}
+
 struct Client {
     tx: Sender<ServerMessage>,
     /// Its process at the other end of the socket (for `artty attach`, or
@@ -242,7 +281,8 @@ struct Client {
     /// they go with its screen updates, as its link takes them, merged
     /// while they wait (`conversation::merge_into`), so a flood of output
     /// in one waits as its end, not as all of it, ahead of everything else.
-    conversations_waiting: Vec<(PaneId, Vec<artty_core::conversation::Change>)>,
+    /// With the number of the last change in each.
+    conversations_waiting: Vec<(PaneId, Vec<artty_core::conversation::Change>, u64)>,
 }
 
 impl Client {
@@ -456,6 +496,12 @@ pub(crate) struct Server {
     /// Conversation panes' conversations as they stand (see
     /// `artty_core::conversation`), for apps.
     shown: HashMap<PaneId, artty_core::conversation::Shown>,
+    /// This run's mark on conversations' change numbers: an app's from
+    /// another run (a restart) gets them whole again.
+    conversation_epoch: u64,
+    /// Each conversation pane's latest changes, numbered, for apps coming
+    /// back from a lost connection (`extension::CONVERSATIONS_RESUME`).
+    conversation_log: HashMap<PaneId, ConversationLog>,
     /// Apps sent conversations (`extension::CONVERSATIONS`).
     watching: HashSet<ClientId>,
     /// Conversation panes' handles (see `conversations`), to hand them over.
@@ -782,6 +828,11 @@ impl Server {
             taking_over: false,
             inbox: conversation_inbox,
             shown: HashMap::new(),
+            conversation_epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64)
+                ^ (u64::from(std::process::id()) << 32),
+            conversation_log: HashMap::new(),
             watching: HashSet::new(),
             conversations: HashMap::new(),
             handed_conversations: HashMap::new(),
@@ -1406,23 +1457,50 @@ impl Server {
         for change in &changes {
             shown.apply(change);
         }
+        let log = self.conversation_log.entry(pane).or_default();
+        let seq = log.add(changes.clone());
         if ended {
             self.shown.remove(&pane);
+            self.conversation_log.remove(&pane);
         }
         // (Sent with the next updates: see `push_updates`.)
         for client in &self.watching {
             let Some(client) = self.clients.get_mut(client) else { continue };
-            let at = match client.conversations_waiting.iter().position(|(p, _)| *p == pane) {
+            let at = match client.conversations_waiting.iter().position(|(p, ..)| *p == pane) {
                 Some(at) => at,
                 None => {
-                    client.conversations_waiting.push((pane, Vec::new()));
+                    client.conversations_waiting.push((pane, Vec::new(), seq));
                     client.conversations_waiting.len() - 1
                 },
             };
-            let waiting = &mut client.conversations_waiting[at].1;
+            let (_, waiting, last) = &mut client.conversations_waiting[at];
+            *last = seq;
             for change in &changes {
                 artty_core::conversation::merge_into(waiting, change.clone());
             }
+        }
+    }
+
+    /// A conversation's change sent to `client`: numbered if it reads
+    /// them so (`extension::CONVERSATIONS_RESUME`).
+    fn conversation_message(
+        &self,
+        client: ClientId,
+        changed: artty_core::conversation::Changed,
+        seq: u64,
+    ) -> ServerMessage {
+        let numbered = self
+            .clients
+            .get(&client)
+            .is_some_and(|c| c.takes(artty_core::protocol::extension::CONVERSATIONS_RESUME));
+        match numbered {
+            true => ServerExtension::ConversationAt(artty_core::conversation::ChangedAt {
+                changed,
+                epoch: self.conversation_epoch,
+                seq,
+            })
+            .message(),
+            false => ServerExtension::Conversation(changed).message(),
         }
     }
 
@@ -2261,7 +2339,10 @@ impl Server {
                 let mut kinds: Vec<String> = ServerExtension::KINDS
                     .iter()
                     .chain(artty_core::protocol::CLIENT_KINDS)
-                    .chain(&[artty_core::protocol::extension::CONVERSATIONS])
+                    .chain(&[
+                        artty_core::protocol::extension::CONVERSATIONS,
+                        artty_core::protocol::extension::CONVERSATIONS_RESUME,
+                    ])
                     .map(|&k| k.to_owned())
                     .collect();
                 // Compressed from here on, the best way it asked for (its
@@ -2810,8 +2891,9 @@ impl Server {
             ClientMessage::Extension { kind, data } => match kind.as_str() {
                 artty_core::protocol::extension::CONVERSATIONS => {
                     use artty_core::conversation::ToServer;
-                    let watch = match ToServer::decode(&data) {
-                        Some(ToServer::Watch(watch)) => watch,
+                    let (watch, since) = match ToServer::decode(&data) {
+                        Some(ToServer::Watch(watch)) => (watch, None),
+                        Some(ToServer::WatchSince(since)) => (true, Some(since)),
                         Some(ToServer::Input { pane, input }) => {
                             if let Some(handle) = self.conversations.get(&pane) {
                                 handle.input(input);
@@ -2829,16 +2911,45 @@ impl Server {
                         return;
                     }
                     self.watching.insert(client);
-                    // Each as it stands (outputs as their ends), then its
-                    // changes as they come.
+                    // Each as it stands (outputs as their ends), or what
+                    // the app missed of it; then its changes as they come.
+                    let epoch = self.conversation_epoch;
+                    let had = |pane: PaneId| {
+                        since.iter().flatten().find(|s| s.pane == pane && s.epoch == epoch)
+                    };
+                    let mut messages = Vec::new();
                     for (&pane, shown) in &self.shown {
+                        let log = self.conversation_log.get(&pane);
+                        let seq = log.map_or(0, |log| log.seq);
+                        let missed =
+                            had(pane).and_then(|had| log.and_then(|log| log.after(had.seq)));
+                        let (whole, missed) = match missed {
+                            Some(missed) => (false, missed),
+                            None => (true, shown.replay()),
+                        };
                         let mut changes = Vec::new();
-                        for change in shown.replay() {
+                        for change in missed {
                             artty_core::conversation::merge_into(&mut changes, change);
                         }
-                        let changed =
-                            artty_core::conversation::Changed { pane, whole: true, changes };
-                        self.send(client, ServerExtension::Conversation(changed).message());
+                        if whole || !changes.is_empty() {
+                            let changed =
+                                artty_core::conversation::Changed { pane, whole, changes };
+                            messages.push(self.conversation_message(client, changed, seq));
+                        }
+                    }
+                    // Gone while it was away.
+                    for gone in since.iter().flatten().filter(|s| !self.shown.contains_key(&s.pane))
+                    {
+                        let changes = vec![artty_core::conversation::Change::Ended];
+                        let changed = artty_core::conversation::Changed {
+                            pane: gone.pane,
+                            whole: false,
+                            changes,
+                        };
+                        messages.push(self.conversation_message(client, changed, 0));
+                    }
+                    for message in messages {
+                        self.send(client, message);
                     }
                 },
                 artty_core::protocol::extension::PEEK => {
@@ -6085,11 +6196,13 @@ impl Server {
             // always be on its way).
             let conversations = !client.conversations_waiting.is_empty() && client.flow.open();
             if conversations {
-                for (pane, changes) in client.conversations_waiting.drain(..) {
+                let waiting = std::mem::take(&mut client.conversations_waiting);
+                for (pane, changes, seq) in waiting {
                     let changed = artty_core::conversation::Changed { pane, whole: false, changes };
-                    messages.push(ServerExtension::Conversation(changed).message());
+                    messages.push(self.conversation_message(client_id, changed, seq));
                 }
             }
+            let client = self.clients.get_mut(&client_id).unwrap();
             if conversations || messages.iter().any(|m| matches!(m, ServerMessage::Frame { .. })) {
                 client.batches_sent += 1;
                 let bytes = messages.iter().map(approx_size).sum();
@@ -6864,4 +6977,31 @@ fn done_note(id: u64, asker: &str) -> String {
          `artty done {id} ...` if it asks which): that's what tells {asker}. Ending your turn \
          doesn't.]"
     )
+}
+
+#[cfg(test)]
+mod conversation_log_tests {
+    use super::{CONVERSATION_LOG_KEPT, ConversationLog};
+    use artty_core::conversation::Change;
+
+    #[test]
+    fn what_came_after_while_it_is_kept() {
+        let mut log = ConversationLog::default();
+        let title = |n: usize| vec![Change::Title(n.to_string())];
+        for n in 1..=3 {
+            assert_eq!(log.add(title(n)), n as u64);
+        }
+        assert_eq!(log.after(1), Some([title(2), title(3)].concat()));
+        // Had it all: nothing missed.
+        assert_eq!(log.after(3), Some(Vec::new()));
+        // A number it never gave: not this log's.
+        assert_eq!(log.after(4), None);
+        // Too far back once the oldest are let go.
+        for n in 4..=CONVERSATION_LOG_KEPT + 10 {
+            log.add(title(n));
+        }
+        assert_eq!(log.after(5), None);
+        let last = log.seq;
+        assert_eq!(log.after(last - 1), Some(title(last as usize)));
+    }
 }

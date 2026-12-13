@@ -357,7 +357,10 @@ pub fn open_counting(
         // And compression: over a network, as not every sshd compresses.
         extensions: crate::protocol::ServerExtension::KINDS
             .iter()
-            .chain(&[crate::protocol::extension::CONVERSATIONS])
+            .chain(&[
+                crate::protocol::extension::CONVERSATIONS,
+                crate::protocol::extension::CONVERSATIONS_RESUME,
+            ])
             .chain(crate::protocol::Compression::ASK)
             .map(|&k| k.into())
             .collect(),

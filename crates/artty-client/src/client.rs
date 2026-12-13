@@ -66,6 +66,8 @@ pub enum Event {
     /// A conversation pane's conversation changed (asked for with
     /// [`Client::watch_conversations`]).
     Conversation(artty_core::conversation::Changed),
+    /// The same, numbered (asked for with `extension::CONVERSATIONS_RESUME`).
+    ConversationAt(artty_core::conversation::ChangedAt),
     Bell {
         pane: PaneId,
     },
@@ -271,6 +273,9 @@ impl Client {
                                     },
                                     Some(ServerExtension::Conversation(changed)) => {
                                         Event::Conversation(changed)
+                                    },
+                                    Some(ServerExtension::ConversationAt(changed)) => {
+                                        Event::ConversationAt(changed)
                                     },
                                     None => continue,
                                 }
@@ -661,6 +666,20 @@ impl Client {
             return Err("this server doesn't send conversations".into());
         }
         self.send(&artty_core::conversation::ToServer::Watch(true).message())
+    }
+
+    /// As [`Client::watch_conversations`], having kept conversations from
+    /// an earlier connection (each as of a `Since`): sent what came after,
+    /// numbered ([`Event::ConversationAt`]). The server must say it does
+    /// (`extension::CONVERSATIONS_RESUME`).
+    pub fn watch_conversations_since(
+        &self,
+        since: Vec<artty_core::conversation::Since>,
+    ) -> Result<(), String> {
+        if !self.supports(artty_core::protocol::extension::CONVERSATIONS_RESUME) {
+            return Err("this server doesn't resume conversations".into());
+        }
+        self.send(&artty_core::conversation::ToServer::WatchSince(since).message())
     }
 
     /// Do `input` in `pane`'s conversation (see [`Client::watch_conversations`]).

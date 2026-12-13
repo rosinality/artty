@@ -757,6 +757,22 @@ pub enum ToServer {
     Watch(bool),
     /// Do this in `pane`'s conversation.
     Input { pane: u64, input: Input },
+    /// As `Watch(true)`, for an app that kept conversations from an earlier
+    /// connection (each as of `Since`): what came after, where it can be
+    /// had, else the conversation whole; one gone meanwhile, ended. Only to
+    /// a server offering [`crate::protocol::extension::CONVERSATIONS_RESUME`],
+    /// which then sends [`ChangedAt`]s.
+    WatchSince(Vec<Since>),
+    // (New ones last: they're numbered in order on the wire.)
+}
+
+/// A conversation an app has, as of change `seq` of the server's run
+/// `epoch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Since {
+    pub pane: u64,
+    pub epoch: u64,
+    pub seq: u64,
 }
 
 impl ToServer {
@@ -781,6 +797,16 @@ pub struct Changed {
     pub pane: u64,
     pub whole: bool,
     pub changes: Vec<Change>,
+}
+
+/// [`crate::protocol::extension::CONVERSATIONS_RESUME`], server to app: a
+/// [`Changed`], and where the conversation is after it (the server's run,
+/// and its change's number), to resume from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChangedAt {
+    pub changed: Changed,
+    pub epoch: u64,
+    pub seq: u64,
 }
 
 #[cfg(test)]

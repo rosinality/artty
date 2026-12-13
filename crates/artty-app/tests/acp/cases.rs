@@ -1355,3 +1355,105 @@ fn new_sessions_from_apps() {
     app.client.new_tab_running(window, None, argv).unwrap();
     wait_for("it to run in the new tab's shell", || marker.exists());
 }
+
+/// An app reading numbered changes (`extension::CONVERSATIONS_RESUME`).
+fn numbered(
+    scratch: &Scratch,
+) -> (artty_client::Client, std::sync::mpsc::Receiver<artty_client::Event>) {
+    let socket = if cfg!(target_os = "macos") {
+        scratch.dir.join("t/artty-server.sock")
+    } else {
+        // SAFETY: getuid can't fail.
+        scratch.dir.join(format!("t/artty-{}/server.sock", unsafe { common::libc_getuid() }))
+    };
+    let stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    let link = artty_client::Link::socket(stream).unwrap();
+    let kinds = [
+        artty_core::protocol::extension::CONVERSATIONS,
+        artty_core::protocol::extension::CONVERSATIONS_RESUME,
+    ];
+    artty_client::Client::start_with(link, "test", &kinds).unwrap()
+}
+
+#[test]
+fn resumed_after_a_lost_connection() {
+    use artty_client::Event;
+    use artty_core::conversation::{Change, Shown, Since};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let id: u64 = pane.parse().unwrap();
+    // What comes for the pane, applied, till `done`: each message's
+    // wholeness, and where it was.
+    let follow = |events: &std::sync::mpsc::Receiver<Event>,
+                  shown: &mut Shown,
+                  at: &mut (u64, u64),
+                  done: &dyn Fn(&Shown) -> bool|
+     -> Vec<(bool, Vec<Change>)> {
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(shown) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "waited too long: {shown:?}");
+            if let Ok(Event::ConversationAt(numbered)) = events.recv_timeout(left)
+                && numbered.changed.pane == id
+            {
+                if numbered.changed.whole {
+                    *shown = Shown::default();
+                }
+                for change in &numbered.changed.changes {
+                    shown.apply(change);
+                }
+                *at = (numbered.epoch, numbered.seq);
+                got.push((numbered.changed.whole, numbered.changed.changes));
+            }
+        }
+        got
+    };
+    let (client, events) = numbered(&scratch);
+    client.watch_conversations_since(Vec::new()).unwrap();
+    let (mut shown, mut at) = (Shown::default(), (0, 0));
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "first"]);
+    assert_eq!(stdout(&out), "echo: first", "{}", stderr(&out));
+    follow(&events, &mut shown, &mut at, &|s| says(s, "echo: first"));
+    // The connection lost; meanwhile, more said.
+    drop((client, events));
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "second"]);
+    assert_eq!(stdout(&out), "echo: second", "{}", stderr(&out));
+    // Back: only what was missed, never all of it again.
+    let (client, events) = numbered(&scratch);
+    let since = Since { pane: id, epoch: at.0, seq: at.1 };
+    client.watch_conversations_since(vec![since]).unwrap();
+    let got = follow(&events, &mut shown, &mut at, &|s| says(s, "echo: second"));
+    assert!(got.iter().all(|(whole, _)| !whole), "{got:?}");
+    // As one connecting now has it.
+    let (fresh_client, fresh_events) = numbered(&scratch);
+    fresh_client.watch_conversations_since(Vec::new()).unwrap();
+    let (mut fresh, mut fresh_at) = (Shown::default(), (0, 0));
+    follow(&fresh_events, &mut fresh, &mut fresh_at, &|s| says(s, "echo: second"));
+    assert_eq!(shown.items, fresh.items);
+    assert_eq!(shown.state, fresh.state);
+    drop((client, events));
+    // Numbers from another run of the server (a restart): whole.
+    let (client, events) = numbered(&scratch);
+    let since = Since { pane: id, epoch: at.0 ^ 1, seq: at.1 };
+    client.watch_conversations_since(vec![since]).unwrap();
+    let (mut again, mut again_at) = (Shown::default(), (0, 0));
+    let got = follow(&events, &mut again, &mut again_at, &|s| says(s, "echo: second"));
+    assert!(got[0].0, "{got:?}");
+    // A pane gone while it was away: ended.
+    let gone = Since { pane: 9999, epoch: at.0, seq: 1 };
+    client.watch_conversations_since(vec![gone]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "no word of the pane gone");
+        if let Ok(Event::ConversationAt(numbered)) = events.recv_timeout(left)
+            && numbered.changed.pane == 9999
+        {
+            assert_eq!(numbered.changed.changes, [Change::Ended]);
+            break;
+        }
+    }
+}

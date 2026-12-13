@@ -1190,6 +1190,11 @@ pub mod extension {
     /// [`crate::conversation::Changed`]. Not in
     /// [`super::ServerExtension::KINDS`]: an app asks for it by name.
     pub const CONVERSATIONS: &str = "conversations.draft";
+    /// With [`CONVERSATIONS`], a draft too: conversations' changes come
+    /// numbered ([`crate::conversation::ChangedAt`], under this kind), and
+    /// an app back from a lost connection asks for what it missed
+    /// ([`crate::conversation::ToServer::WatchSince`]), not all again.
+    pub const CONVERSATIONS_RESUME: &str = "conversations-resume.draft";
     /// Server → app, the connection itself: what the server sends after
     /// an `Extensions` listing this is one deflate stream (flushed as it
     /// sends), until the connection ends. Apps ask for it over a network,
@@ -1358,6 +1363,7 @@ pub enum ServerExtension {
     Queue(QueueUpdate),
     Sources(SourcesUpdate),
     Conversation(crate::conversation::Changed),
+    ConversationAt(crate::conversation::ChangedAt),
 }
 
 impl ServerExtension {
@@ -1372,6 +1378,7 @@ impl ServerExtension {
             extension::QUEUE => postcard::from_bytes(data).map(Self::Queue),
             extension::SOURCES => postcard::from_bytes(data).map(Self::Sources),
             extension::CONVERSATIONS => postcard::from_bytes(data).map(Self::Conversation),
+            extension::CONVERSATIONS_RESUME => postcard::from_bytes(data).map(Self::ConversationAt),
             _ => {
                 log::debug!("skipped an extension of unknown kind {kind:?}");
                 return None;
@@ -1386,6 +1393,7 @@ impl ServerExtension {
             Self::Queue(_) => extension::QUEUE,
             Self::Sources(_) => extension::SOURCES,
             Self::Conversation(_) => extension::CONVERSATIONS,
+            Self::ConversationAt(_) => extension::CONVERSATIONS_RESUME,
         }
     }
 
@@ -1396,6 +1404,7 @@ impl ServerExtension {
             Self::Queue(update) => postcard::to_stdvec(update),
             Self::Sources(update) => postcard::to_stdvec(update),
             Self::Conversation(changed) => postcard::to_stdvec(changed),
+            Self::ConversationAt(changed) => postcard::to_stdvec(changed),
         };
         ServerMessage::Extension { kind: self.kind().to_owned(), data: data.unwrap_or_default() }
     }
