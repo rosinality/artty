@@ -556,11 +556,12 @@ the list only).
 A conversation's items are a list drawn only where it's in view
 (GPUI's `list`): with 200 rounds of tool output, diffs and replies, the
 app took about 715 MB and most of a frame building items no one saw;
-now about 134 MB, and a reply streaming in costs about 12% of a core (a
+now about 125 MB, and a reply streaming in costs 10–15% of a core (a
 release build). Each pane's list keeps its rows' heights; the app notes
 which items each change touched (`app_state::Touched`), and only those
 are measured again (what's in view is each frame anyway). It follows its
-end unless it's scrolled up, and starts at its top when short.
+end unless it's scrolled up (and stays put while what's in view
+changes), and starts at its top when short.
 `Shared::conversations` holds each conversation behind an `Rc`, so a
 frame doesn't copy it. A reply's Copy and Fork here float over its top
 right as it's pointed at, rather than keeping a row under every reply,

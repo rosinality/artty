@@ -86,7 +86,9 @@ struct ItemsList {
 
 impl ItemsList {
     fn new(ids: Vec<String>, seen: u64, width: Pixels) -> Self {
-        let state = gpui::ListState::new(ids.len() + 1, gpui::ListAlignment::Top, px(600.));
+        // (Measured beyond what's in view by more than a page: a page up
+        // counts rows not yet measured as nothing.)
+        let state = gpui::ListState::new(ids.len() + 1, gpui::ListAlignment::Top, px(1500.));
         let scrolled = Rc::new(std::cell::Cell::new(false));
         let noted = scrolled.clone();
         state.set_scroll_handler(move |_, _, _| noted.set(true));
@@ -143,6 +145,9 @@ impl ItemsList {
                 self.state.scroll_to(top);
             }
         } else {
+            // (Measuring a row again puts the view at its top, if it's the
+            // row the view starts in: where it was kept instead.)
+            let top = self.state.logical_scroll_top();
             if let Some(touched) = touched {
                 let changed: HashSet<&str> = touched
                     .items
@@ -161,6 +166,9 @@ impl ItemsList {
             // The new, and the mark after them.
             let old = self.ids.len();
             self.state.splice(old..old + 1, ids.len() - old + 1);
+            if !self.pinned {
+                self.state.scroll_to(top);
+            }
         }
         self.ids = ids;
         self.seen = now;
@@ -556,4 +564,31 @@ impl WindowView {
 /// A message as it was written: the files' names shown after it left off.
 fn without_files(text: &str) -> String {
     text.lines().filter(|line| !line.starts_with("📎 ")).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artty_core::conversation::{Item, Shown};
+
+    #[test]
+    fn scrolled_up_stays_where_it_is_as_rows_change() {
+        let mut shown = Shown::default();
+        for id in ["a", "b", "c"] {
+            shown.items.push((id.into(), Item::Agent { text: id.into() }));
+        }
+        let ids = shown.items.iter().map(|(id, _)| id.clone()).collect();
+        let mut list = ItemsList::new(ids, 0, px(500.));
+        // Scrolled up into "b", which is still being written.
+        list.go_to_item(1);
+        list.state.scroll_to(gpui::ListOffset { item_ix: 1, offset_in_item: px(50.) });
+        let mut touched = crate::app_state::Touched::default();
+        touched.items.insert("b".into(), 1);
+        // And more comes.
+        shown.items.push(("d".into(), Item::Agent { text: "d".into() }));
+        list.sync(&shown, Some(&touched), 1, px(500.));
+        let top = list.state.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (1, px(50.)));
+        assert_eq!(list.state.item_count(), 5);
+    }
 }
