@@ -75,6 +75,15 @@ pub enum Change {
     Account(Option<String>),
     /// The agent's quota meters, all of them.
     Quota(Vec<QuotaMeter>),
+    /// A point the conversation can be forked at (a cursor the agent
+    /// announced): before (or after) a message of the user's, by its item;
+    /// `fork: false`, no longer.
+    ForkPoint {
+        item: String,
+        cursor: String,
+        before: bool,
+        fork: bool,
+    },
     /// It replayed the conversation so far; what follows is live.
     Replayed,
     /// The conversation went to the agent's terminal UI (^T), or came back.
@@ -356,6 +365,11 @@ pub enum Input {
     },
     /// Try again to open the conversation (after signing in).
     Restart,
+    /// A new conversation (in a new tab) with what was said up to fork point
+    /// `cursor` of this one's.
+    Fork {
+        cursor: String,
+    },
     /// Sign out of the agent's account (every conversation of that agent's
     /// on its machine is signed out with it).
     SignOut,
@@ -418,6 +432,18 @@ pub struct Shown {
     pub account: Option<String>,
     #[serde(default)]
     pub quota: Vec<QuotaMeter>,
+    /// The points it can be forked at.
+    #[serde(default)]
+    pub fork_points: Vec<ForkPoint>,
+}
+
+/// A point a conversation can be forked at: before (or after) item `item`
+/// (a message of the user's), as cursor `cursor`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForkPoint {
+    pub item: String,
+    pub cursor: String,
+    pub before: bool,
 }
 
 impl Shown {
@@ -503,6 +529,14 @@ impl Shown {
             Change::Background(background) => self.background = background.clone(),
             Change::Account(account) => self.account = account.clone(),
             Change::Quota(quota) => self.quota = quota.clone(),
+            Change::ForkPoint { item, cursor, before, fork } => {
+                self.fork_points.retain(|p| p.cursor != *cursor);
+                if *fork {
+                    let point =
+                        ForkPoint { item: item.clone(), cursor: cursor.clone(), before: *before };
+                    self.fork_points.push(point);
+                }
+            },
             Change::Replayed | Change::HandedOff(_) | Change::Ended => {},
         }
     }
@@ -536,6 +570,12 @@ impl Shown {
         if !self.quota.is_empty() {
             changes.push(Change::Quota(self.quota.clone()));
         }
+        changes.extend(self.fork_points.iter().map(|p| Change::ForkPoint {
+            item: p.item.clone(),
+            cursor: p.cursor.clone(),
+            before: p.before,
+            fork: true,
+        }));
         for (session, child) in &self.children {
             changes.extend(child.replay().into_iter().map(|change| Change::Child {
                 session: session.clone(),

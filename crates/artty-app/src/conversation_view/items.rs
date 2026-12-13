@@ -109,7 +109,37 @@ impl WindowView {
                 .into_any_element(),
             Item::User { text, from } => {
                 let who = from.as_ref().map_or("›".to_owned(), |from| format!("› {from}:"));
+                // Where it can be forked: a new conversation with what came
+                // before it (or with it), in a new tab.
+                let group = SharedString::from(format!("message-{pane}-{id}"));
+                let fork = root.fork_points.iter().find(|p| p.item == id).map(|point| {
+                    let (cursor, before) = (point.cursor.clone(), point.before);
+                    let tip = if before {
+                        "A new conversation, in a new tab, with what was said before this message"
+                    } else {
+                        "A new conversation, in a new tab, with what was said up to this message"
+                    };
+                    div()
+                        .id(SharedString::from(format!("fork-{pane}-{id}")))
+                        .flex_none()
+                        .px(px(6.))
+                        .rounded(px(4.))
+                        .text_size(px(11.5))
+                        // (Seen while its message is pointed at.)
+                        .text_color(ui(0x00000000))
+                        .group_hover(group.clone(), |d| d.text_color(ui(0xffffff60)))
+                        .hover(|d| d.text_color(ui(0xffffffc0)).bg(ui(0xffffff10)))
+                        .cursor_pointer()
+                        .child("⑂ Fork here")
+                        .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let input = Input::Fork { cursor: cursor.clone() };
+                            crate::app_state::conversation_input(pane, input, cx);
+                            cx.stop_propagation();
+                        }))
+                });
                 div()
+                    .group(group)
                     .flex()
                     .gap(px(8.))
                     .px(px(10.))
@@ -124,12 +154,48 @@ impl WindowView {
                             .font_weight(FontWeight::MEDIUM)
                             .child(text.clone()),
                     )
+                    .children(fork)
                     .into_any_element()
             },
-            Item::Agent { text } => div()
-                .min_w(px(0.))
-                .child(self.conversation_markdown(pane, id, text))
-                .into_any_element(),
+            Item::Agent { text } => {
+                // A fork point after it: a new conversation with it.
+                let group = SharedString::from(format!("message-{pane}-{id}"));
+                let fork = root.fork_points.iter().find(|p| p.item == id).map(|point| {
+                    let cursor = point.cursor.clone();
+                    div().flex().child(
+                        div()
+                            .id(SharedString::from(format!("fork-{pane}-{id}")))
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .text_size(px(11.5))
+                            // (Seen while its message is pointed at.)
+                            .text_color(ui(0x00000000))
+                            .group_hover(group.clone(), |d| d.text_color(ui(0xffffff60)))
+                            .hover(|d| d.text_color(ui(0xffffffc0)).bg(ui(0xffffff10)))
+                            .cursor_pointer()
+                            .child("⑂ Fork here")
+                            .tooltip(|_, cx| {
+                                let tip =
+                                    "A new conversation, in a new tab, with what was said up to here";
+                                cx.new(|_| Tooltip(tip.into())).into()
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let input = Input::Fork { cursor: cursor.clone() };
+                                crate::app_state::conversation_input(pane, input, cx);
+                                cx.stop_propagation();
+                            })),
+                    )
+                });
+                div()
+                    .group(group)
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(self.conversation_markdown(pane, id, text))
+                    .children(fork)
+                    .into_any_element()
+            },
             Item::Thought { text } => {
                 self.fold_view(pane, id, "✻", "Thinking", 0xffffff70, text, cx).into_any_element()
             },

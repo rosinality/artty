@@ -507,6 +507,42 @@ image's file is left in the temporary directory.
   (GPUI patched, see `vendor/gpui/ARTTY.md`), never the active one, its
   window over the others, clicks passing through it.
 
+### Account, quota, subagents deeper
+
+- **Account and quota** (`auth/status`, `auth/status_update`;
+  `quota/status`, `quota/status_update`, if advertised): the account's
+  label (only its label: it goes to every app) and each quota meter's used
+  share at the toolbar's right, a meter near its limit amber. The account
+  opens to "Sign out" (`auth/logout`), which says it signs out every
+  conversation of that agent's on its machine.
+- **Signed out mid-conversation**: a message refused with `-32000` (or a
+  turn ended so) is the sign-in card, as a session refused is.
+- **`idempotencyKey`** on every v2 message (no path here sends one again
+  yet: it's for when one does).
+- **Stop reasons** in words (its length limit, its turn's limit of steps,
+  it declined).
+- **Subagents**: their notices, compactions and usage in their own
+  conversations; their own subagents within them (however deep); their
+  permission requests and questions said whose.
+- A permission request for a command (`subject: command`) shows it; a tool
+  call's files (`locations`) are listed, each opened by a click.
+
+### Fork from a message
+
+The agent announces cursors (draft: `cursor_update`): Claude's, before
+each of the user's messages but the first, and after its last reply. Each
+of those with `fork` is "⑂ Fork here" on its message, seen while it's
+pointed at: a new conversation, in a new tab, with what was said up to
+there (`session/fork` with `cursorId`; `artty new` takes it as
+`--fork SESSION@CURSOR`). A live message's cursor names it by the id its
+answer gives (`messageId`), so cursors told before that wait for it.
+
+Not done (listed): `session/list` (artty lists past conversations from
+their transcripts), `session/delete`, `session/close` (Claude's adapter
+doesn't advertise it), `session/options`, `session/status`, `providers`,
+`session/archive`, prompt suggestions (Claude's sent none); a message sent
+during a turn is still queued here, not sent for the agent to hold.
+
 The code: `conversation_view/` (`mod.rs`: state and input; `items.rs`;
 `question.rs`; `composer.rs`; `words.rs`).
 

@@ -1226,3 +1226,41 @@ fn subagents_deeper_for_apps() {
     app.client.conversation_input(id, Input::Decide { request, choice: "allow".into() }).unwrap();
     app.until(&pane, |shown| says(shown, "child allowed"));
 }
+
+#[test]
+fn forked_from_a_message() {
+    use artty_core::conversation::Input;
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "first"]);
+    assert_eq!(stdout(&out), "echo: first", "{}", stderr(&out));
+    // Before the message: a fork point, at its item.
+    app.until(&pane, |shown| {
+        shown.fork_points.iter().any(|p| p.before && p.cursor.starts_with("before:u-")
+            && shown.items.iter().any(|(item, i)| *item == p.item
+                && matches!(i, artty_core::conversation::Item::User { text, .. } if text == "first")))
+    });
+    let cursor = app.shown[&id].fork_points[0].cursor.clone();
+    let before = stdout(&scratch.artty(&["list"])).lines().count();
+    app.client.conversation_input(id, Input::Fork { cursor: cursor.clone() }).unwrap();
+    // A new tab: the conversation forked up to that point.
+    wait_for("the fork's tab", || stdout(&scratch.artty(&["list"])).lines().count() > before);
+    let list = stdout(&scratch.artty(&["list"]));
+    let fork = list
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().find(|w| w.parse::<u64>().is_ok()).map(str::to_owned))
+        .find(|p| *p != pane)
+        .unwrap();
+    wait_for("the fork to be ready", || {
+        stdout(&scratch.artty(&["agents", "--json"])).matches("claude-acp").count() >= 2
+            && !stdout(&scratch.artty(&["agents", "--json"])).contains("starting")
+    });
+    let out = scratch.ask(&["--tab", &fork, "--timeout", "20", "which"]);
+    let expected = format!("session: fork-of-fake-acp-session-at-{}", cursor.replace(':', "-"));
+    assert_eq!(stdout(&out), expected, "{}", stderr(&out));
+}

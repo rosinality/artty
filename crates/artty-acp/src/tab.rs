@@ -133,6 +133,7 @@ pub fn parse(args: &[String]) -> Result<Option<(String, Setup)>, String> {
             "--fork" => {
                 setup.fork = Some(rest.next().ok_or("--fork: which conversation?")?.clone())
             },
+            "--at" => setup.fork_at = Some(rest.next().ok_or("--at: where in it?")?.clone()),
             "--model" => setup.model = Some(rest.next().ok_or("--model: which?")?.clone()),
             "--mode" => setup.mode = Some(rest.next().ok_or("--mode: which?")?.clone()),
             "-h" | "--help" => return Ok(None),
@@ -719,6 +720,8 @@ impl Tab<'_> {
             E::Subagent { .. } | E::Child { .. } | E::State { .. } | E::SessionMessage { .. } => {},
             // (The view's: ⇧⌘V.)
             E::Options(_)
+            | E::Cursor { .. }
+            | E::Accepted { .. }
             | E::Account(_)
             | E::Quota(_)
             | E::PlanRemoved { .. }
@@ -928,6 +931,7 @@ impl Tab<'_> {
             // asks (the one running may not see the new sign-in), and the
             // conversation opened. (Only while it asks to be signed in to.)
             I::SignOut => self.conversation.sign_out(),
+            I::Fork { cursor } => self.fork_pane(&cursor),
             I::Restart => {
                 if self.told.said.contains("sign-in") {
                     self.stop_adapter();
@@ -985,6 +989,32 @@ impl Tab<'_> {
     fn cancel(&mut self) {
         self.conversation.cancel();
         self.flush();
+    }
+
+    /// A new conversation, in a new tab: this one's up to cursor `cursor`.
+    fn fork_pane(&mut self, cursor: &str) {
+        let (Some((socket, _)), Some(session)) =
+            (self.artty.clone(), self.conversation.session().map(str::to_owned))
+        else {
+            return;
+        };
+        let request = Request::New {
+            cwd: Some(PathBuf::from(self.conversation_cwd())),
+            command: vec![self.agent.clone()],
+            title: None,
+            focus: true,
+            split: None,
+            target: None,
+            workspace: None,
+            worktree: None,
+            task: None,
+            thread: None,
+            back: false,
+            fork: Some(format!("{session}@{cursor}")),
+        };
+        std::thread::spawn(move || {
+            let _ = send(&socket, &request, Duration::from_secs(10), || {});
+        });
     }
 
     /// A terminal's way to sign in: the adapter run with its arguments, in a
@@ -1242,6 +1272,15 @@ pub struct Told {
     /// Its reasoning being written (with no id), its item's id.
     #[serde(default)]
     thought: Option<String>,
+    /// The user's messages' items, by the agent's ids for them (what its
+    /// cursors name); the message last sent, till its id's known; cursors
+    /// told before their message was (message, cursor, before, fork).
+    #[serde(default)]
+    user_items: HashMap<String, String>,
+    #[serde(default)]
+    last_sent: Option<String>,
+    #[serde(default)]
+    early_cursors: Vec<(String, String, bool, bool)>,
     /// The agent's messages told of, by item id.
     #[serde(default)]
     said: std::collections::HashSet<String>,
@@ -1279,6 +1318,23 @@ impl Told {
     fn item(&mut self, id: String, item: Item) -> Change {
         self.last = Some(id.clone());
         Change::Item { id, item }
+    }
+
+    /// A user's message's item, now known by the agent's id for it: the
+    /// cursors told before it was, now told.
+    fn user_item(&mut self, message: &str, item: &str) -> Vec<Change> {
+        self.user_items.insert(message.to_owned(), item.to_owned());
+        let (now, later): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.early_cursors).into_iter().partition(|(m, ..)| m == message);
+        self.early_cursors = later;
+        now.into_iter()
+            .map(|(_, cursor, before, fork)| Change::ForkPoint {
+                item: item.to_owned(),
+                cursor,
+                before,
+                fork,
+            })
+            .collect()
     }
 
     /// A subagent's title, as told (its session's id, if it's not).
@@ -1333,6 +1389,7 @@ impl Told {
             E::PromptSent { text } => {
                 self.reply = None;
                 let id = self.id("u");
+                self.last_sent = Some(id.clone());
                 let item = self.item(id, Item::User { text: text.clone(), from: None });
                 vec![item, Change::State(Shown::Running)]
             },
@@ -1373,12 +1430,39 @@ impl Told {
                     (None, Some(user)) if !new_message => user.clone(),
                     (None, _) => self.id("u"),
                 };
-                if self.user.as_ref() == Some(&item) && !new_message {
+                let mut known = Vec::new();
+                if let Some(id) = id {
+                    known = self.user_item(id, &item);
+                }
+                let mut changes = if self.user.as_ref() == Some(&item) && !new_message {
                     vec![Change::Chunk { id: item, text: text.clone() }]
                 } else {
                     self.user = Some(item.clone());
                     vec![self.item(item, Item::User { text: text.clone(), from: None })]
-                }
+                };
+                changes.extend(known);
+                changes
+            },
+            E::Accepted { message } => match self.last_sent.take() {
+                Some(item) => self.user_item(message, &item),
+                None => Vec::new(),
+            },
+            E::Cursor { message, agent, cursor, before, fork } => match match agent {
+                // (The agent's message: its item named by its id.)
+                true => Some(format!("a:{message}")),
+                false => self.user_items.get(message).cloned(),
+            } {
+                Some(item) => vec![Change::ForkPoint {
+                    item,
+                    cursor: cursor.clone(),
+                    before: *before,
+                    fork: *fork,
+                }],
+                None => {
+                    let early = (message.clone(), cursor.clone(), *before, *fork);
+                    self.early_cursors.push(early);
+                    Vec::new()
+                },
             },
             E::Doing(_) | E::ToolDone { .. } => Vec::new(),
             E::Tool { id, title, kind, status, input, content, cancel, locations } => {

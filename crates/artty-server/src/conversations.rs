@@ -123,6 +123,8 @@ impl Handle {
 }
 
 /// How its conversation begins.
+// (One made per pane: its size doesn't matter.)
+#[allow(clippy::large_enum_variant)]
 enum Begin {
     New { agent: String, adapter: String, setup: artty_acp::Setup, env: Vec<(String, String)> },
     Handed(Box<tab::State>),

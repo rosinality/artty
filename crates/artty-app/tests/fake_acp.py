@@ -198,6 +198,11 @@ def prompt(rid, session, text):
         state(session, "running")
         update(session, {"sessionUpdate": "user_message", "messageId": "u-" + str(rid),
                          "content": [{"type": "text", "text": text}]})
+        # (Where it can be forked: before this message; told before the
+        # answer that names it, as it may be.)
+        update(session, {"sessionUpdate": "cursor_update", "cursorId": f"before:u-{rid}",
+                         "capabilities": {"fork": {}},
+                         "anchor": {"type": "user_message", "messageId": f"u-{rid}", "position": "before"}})
         send({"jsonrpc": "2.0", "id": rid, "result": {"messageId": "u-" + str(rid)}})
     if text.startswith("edit "):
         path = text[5:].strip()
@@ -489,6 +494,11 @@ def prompt(rid, session, text):
     else:
         say(session, "echo: ", "m-" + str(rid))
         say(session, text, "m-" + str(rid))
+        if v2[0]:
+            # (Where it can be forked: after its reply too.)
+            update(session, {"sessionUpdate": "cursor_update", "cursorId": f"after:m-{rid}",
+                             "capabilities": {"fork": {}},
+                             "anchor": {"type": "agent_message", "messageId": f"m-{rid}", "position": "after"}})
     if not v2[0]:
         update(session, {"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": {"amount": 0, "currency": "USD"}})
     end(rid, session, "end_turn")
@@ -567,7 +577,9 @@ for line in sys.stdin:
             config[params["configId"]] = params["value"]
             send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": offered()["configOptions"]}})
     elif method == "session/fork":
-        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "fork-of-" + params["sessionId"]}})
+        at = params.get("cursorId")
+        forked = "fork-of-" + params["sessionId"] + (f"-at-{at.replace(':', '-')}" if at else "")
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": forked}})
     elif method == "session/load" and not v2[0]:
         replay(params["sessionId"])
         send({"jsonrpc": "2.0", "id": rid, "result": {}})

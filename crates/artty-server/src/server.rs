@@ -3294,13 +3294,30 @@ impl Server {
                      Client Protocol adapter), not {agent}'s"
                 ));
             }
-            if source.is_empty() || !source.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-                return Err(format!("--fork: {source} isn't a conversation's id"));
+            // (`SESSION@CURSOR`: up to a point in it.)
+            let (session, at) = match source.split_once('@') {
+                Some((session, at)) => (session.to_owned(), Some(at.to_owned())),
+                None => (source.clone(), None),
+            };
+            if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err(format!("--fork: {session} isn't a conversation's id"));
+            }
+            if at.as_ref().is_some_and(|at| {
+                at.is_empty()
+                    || !at
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+            }) {
+                return Err(format!("--fork: {source} isn't a point in a conversation"));
             }
             if cwd.is_none() {
-                *cwd = crate::sessions::claude_cwd(source).filter(|dir| dir.is_dir());
+                *cwd = crate::sessions::claude_cwd(&session).filter(|dir| dir.is_dir());
             }
-            *command = vec![exe(), "acp".into(), agent.to_owned(), "--fork".into(), source.clone()];
+            *command = vec![exe(), "acp".into(), agent.to_owned(), "--fork".into(), session];
+            if let Some(at) = at {
+                command.extend(["--at".to_owned(), at]);
+            }
             return Ok(request);
         }
         if let Request::New { command, task, .. } = &mut request

@@ -228,7 +228,8 @@ pub enum Request {
         back: bool,
         /// Start the agent (Claude Code) on a copy of this conversation of
         /// its: everything said so far, under a new id; the conversation
-        /// itself is left as it is.
+        /// itself is left as it is. `SESSION@CURSOR`: what was said up to
+        /// a point in it (a cursor the agent announced).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fork: Option<String>,
     },

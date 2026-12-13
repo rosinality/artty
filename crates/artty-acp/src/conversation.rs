@@ -39,6 +39,9 @@ pub struct Setup {
     pub resume: Option<String>,
     /// A conversation to start on a copy of (the copy is this one's).
     pub fork: Option<String>,
+    /// Forked up to this point in it (a cursor it announced: `cursorId`).
+    #[serde(default)]
+    pub fork_at: Option<String>,
     pub model: Option<String>,
     /// Its permission mode (`default`, `acceptEdits`, `plan`, ...), else
     /// the agent's own setting.
@@ -289,6 +292,20 @@ pub enum Event {
     Account(Option<String>),
     /// Its quota meters, all of them, as it says.
     Quota(Vec<artty_core::conversation::QuotaMeter>),
+    /// A point it can be forked at (a cursor of its): before (or after) a
+    /// message, by its id (`agent`: the agent's; else the user's); `fork:
+    /// false`, no longer.
+    Cursor {
+        message: String,
+        agent: bool,
+        cursor: String,
+        before: bool,
+        fork: bool,
+    },
+    /// A message sent went in, as this id (its cursors name it).
+    Accepted {
+        message: String,
+    },
     /// It can't open the conversation until it's signed in to: how.
     SignIn {
         message: String,
@@ -428,6 +445,10 @@ pub struct Conversation {
     /// Subagents' usage, by session.
     #[serde(default)]
     child_usage: HashMap<String, artty_core::conversation::Usage>,
+    /// Its cursors at messages: message, the agent's, before it, fork
+    /// accepted.
+    #[serde(default)]
+    cursors: HashMap<String, (String, bool, bool, bool)>,
     /// The ways to sign in it offers, as it says them.
     #[serde(default)]
     auth_methods: Vec<Value>,
@@ -481,6 +502,7 @@ impl Conversation {
             parents: HashMap::new(),
             prompts_sent: 0,
             child_usage: HashMap::new(),
+            cursors: HashMap::new(),
             auth_methods: Vec::new(),
             title: None,
             working_on_load: false,
@@ -1000,8 +1022,12 @@ impl Conversation {
                 }
             },
             Asked::Prompt => {
-                // v2: it went in; its turn's end is its state's to say.
+                // v2: it went in (as this message: its cursors name it); its
+                // turn's end is its state's to say.
                 if self.version >= 2 {
+                    if let Some(message) = result.get("messageId").and_then(Value::as_str) {
+                        self.events.push(Event::Accepted { message: message.to_owned() });
+                    }
                     return;
                 }
                 let reason = result.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn");
@@ -1070,11 +1096,12 @@ impl Conversation {
         if let Some(source) = self.setup.fork.take() {
             // A copy: the adapter's to make (it copies the
             // transcript); it starts as a new conversation.
-            self.request(
-                "session/fork",
-                json!({ "sessionId": source, "cwd": cwd, "mcpServers": [] }),
-                Asked::NewSession,
-            );
+            let mut params = json!({ "sessionId": source, "cwd": cwd, "mcpServers": [] });
+            // (Up to a point in it, if one's named.)
+            if let Some(at) = self.setup.fork_at.take() {
+                params["cursorId"] = json!(at);
+            }
+            self.request("session/fork", params, Asked::NewSession);
             return;
         }
         match self.setup.resume.clone().or(self.session.clone()) {
@@ -1100,6 +1127,43 @@ impl Conversation {
                 Asked::NewSession,
             ),
         }
+    }
+
+    /// A cursor of its, at a message, the user's or its own (others, as at
+    /// a tool call, aren't shown): told while it can be forked at.
+    fn cursor(&mut self, update: &Value) {
+        let Some(cursor) = update.get("cursorId").and_then(Value::as_str) else { return };
+        let anchor = update.get("anchor").filter(|a| !a.is_null());
+        if let Some(anchor) = anchor {
+            let agent = match anchor.get("type").and_then(Value::as_str) {
+                Some("user_message") => false,
+                Some("agent_message") => true,
+                _ => return,
+            };
+            let Some(message) = anchor.get("messageId").and_then(Value::as_str) else { return };
+            let before = anchor.get("position").and_then(Value::as_str) != Some("after");
+            let entry = self.cursors.entry(cursor.to_owned()).or_insert((
+                String::new(),
+                agent,
+                before,
+                false,
+            ));
+            entry.0 = message.to_owned();
+            entry.1 = agent;
+            entry.2 = before;
+        }
+        let Some(entry) = self.cursors.get_mut(cursor) else { return };
+        // (Its capabilities: a patch, the whole of them when said.)
+        match update.get("capabilities") {
+            Some(Value::Null) => entry.3 = false,
+            Some(capabilities) => {
+                entry.3 = capabilities.get("fork").is_some_and(|f| !f.is_null());
+            },
+            None => {},
+        }
+        let (message, agent, before, fork) = entry.clone();
+        let cursor = cursor.to_owned();
+        self.events.push(Event::Cursor { message, agent, cursor, before, fork });
     }
 
     /// Its reasoning, a part or all of it so far.
@@ -1430,6 +1494,7 @@ impl Conversation {
             },
             "subagent_update" => self.subagent(update),
             "config_option_update" | "available_commands_update" => self.offered(update),
+            "cursor_update" => self.cursor(update),
             "agent_thought" | "agent_thought_chunk" => self.thought(kind, update),
             "compaction_update" | "compaction_summary_chunk" => self.compaction(kind, update),
             "usage_update" if self.version >= 2 => self.usage(update),
@@ -1820,6 +1885,8 @@ impl Conversation {
             // (What it offers now, what it uses now: not history.)
             "config_option_update" | "available_commands_update" => return self.offered(update),
             "usage_update" => return self.usage(update),
+            // (Where it can be forked: as it is now.)
+            "cursor_update" => return self.cursor(update),
             "agent_thought" | "agent_thought_chunk" => {
                 message(self, kind);
                 self.thought(kind, update);
@@ -2418,9 +2485,12 @@ pub fn safe_env(name: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Its events but tool calls' (told apart by `tools_told`).
+    /// Its events but tool calls' (told apart by `tools_told`) and messages' ids.
     fn quiet(events: Vec<Event>) -> Vec<Event> {
-        events.into_iter().filter(|e| !matches!(e, Event::Tool { .. })).collect()
+        events
+            .into_iter()
+            .filter(|e| !matches!(e, Event::Tool { .. } | Event::Accepted { .. }))
+            .collect()
     }
 
     fn setup() -> Setup {
@@ -3660,5 +3730,33 @@ mod tests {
             if session == "c1" && matches!(&**event, Event::Child { session, .. } if session == "g1")),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn cursors_at_messages() {
+        let mut c = ready_v2();
+        // At a tool call: not shown.
+        c.receive(&update(json!({ "sessionUpdate": "cursor_update", "cursorId": "x",
+            "capabilities": { "fork": {} }, "anchor": { "type": "tool_call", "toolCallId": "t" } })));
+        assert!(quiet(c.events()).is_empty());
+        // After a message, no method yet; then fork, then none again.
+        c.receive(&update(json!({ "sessionUpdate": "cursor_update", "cursorId": "c",
+            "anchor": { "type": "user_message", "messageId": "m", "position": "after" } })));
+        c.receive(&update(json!({ "sessionUpdate": "cursor_update", "cursorId": "c", "capabilities": { "fork": {} } })));
+        c.receive(&update(
+            json!({ "sessionUpdate": "cursor_update", "cursorId": "c", "capabilities": null }),
+        ));
+        let fork: Vec<bool> = quiet(c.events())
+            .into_iter()
+            .map(|e| match e {
+                Event::Cursor { message, agent: false, before: false, fork, .. }
+                    if message == "m" =>
+                {
+                    fork
+                },
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(fork, [false, true, false]);
     }
 }
