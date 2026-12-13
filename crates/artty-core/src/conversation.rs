@@ -424,6 +424,140 @@ pub enum Input {
 /// How much of a terminal's output a conversation keeps (its last bytes).
 pub const OUTPUT_KEPT: usize = 64 << 10;
 
+/// How much of a terminal's output goes to an app at once (its last bytes):
+/// more than it shows (its last 200 lines).
+pub const OUTPUT_SENT: usize = 24 << 10;
+
+/// A change that says all there is of its kind (the latest stands for those
+/// before it), by its kind.
+fn standing(change: &Change) -> Option<u8> {
+    Some(match change {
+        Change::State(_) => 0,
+        Change::Title(_) => 1,
+        Change::Options(_) => 2,
+        Change::Commands(_) => 3,
+        Change::Usage(_) => 4,
+        Change::Background(_) => 5,
+        Change::Account(_) => 6,
+        Change::Quota(_) => 7,
+        Change::Queue(_) => 8,
+        _ => return None,
+    })
+}
+
+/// `change` added to `waiting` (changes not yet sent to an app), merged
+/// with those there where that changes nothing an app would show:
+/// appends to the same message or output joined, a standing change
+/// replacing the one before it, output cut to its last [`OUTPUT_SENT`]
+/// bytes; the conversation told again from its start, what was there
+/// before dropped. Applied in order, `waiting` makes what the changes one
+/// by one would (but outputs' earlier bytes).
+pub fn merge_into(waiting: &mut Vec<Change>, change: Change) {
+    match change {
+        Change::Started { .. } => {
+            waiting.clear();
+            waiting.push(change);
+        },
+        Change::Child { session, change } => {
+            // (A subagent's: merged with the last of the same subagent's,
+            // if nothing of anyone else's came between.)
+            if let Some(Change::Child { session: last, change: inner }) = waiting.last_mut()
+                && *last == session
+            {
+                let mut merged = vec![std::mem::replace(inner.as_mut(), Change::Replayed)];
+                merge_into(&mut merged, *change);
+                waiting.pop();
+                for change in merged {
+                    waiting
+                        .push(Change::Child { session: session.clone(), change: Box::new(change) });
+                }
+            } else {
+                waiting.push(Change::Child { session, change });
+            }
+        },
+        change if standing(&change).is_some() => {
+            let kind = standing(&change);
+            waiting.retain(|c| standing(c) != kind);
+            waiting.push(change);
+        },
+        Change::Chunk { id, text } => {
+            if let Some(Change::Chunk { id: last, text: joined }) = last_appendable(waiting)
+                && *last == id
+            {
+                joined.push_str(&text);
+            } else {
+                waiting.push(Change::Chunk { id, text });
+            }
+        },
+        Change::Output { id, terminal, text, whole, exit } => {
+            let merged = match last_appendable(waiting) {
+                Some(Change::Output {
+                    id: last,
+                    terminal: last_terminal,
+                    text: joined,
+                    whole: joined_whole,
+                    exit: joined_exit,
+                }) if *last == id && *last_terminal == terminal => {
+                    if whole {
+                        *joined = text.clone();
+                        *joined_whole = true;
+                    } else {
+                        joined.push_str(&text);
+                    }
+                    if exit.is_some() {
+                        *joined_exit = exit.clone();
+                    }
+                    true
+                },
+                _ => false,
+            };
+            if !merged {
+                waiting.push(Change::Output { id, terminal, text, whole, exit });
+            }
+            // (Cut: what's shown is its end, all of which this keeps.)
+            if let Some(Change::Output { text, whole, .. }) = last_appendable(waiting)
+                && keep_end(text)
+            {
+                *whole = true;
+            }
+        },
+        // A tool's: its outputs as their ends too.
+        Change::Item {
+            id,
+            item: Item::Tool { mut content, title, kind, status, input, cancel, child, locations },
+        } => {
+            for piece in &mut content {
+                if let ToolContent::Output { text, .. } = piece {
+                    keep_end(text);
+                }
+            }
+            let item = Item::Tool { title, kind, status, content, input, cancel, child, locations };
+            waiting.push(Change::Item { id, item });
+        },
+        change => waiting.push(change),
+    }
+}
+
+/// `text` cut to its last [`OUTPUT_SENT`] bytes (at a character's start);
+/// whether it was.
+fn keep_end(text: &mut String) -> bool {
+    if text.len() <= OUTPUT_SENT {
+        return false;
+    }
+    let mut cut = text.len() - OUTPUT_SENT;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text.drain(..cut);
+    true
+}
+
+/// The last waiting change that isn't a standing one (they're kept apart
+/// from what's appended to, and may sit after it).
+fn last_appendable(waiting: &mut [Change]) -> Option<&mut Change> {
+    waiting.iter_mut().rev().find(|c| standing(c).is_none())
+}
+
 /// A conversation as it stands: what the server keeps of a pane's, and what
 /// an app that asks for it is sent whole ([`Shown::replay`]), then its
 /// changes as they come.
@@ -652,6 +786,101 @@ pub struct Changed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `changes` make, applied one by one, and merged first.
+    fn both(changes: &[Change]) -> (Shown, Shown, usize) {
+        let mut one_by_one = Shown::default();
+        let mut waiting = Vec::new();
+        for change in changes {
+            one_by_one.apply(change);
+            merge_into(&mut waiting, change.clone());
+        }
+        let mut merged = Shown::default();
+        for change in &waiting {
+            merged.apply(change);
+        }
+        (one_by_one, merged, waiting.len())
+    }
+
+    #[test]
+    fn merged_while_waiting_shows_the_same() {
+        let chunk = |id: &str, text: &str| Change::Chunk { id: id.into(), text: text.into() };
+        let output = |text: &str, whole: bool, exit: Option<&str>| Change::Output {
+            id: "t".into(),
+            terminal: "term".into(),
+            text: text.into(),
+            whole,
+            exit: exit.map(str::to_owned),
+        };
+        let tool = Item::Tool {
+            title: "make".into(),
+            kind: None,
+            status: ToolStatus::Running,
+            content: Vec::new(),
+            input: None,
+            cancel: false,
+            child: None,
+            locations: Vec::new(),
+        };
+        let usage = |used: u64| Change::Usage(Usage { used: Some(used), ..Usage::default() });
+        let changes = vec![
+            Change::Started { agent: "claude".into(), parent: None, title: None },
+            Change::Item { id: "a".into(), item: Item::Agent { text: String::new() } },
+            Change::State(State::Running),
+            chunk("a", "one "),
+            usage(1),
+            chunk("a", "two "),
+            Change::State(State::NeedsYou),
+            chunk("a", "three"),
+            Change::Item { id: "t".into(), item: tool },
+            output("x\n", false, None),
+            output("y\n", false, None),
+            usage(2),
+            output("z\n", false, Some("0")),
+            Change::Child {
+                session: "s".into(),
+                change: Box::new(Change::Item {
+                    id: "c".into(),
+                    item: Item::Agent { text: String::new() },
+                }),
+            },
+            Change::Child { session: "s".into(), change: Box::new(chunk("c", "sub ")) },
+            Change::Child { session: "s".into(), change: Box::new(chunk("c", "agent")) },
+            Change::State(State::Idle { stop: None }),
+        ];
+        let (one_by_one, merged, waiting) = both(&changes);
+        assert_eq!(merged, one_by_one);
+        // The chunks joined, the outputs joined, the standing ones once.
+        assert!(waiting < changes.len() - 6, "{waiting}");
+        // Told again from its start: what was waiting goes.
+        let (one_by_one, merged, waiting) = both(&[
+            chunk("a", "gone"),
+            Change::Started { agent: "codex".into(), parent: None, title: None },
+            Change::State(State::Idle { stop: None }),
+        ]);
+        assert_eq!((merged, waiting), (one_by_one, 2));
+    }
+
+    #[test]
+    fn a_flood_waits_as_its_end() {
+        let mut waiting = Vec::new();
+        for i in 0..10_000 {
+            let text = format!("{i:6} a line of a build's output\n");
+            let change = Change::Output {
+                id: "t".into(),
+                terminal: "term".into(),
+                text,
+                whole: false,
+                exit: None,
+            };
+            merge_into(&mut waiting, change);
+        }
+        let [Change::Output { text, whole: true, .. }] = &waiting[..] else {
+            panic!("{waiting:?}")
+        };
+        assert!(text.len() <= OUTPUT_SENT);
+        assert!(text.ends_with("  9999 a line of a build's output\n"));
+    }
 
     #[test]
     fn shown_and_replayed() {

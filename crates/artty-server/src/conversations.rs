@@ -31,10 +31,12 @@ use artty_core::{Session, SessionOptions, TerminalSize, Theme};
 
 /// `argv`'s arguments to `artty acp`, if it runs `artty acp` (as `artty new
 /// --agent claude-acp` and the resume command `artty acp claude --resume
-/// ID` do).
+/// ID` do). The server's own copy runs it too (`server-bin/artty-server-N`,
+/// off the Mac app: the server names itself so in the commands it makes).
 pub fn acp_args(argv: &[String]) -> Option<&[String]> {
     let program = Path::new(argv.first()?).file_name()?.to_str()?;
-    (program == "artty" && argv.get(1)? == "acp").then(|| &argv[2..])
+    let artty = program == "artty" || program.starts_with("artty-server-");
+    (artty && argv.get(1)? == "acp").then(|| &argv[2..])
 }
 
 /// A command line's words: split at spaces, quotes (`'…'`, `"…"`) kept
@@ -516,5 +518,11 @@ mod tests {
         assert_eq!(acp_args(&argv), Some(&argv[2..]));
         assert_eq!(acp_args(&words("claude --resume x")), None);
         assert_eq!(acp_args(&words("artty new")), None);
+        // The server's own copy (a server not in the Mac app's bundle).
+        assert_eq!(
+            acp_args(&words("/x/server-bin/artty-server-17971 acp claude")),
+            Some(&words("claude")[..])
+        );
+        assert_eq!(acp_args(&words("/x/artty-servers acp claude")), None);
     }
 }

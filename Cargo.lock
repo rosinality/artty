@@ -226,6 +226,7 @@ dependencies = [
  "libc",
  "log",
  "p256",
+ "postcard",
  "russh",
  "russh-sftp",
  "serde_json",

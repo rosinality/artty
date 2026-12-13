@@ -238,6 +238,11 @@ struct Client {
     /// A pane whose screens it wants though no window of it shows it
     /// (`peek`).
     peek: Option<PaneId>,
+    /// Conversation changes not sent to it yet (it watches them), by pane:
+    /// they go with its screen updates, as its link takes them, merged
+    /// while they wait (`conversation::merge_into`), so a flood of output
+    /// in one waits as its end, not as all of it, ahead of everything else.
+    conversations_waiting: Vec<(PaneId, Vec<artty_core::conversation::Change>)>,
 }
 
 impl Client {
@@ -273,6 +278,7 @@ fn approx_size(message: &ServerMessage) -> usize {
                 .sum::<usize>()
         },
         ServerMessage::Image(image) => 64 + image.data.len(),
+        ServerMessage::Extension { data, .. } => 32 + data.len(),
         _ => 64,
     }
 }
@@ -1403,14 +1409,20 @@ impl Server {
         if ended {
             self.shown.remove(&pane);
         }
-        let message = ServerExtension::Conversation(artty_core::conversation::Changed {
-            pane,
-            whole: false,
-            changes,
-        })
-        .message();
-        for &client in &self.watching {
-            self.send(client, message.clone());
+        // (Sent with the next updates: see `push_updates`.)
+        for client in &self.watching {
+            let Some(client) = self.clients.get_mut(client) else { continue };
+            let at = match client.conversations_waiting.iter().position(|(p, _)| *p == pane) {
+                Some(at) => at,
+                None => {
+                    client.conversations_waiting.push((pane, Vec::new()));
+                    client.conversations_waiting.len() - 1
+                },
+            };
+            let waiting = &mut client.conversations_waiting[at].1;
+            for change in &changes {
+                artty_core::conversation::merge_into(waiting, change.clone());
+            }
         }
     }
 
@@ -2279,6 +2291,7 @@ impl Server {
                         pings: false,
                         extensions,
                         peek: None,
+                        conversations_waiting: Vec::new(),
                     },
                 );
             },
@@ -2807,18 +2820,24 @@ impl Server {
                         },
                         None => return,
                     };
+                    // (What waited is in what's sent whole now, or unwanted.)
+                    if let Some(c) = self.clients.get_mut(&client) {
+                        c.conversations_waiting.clear();
+                    }
                     if !watch {
                         self.watching.remove(&client);
                         return;
                     }
                     self.watching.insert(client);
-                    // Each as it stands, then its changes as they come.
+                    // Each as it stands (outputs as their ends), then its
+                    // changes as they come.
                     for (&pane, shown) in &self.shown {
-                        let changed = artty_core::conversation::Changed {
-                            pane,
-                            whole: true,
-                            changes: shown.replay(),
-                        };
+                        let mut changes = Vec::new();
+                        for change in shown.replay() {
+                            artty_core::conversation::merge_into(&mut changes, change);
+                        }
+                        let changed =
+                            artty_core::conversation::Changed { pane, whole: true, changes };
                         self.send(client, ServerExtension::Conversation(changed).message());
                     }
                 },
@@ -6062,7 +6081,16 @@ impl Server {
                 messages.push(ServerMessage::Frame { pane, update });
             }
             let client = self.clients.get_mut(&client_id).unwrap();
-            if messages.iter().any(|m| matches!(m, ServerMessage::Frame { .. })) {
+            // Conversations' changes, as its link takes them (one batch may
+            // always be on its way).
+            let conversations = !client.conversations_waiting.is_empty() && client.flow.open();
+            if conversations {
+                for (pane, changes) in client.conversations_waiting.drain(..) {
+                    let changed = artty_core::conversation::Changed { pane, whole: false, changes };
+                    messages.push(ServerExtension::Conversation(changed).message());
+                }
+            }
+            if conversations || messages.iter().any(|m| matches!(m, ServerMessage::Frame { .. })) {
                 client.batches_sent += 1;
                 let bytes = messages.iter().map(approx_size).sum();
                 client.flow.sent(client.batches_sent, bytes, now);

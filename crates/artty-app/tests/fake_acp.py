@@ -344,6 +344,32 @@ def prompt(rid, session, text):
         update(session, {"sessionUpdate": "terminal_update", "terminalId": term, "exitStatus": exit_status})
         update(session, dict(call, sessionUpdate="tool_call_update", status=status))
         say(session, "ran", "m-run")
+    elif text.startswith(("prose ", "flood ")) and v2[0]:
+        # Real text (artty's own docs), for measuring links (not tested):
+        # `prose N` streams N words as a reply, a chunk every 30 ms;
+        # `flood N` prints N lines as a command's output, at once.
+        doc = os.path.join(os.path.dirname(__file__), "..", "..", "..", "docs", "conversations.md")
+        lines = [l for l in open(doc, encoding="utf-8").read().splitlines() if l.strip()]
+        count = int(text.split()[1])
+        if text.startswith("prose"):
+            words = " ".join(lines).split()
+            for i in range(count):
+                say(session, words[i % len(words)] + " ", f"m-{rid}")
+                time.sleep(0.03)
+        else:
+            term = f"term-flood-{rid}"
+            call = {"toolCallId": f"call-flood-{rid}", "_meta": {"claudeCode": {"toolName": "Bash"}}}
+            tool(session, dict(call, title="cat docs", kind="execute", status="in_progress",
+                               rawInput={"command": "cat docs"},
+                               content=[{"type": "terminal", "terminalId": term}]))
+            update(session, {"sessionUpdate": "terminal_update", "terminalId": term, "command": "cat docs"})
+            for i in range(0, count, 20):
+                block = "".join(f"{j:6} {lines[j % len(lines)]}\r\n" for j in range(i, min(i + 20, count)))
+                update(session, {"sessionUpdate": "terminal_output_chunk", "terminalId": term,
+                                 "data": base64.b64encode(block.encode()).decode()})
+            update(session, {"sessionUpdate": "terminal_update", "terminalId": term, "exitStatus": {"exitCode": 0}})
+            update(session, dict(call, sessionUpdate="tool_call_update", status="completed"))
+            say(session, "flooded", f"m-{rid}")
     elif text.startswith("stream ") and v2[0]:
         # A reply as a model writes it: chunks, every 30 ms (for how it's shown, not tested).
         for i in range(int(text.split()[1])):

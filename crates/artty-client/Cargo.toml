@@ -39,4 +39,5 @@ base64 = { version = "0.22", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 
 [dev-dependencies]
+postcard = { version = "1", features = ["use-std"] }
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
