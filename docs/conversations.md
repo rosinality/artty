@@ -328,7 +328,9 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
      (model, mode) as the agent offers them, questions; conversations from
      every server artty reaches; Needs you and notifications in
      artty-code; subagents' conversations.
-7. Codex and Gemini adapters, as they speak v2.
+7. Codex and Gemini adapters, as they speak v2. (New sessions, below,
+   offer Codex and Antigravity in their terminal UIs until their
+   adapters have been tried here.)
 
 UI pieces artty-code would share with artty (markdown, colors, the
 terminal view, the server connection, `app_state`'s attach) are modules of
@@ -581,6 +583,31 @@ takes one back). The "(after this turn)" notice they left in the
 conversation is gone: what's sent shows as your message when it is.
 (`artty ask` to a busy agent still waits in the server's own queue, for
 its quiet, not here.)
+
+### New sessions
+
+⌥⌘T (Shell ▸ New Session…, or the sidebar's agent button beside New
+Tab) opens the palette on what a new tab can start, on the focused pane's
+machine: a terminal, then each agent artty knows (`artty_core::launch`:
+Claude Code, Codex, Antigravity). The server says what it has
+(`Request::Startable`: each agent's terminal UI found on the login
+shell's PATH, plus `~/.local/bin`, where Claude Code's and Antigravity's
+installers put them; its conversation, if it has an adapter (`acp`) and
+the adapter's program is there). An agent starts as a conversation when it
+can (`NewTab` with `AGENT-acp`, which the server turns into `artty acp
+AGENT` as `artty new` does), else in its terminal UI (`NewTabRunning`: a
+shell tab running it at its first prompt, so with the user's own
+environment, and the shell left when it ends); ⌥↩ picks the terminal UI.
+One not installed there offers its install (Claude Code's and
+Antigravity's scripts, Codex's npm or Homebrew; Node.js by Homebrew when
+an adapter's `npx` is all that's missing): a new tab shows the command
+and runs it only once asked (`[y/N]`). The palette selects the agent
+last started.
+
+Only Claude Code has an adapter by default. Codex's
+(`@agentclientprotocol/codex-acp`) and Antigravity's (`agy acp`, said to
+speak ACP v1) haven't been tried with artty yet; `[acp] codex = …` or
+`agy = "agy acp"` makes them conversations for anyone who wants to try.
 
 Not done (listed): `session/list` (artty lists past conversations from
 their transcripts), `session/delete`, `session/options`, `session/status`, `providers`,

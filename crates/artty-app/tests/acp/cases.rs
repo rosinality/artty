@@ -1311,3 +1311,47 @@ fn queued_and_taken_back_from_apps() {
     assert!(sent("later two"));
     assert!(!sent("later one"));
 }
+
+#[test]
+fn new_sessions_from_apps() {
+    use artty_core::control::{Request, Response};
+    let scratch = Scratch::with_config(&config(&format!(
+        "[acp]\nclaude = \"ARTTY_BIN='{ARTTY}' python3 '{ADAPTER}'\"\n"
+    )));
+    // (A window to open tabs in.)
+    let out = scratch.artty(&["new", "--background"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let app = Watching::new(&scratch);
+    // What a new session can start here: each agent artty knows, Claude
+    // Code as a conversation (its adapter's program, python3, is here).
+    let Ok(Response::Startable { agents }) = app.client.control(&Request::Startable) else {
+        panic!("no answer");
+    };
+    let ids: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["claude", "codex", "agy"]);
+    assert_eq!(agents[0].conversation, Some(true));
+    assert_eq!(agents[0].missing, None);
+    app.client.list_windows().unwrap();
+    let window = loop {
+        match app.events.recv_timeout(Duration::from_secs(10)) {
+            Ok(artty_client::Event::Windows(windows)) => break windows[0].window,
+            Ok(_) => {},
+            Err(err) => panic!("no windows: {err}"),
+        }
+    };
+    // Its conversation, in a new tab.
+    let spec = artty_core::protocol::PaneSpec {
+        command: Some(vec!["claude-acp".into()]),
+        ..Default::default()
+    };
+    app.client.new_tab_with(window, None, spec).unwrap();
+    wait_for("its conversation", || {
+        stdout(&scratch.artty(&["agents", "--json"])).contains("claude-acp")
+    });
+    // A shell whose first command is given (an agent's terminal UI, an
+    // install): run in it.
+    let marker = scratch.dir.join("ran-in-its-shell");
+    let argv = vec!["touch".to_owned(), marker.display().to_string()];
+    app.client.new_tab_running(window, None, argv).unwrap();
+    wait_for("it to run in the new tab's shell", || marker.exists());
+}

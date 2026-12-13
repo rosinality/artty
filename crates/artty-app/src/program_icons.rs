@@ -29,8 +29,8 @@ pub fn program_icon(agent: Option<&str>, process: Option<&str>) -> &'static str 
     if let Some(agent) = agent {
         return match agent {
             "claude" | "claude-acp" => "claude",
-            "codex" => "codex",
-            "gemini" | "agy" => "gemini",
+            "codex" | "codex-acp" => "codex",
+            "gemini" | "agy" | "agy-acp" => "gemini",
             _ => "agent",
         };
     }

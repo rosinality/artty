@@ -568,6 +568,9 @@ pub enum Request {
     RouteCancel {
         id: u64,
     },
+    /// The agents a new session can start here, each as it can be
+    /// (`launch::Offer`).
+    Startable,
 }
 
 /// A command's finishing handed to an agent (`artty when`).
@@ -1254,6 +1257,9 @@ pub enum Response {
     },
     Routes {
         routes: Vec<RouteInfo>,
+    },
+    Startable {
+        agents: Vec<crate::launch::Offer>,
     },
 }
 

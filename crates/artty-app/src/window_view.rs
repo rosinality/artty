@@ -67,6 +67,7 @@ actions!(
     artty,
     [
         NewTab,
+        NewSession,
         CloseTab,
         ClosePane,
         NextTab,
@@ -556,6 +557,8 @@ pub struct WindowView {
     sidebar_resizing: bool,
     /// The palette (⌘P, ⌘⇧P), when open.
     palette: Option<palette::Palette>,
+    /// The agent a new session last started (chosen first next time).
+    last_started: Option<String>,
     /// Search everything (⌘⇧F), when open.
     search_all: Option<search_view::SearchAll>,
     /// The workspace switcher's list is open (sidebar style `switcher`).
@@ -735,6 +738,7 @@ impl WindowView {
             sidebar_drag: None,
             sidebar_resizing: false,
             palette: None,
+            last_started: None,
             search_all: None,
             switcher_open: false,
             pending_keys: None,
@@ -4192,6 +4196,10 @@ impl WindowView {
                     button("new-workspace", "workspace", "New Workspace  ⇧⌘N")
                         .on_click(cx.listener(|this, _, _, cx| this.new_workspace(cx))),
                 )
+                .child(
+                    button("new-session-here", "agent", "New Session…  ⌥⌘T")
+                        .on_click(cx.listener(|this, _, _, cx| this.open_new_session(cx))),
+                )
                 .child(button("new-tab-here", "plus", "New Tab  ⌘T").on_click(
                     cx.listener(move |this, _, _, cx| this.open_tab_in(Some(workspace), cx)),
                 ))
@@ -5363,6 +5371,7 @@ impl Render for WindowView {
             .key_context("WindowView")
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(|this, _: &NewTab, _, cx| this.open_tab(cx)))
+            .on_action(cx.listener(|this, _: &NewSession, _, cx| this.open_new_session(cx)))
             .on_action(cx.listener(|this, _: &NewWorkspace, _, cx| this.new_workspace(cx)))
             .on_action(cx.listener(|this, _: &OpenWorkspace, _, cx| this.open_picker(cx)))
             .on_action(cx.listener(|this, _: &ShowActivity, _, cx| this.toggle_activity(cx)))
@@ -5840,6 +5849,7 @@ pub fn bind_keys(cx: &mut App) {
     use gpui::KeyBinding;
     cx.bind_keys([
         KeyBinding::new("cmd-t", NewTab, None),
+        KeyBinding::new("cmd-alt-t", NewSession, None),
         KeyBinding::new("cmd-shift-n", NewWorkspace, None),
         KeyBinding::new("cmd-shift-o", OpenWorkspace, None),
         KeyBinding::new("cmd-shift-a", ShowActivity, None),

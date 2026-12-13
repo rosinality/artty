@@ -567,6 +567,15 @@ pub enum ClientMessage {
         kind: String,
         data: Vec<u8>,
     },
+    /// A new tab, as [`ClientMessage::NewTab`], whose shell runs `argv` at
+    /// its first prompt (as if typed there: the user's own environment,
+    /// and the shell left when it ends).
+    NewTabRunning {
+        window: WindowId,
+        workspace: Option<WorkspaceId>,
+        argv: Vec<String>,
+    },
+    // (New ones last: they're numbered in order on the wire.)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

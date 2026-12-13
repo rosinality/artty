@@ -8,8 +8,8 @@ use gpui::{App, Application, KeyBinding, Menu, MenuItem, actions};
 use crate::window_view::{
     ClosePane, CloseTab, Copy, CopyCommandOutput, CopyMode, DecreaseFontSize, EqualizePanes, Find,
     FindNext, FindPrevious, FocusDown, FocusLeft, FocusRight, FocusUp, GoTo, IncreaseFontSize,
-    JumpToAttention, JumpToNextPrompt, JumpToPreviousPrompt, MoveTabDown, MoveTabUp, NewTab,
-    NewWorkspace, NextPane, NextTab, NextWorkspace, OpenWorkspace, PaneToNewTab, Paste,
+    JumpToAttention, JumpToNextPrompt, JumpToPreviousPrompt, MoveTabDown, MoveTabUp, NewSession,
+    NewTab, NewWorkspace, NextPane, NextTab, NextWorkspace, OpenWorkspace, PaneToNewTab, Paste,
     PreviousPane, PreviousTab, PreviousWorkspace, RenameTab, ReopenClosedTab, ResetFontSize,
     ResizePaneDown, ResizePaneLeft, ResizePaneRight, ResizePaneUp, RunCommand, SearchEverything,
     SendTo, ShowActivity, ShowAgents, ShowSessions, SplitDown, SplitRight, SwapPaneDown,
@@ -81,6 +81,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("New Window", NewWindow),
                 MenuItem::action("Reopen Closed Windows", ReopenClosedWindows),
                 MenuItem::action("New Tab", NewTab),
+                MenuItem::action("New Session…", NewSession),
                 MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
                 MenuItem::action("New Workspace", NewWorkspace),
                 MenuItem::action("Open Workspace…", OpenWorkspace),

@@ -1516,6 +1516,18 @@ impl Server {
         spec: PaneSpec,
         focus: bool,
     ) -> Result<PaneId, String> {
+        self.open_tab_running(window, workspace, spec, focus, None)
+    }
+
+    /// [`Self::open_tab`], its shell running `program` at its first prompt.
+    fn open_tab_running(
+        &mut self,
+        window: WindowId,
+        workspace: Option<WorkspaceId>,
+        spec: PaneSpec,
+        focus: bool,
+        program: Option<Record>,
+    ) -> Result<PaneId, String> {
         let workspace = match workspace {
             Some(workspace) => workspace,
             None => self
@@ -1532,7 +1544,7 @@ impl Server {
             .map(|t| t.focused)
             .or_else(|| self.window_focused_pane(window));
         let defaults = self.workspaces[&workspace].defaults.clone();
-        let id = self.spawn_pane(spec, near, None, &defaults)?;
+        let id = self.spawn_pane_as(None, spec, near, None, &defaults, program)?;
         let state = self.workspaces.get_mut(&workspace).unwrap();
         state.tabs.push(Tab::new(id));
         let tab = state.tabs.len() - 1;
@@ -2504,9 +2516,27 @@ impl Server {
                     self.report_focus(self.window_focused_pane(window), false);
                 }
             },
-            ClientMessage::NewTab { window, workspace, spec } => {
+            ClientMessage::NewTab { window, workspace, mut spec } => {
                 let before = self.focused_pane();
+                // (`AGENT-acp`: its conversation, as `artty new` starts it.)
+                if let Some(command) = spec.command.as_mut() {
+                    self.acp_command(command, false);
+                }
                 if let Err(err) = self.open_tab(window, workspace, spec, true) {
+                    log::error!("{err}");
+                }
+                self.report_focus_change(before);
+            },
+            ClientMessage::NewTabRunning { window, workspace, argv } => {
+                let before = self.focused_pane();
+                let program = Record { argv, cwd: None, first: false };
+                if let Err(err) = self.open_tab_running(
+                    window,
+                    workspace,
+                    PaneSpec::default(),
+                    true,
+                    Some(program),
+                ) {
                     log::error!("{err}");
                 }
                 self.report_focus_change(before);
@@ -2980,6 +3010,18 @@ impl Server {
                         reply(Response::Sessions { sessions });
                     });
             },
+            // (The login shell's PATH may take its start to learn.)
+            Request::Startable => {
+                let adapters = self.config.acp.clone();
+                let reply = self.reply_later(waiter);
+                let _ =
+                    std::thread::Builder::new().name("artty-startable".into()).spawn(move || {
+                        let found = |program: &str| artty_core::find_program(program).is_some();
+                        reply(Response::Startable {
+                            agents: artty_core::launch::offers(&adapters, found),
+                        });
+                    });
+            },
             Request::Conversation { session, limit } => {
                 let reply = self.reply_later(waiter);
                 let _ =
@@ -3320,16 +3362,26 @@ impl Server {
             }
             return Ok(request);
         }
-        if let Request::New { command, task, .. } = &mut request
-            && let [name] = command.as_slice()
-            && let Some(agent) = name
-                .strip_suffix("-acp")
-                .or(Some(name.as_str()).filter(|_| task.is_some() && self.config.headless_tasks))
-            && self.config.acp.contains_key(agent)
-        {
-            *command = vec![exe(), "acp".to_owned(), agent.to_owned()];
+        if let Request::New { command, task, .. } = &mut request {
+            self.acp_command(command, task.is_some());
         }
         Ok(request)
+    }
+
+    /// `AGENT-acp` (or, with a task and `headless-tasks`, `AGENT`) as
+    /// `artty acp AGENT`, if the agent has an adapter.
+    fn acp_command(&self, command: &mut Vec<String>, task: bool) {
+        if let [name] = command.as_slice()
+            && let Some(agent) = name
+                .strip_suffix("-acp")
+                .or(Some(name.as_str()).filter(|_| task && self.config.headless_tasks))
+            && self.config.acp.contains_key(agent)
+        {
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "artty".to_owned());
+            *command = vec![exe, "acp".to_owned(), agent.to_owned()];
+        }
     }
 
     /// Open a tab with its first message: the tab as asked, then the task
@@ -4918,6 +4970,7 @@ impl Server {
             | Request::Decide { .. }
             | Request::ThreadClear { .. }
             | Request::Sessions { .. }
+            | Request::Startable
             | Request::Conversation { .. } => unreachable!("handled before"),
             Request::Nest { tab, under } => {
                 let tab = self.resolve(tab)?;

@@ -38,6 +38,7 @@ the Xcode Metal toolchain isn't needed. `ARTTY_PROFILE=1` prints frame timings.
 | Keys | Action |
 |---|---|
 | ⌘N / ⌘T | New window / new tab (in the current directory) |
+| ⌥⌘T | New session: a terminal, or an agent (Claude Code, Codex, Antigravity) as it can start on that machine; ⌥↩ an agent in its terminal UI; one not installed there offers its install, shown and run only once you say so |
 | ⌘, | Settings |
 | ⌘D / ⌘⇧D | Split the pane right / down |
 | ⌘W / ⌘⇧W | Close pane (the tab closes with its last pane) / close tab |

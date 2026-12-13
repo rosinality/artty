@@ -1213,8 +1213,10 @@ fn print_response(response: Response, json: bool) -> Result<i32, String> {
             println!("{id}");
             Ok(0)
         },
-        response
-        @ (Response::Heard { .. } | Response::Sources { .. } | Response::Routes { .. }) => {
+        response @ (Response::Heard { .. }
+        | Response::Sources { .. }
+        | Response::Routes { .. }
+        | Response::Startable { .. }) => {
             println!("{}", serde_json::to_string_pretty(&response).unwrap_or_default());
             Ok(0)
         },

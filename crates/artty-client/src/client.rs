@@ -608,6 +608,27 @@ impl Client {
         self.send(&ClientMessage::NewTab { window, workspace, spec: PaneSpec::default() })
     }
 
+    /// A new tab running `spec`'s command (`AGENT-acp`: the agent's
+    /// conversation).
+    pub fn new_tab_with(
+        &self,
+        window: WindowId,
+        workspace: Option<WorkspaceId>,
+        spec: PaneSpec,
+    ) -> Result<(), String> {
+        self.send(&ClientMessage::NewTab { window, workspace, spec })
+    }
+
+    /// A new tab whose shell runs `argv` at its first prompt.
+    pub fn new_tab_running(
+        &self,
+        window: WindowId,
+        workspace: Option<WorkspaceId>,
+        argv: Vec<String>,
+    ) -> Result<(), String> {
+        self.send(&ClientMessage::NewTabRunning { window, workspace, argv })
+    }
+
     /// Move a tab into a new workspace after its own (with the tabs under
     /// it in the sidebar).
     pub fn tab_to_new_workspace(&self, workspace: WorkspaceId, tab: usize) -> Result<(), String> {

@@ -6,6 +6,10 @@
 //! It also picks where a message from a thread goes ("Send to…"): another
 //! agent (an ask, saying where it's from), or a copy of the conversation it
 //! came from, given what's typed as its task.
+//!
+//! And what a new session starts (⌥⌘T): a terminal, or an agent (Claude
+//! Code, Codex, Antigravity) as a conversation or in its terminal UI, as it
+//! can be on the focused pane's machine; one missing there, its install.
 
 use std::collections::HashSet;
 
@@ -28,6 +32,15 @@ pub(super) struct Palette {
     /// which, and whether only if it fails; a new agent chosen for it.
     watching: Option<Watching>,
     new_chosen: bool,
+    /// A new session being chosen.
+    starting: Option<Starting>,
+}
+
+/// A new session's choices: on which machine, and what can be started
+/// there (none yet: still being asked; an error: it couldn't be).
+pub(super) struct Starting {
+    server: ServerId,
+    offers: Result<Option<Vec<artty_core::launch::Offer>>, String>,
 }
 
 pub(super) struct Watching {
@@ -83,6 +96,12 @@ enum Row<'a> {
     Note,
     /// A new agent, to hand a command's end to.
     NewAgent,
+    /// A new session: a terminal.
+    Terminal,
+    /// A new session: an agent.
+    Start(&'a artty_core::launch::Offer),
+    /// A new session: what's there still being asked, or why it couldn't be.
+    Looking(String),
 }
 
 /// "artty::ToggleFiles" as "Toggle Files".
@@ -105,6 +124,22 @@ impl Palette {
 
     /// The rows matching the query, best first.
     fn rows(&self) -> Vec<Row<'_>> {
+        if let Some(starting) = &self.starting {
+            let query = self.query.trim();
+            let matches = |name: &str| crate::fuzzy::score(query, name).is_some();
+            let mut rows = Vec::new();
+            if matches("Terminal") {
+                rows.push(Row::Terminal);
+            }
+            match &starting.offers {
+                Ok(Some(offers)) => {
+                    rows.extend(offers.iter().filter(|o| matches(&o.name)).map(Row::Start))
+                },
+                Ok(None) => rows.push(Row::Looking("Looking for agents…".into())),
+                Err(err) => rows.push(Row::Looking(format!("Couldn't ask for agents: {err}"))),
+            }
+            return rows;
+        }
         if self.chosen.is_some() || self.new_chosen {
             return vec![Row::Note];
         }
@@ -212,6 +247,7 @@ impl WindowView {
             chosen: None,
             watching: None,
             new_chosen: false,
+            starting: None,
         });
         cx.notify();
     }
@@ -244,6 +280,7 @@ impl WindowView {
             chosen: None,
             watching: None,
             new_chosen: false,
+            starting: None,
         });
         cx.notify();
     }
@@ -273,6 +310,7 @@ impl WindowView {
             chosen: None,
             watching: Some(Watching { pane, failed, title }),
             new_chosen: false,
+            starting: None,
         });
         cx.notify();
     }
@@ -389,6 +427,11 @@ impl WindowView {
         let count = palette.rows().len();
         match event.keystroke.key.as_str() {
             "escape" => self.palette = None,
+            // (A new session's agent: ⌥↩ in its terminal UI.)
+            "enter" if palette.starting.is_some() => {
+                cx.stop_propagation();
+                return self.choose_start(event.keystroke.modifiers.alt, cx);
+            },
             "enter" => return self.choose_palette(window, cx),
             "up" => palette.selected = palette.selected.saturating_sub(1),
             "down" => palette.selected = (palette.selected + 1).min(count.saturating_sub(1)),
@@ -420,6 +463,9 @@ impl WindowView {
     }
 
     fn choose_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.as_ref().is_some_and(|p| p.starting.is_some()) {
+            return self.choose_start(false, cx);
+        }
         if self.palette.as_ref().is_some_and(|p| p.sending.is_some()) {
             return self.choose_send(cx);
         }
@@ -443,7 +489,15 @@ impl WindowView {
                 // (Sent now; no need of the answer.)
                 drop(app_state::control_on(server, request, cx));
             },
-            Some(Row::Copy | Row::Note | Row::NewAgent) | None => {},
+            Some(
+                Row::Copy
+                | Row::Note
+                | Row::NewAgent
+                | Row::Terminal
+                | Row::Start(_)
+                | Row::Looking(_),
+            )
+            | None => {},
         }
     }
 
@@ -556,6 +610,12 @@ impl WindowView {
                         "Claude Code, started with it, in that tab's folder".to_owned(),
                         true,
                     ),
+                    Row::Terminal => ("", "Terminal".to_owned(), "A shell  ⌘T".to_owned(), true),
+                    Row::Start(offer) => {
+                        let (detail, ready) = start_detail(offer);
+                        ("", offer.name.clone(), detail, ready)
+                    },
+                    Row::Looking(text) => ("", text.clone(), String::new(), false),
                     Row::Copy => {
                         let from = palette.sending.as_ref().map_or("", |s| s.title.as_str());
                         let detail = match palette.query.trim() {
@@ -567,6 +627,14 @@ impl WindowView {
                 };
                 let place_pane = match &row {
                     Row::Place(place) => Some(place.pane),
+                    _ => None,
+                };
+                // A new session's: its program's icon.
+                let start_icon = match &row {
+                    Row::Terminal => Some("shell"),
+                    Row::Start(offer) => {
+                        Some(crate::program_icons::program_icon(Some(&offer.id), None))
+                    },
                     _ => None,
                 };
                 div()
@@ -581,6 +649,15 @@ impl WindowView {
                     .when(i != palette.selected, |d| d.hover(|d| d.bg(ui(0xffffff10))))
                     // A pane: its program's icon, as in the sidebar.
                     .when_some(place_pane, |d, pane| d.child(self.icon_cell(self.pane_state(pane, cx))))
+                    .when_some(start_icon, |d, icon| {
+                        let ink = crate::program_icons::color(icon, crate::chrome::light());
+                        d.child(
+                            div()
+                                .flex_none()
+                                .w(px(16.))
+                                .children(Self::ui_icon(icon, ink << 8 | 0xff, 14.)),
+                        )
+                    })
                     .child(
                         Self::one_line(title).flex_shrink_0().max_w(px(260.)).text_color(if here {
                             ui(0xffffffee)
@@ -596,9 +673,12 @@ impl WindowView {
                             .text_color(ui(0xffffff80))
                             .when(matches!(row, Row::Command(_)), |d| d.flex().justify_end()),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         if let Some(palette) = this.palette.as_mut() {
                             palette.selected = i;
+                        }
+                        if this.palette.as_ref().is_some_and(|p| p.starting.is_some()) {
+                            return this.choose_start(event.modifiers().alt, cx);
                         }
                         this.choose_palette(window, cx);
                     }))
@@ -619,7 +699,9 @@ impl WindowView {
             },
             _ => watched,
         };
-        let hint = if let Some(hint) = note_for.as_deref() {
+        let hint = if palette.starting.is_some() {
+            "New session… (↩ starts · ⌥↩ an agent in its terminal UI)"
+        } else if let Some(hint) = note_for.as_deref() {
             hint
         } else if palette.sending.as_ref().is_some_and(|s| s.text.trim().is_empty()) {
             "What should the copy do? (Enter starts it)"
@@ -713,6 +795,128 @@ impl WindowView {
                 }),
             );
         Some(div().absolute().top_0().left_0().size_full().child(backdrop).child(panel))
+    }
+}
+
+/// A new session's agent, said: how it starts here (and whether it can).
+fn start_detail(offer: &artty_core::launch::Offer) -> (String, bool) {
+    match (offer.conversation, offer.terminal, &offer.install) {
+        (Some(true), true, _) => ("A conversation  ·  ⌥↩ its terminal UI".to_owned(), true),
+        (Some(true), false, _) => ("A conversation".to_owned(), true),
+        (_, true, _) => ("In its terminal UI".to_owned(), true),
+        (_, false, Some(install)) => {
+            (format!("Not installed  ·  ↩ installs it, once you say so: {install}"), false)
+        },
+        (_, false, None) => {
+            let missing = offer.missing.as_deref().unwrap_or("it");
+            (format!("Not installed here ({missing}), and no installer for this machine"), false)
+        },
+    }
+}
+
+/// A shell command line installing `name` by `command`: shown first, run
+/// only once the user says so.
+fn install_argv(name: &str, command: &str) -> Vec<String> {
+    const SCRIPT: &str = r#"printf '\nTo install %s, artty would run:\n\n    %s\n\nRun it now? [y/N] ' "$1" "$2"
+read answer
+case "$answer" in
+  [yY]*) sh -c "$2" && printf '\n%s is installed: start it from New Session (⌥⌘T).\n' "$1" ;;
+  *) echo "Not run." ;;
+esac"#;
+    ["sh", "-c", SCRIPT, "sh", name, command].map(str::to_owned).to_vec()
+}
+
+impl WindowView {
+    /// New Session (⌥⌘T): the palette, choosing what a new tab starts, on
+    /// the focused pane's machine (asked what's there).
+    pub(super) fn open_new_session(&mut self, cx: &mut Context<Self>) {
+        if self.renaming.is_some() {
+            self.finish_rename(true, cx);
+        }
+        self.picker = None;
+        self.marked_text = None;
+        let server = self.focused_id().map_or(LOCAL, ids::server_of);
+        self.palette = Some(Palette {
+            query: String::new(),
+            places: Vec::new(),
+            commands: Vec::new(),
+            selected: 0,
+            sending: None,
+            chosen: None,
+            watching: None,
+            new_chosen: false,
+            starting: Some(Starting { server, offers: Ok(None) }),
+        });
+        let answer = app_state::control_on(server, Request::Startable, cx);
+        cx.spawn(async move |this, cx| {
+            let offers = match answer.await {
+                Ok(Response::Startable { agents }) => Ok(Some(agents)),
+                Ok(Response::Error { message }) => Err(message),
+                Ok(_) => Err("its server is older: restart it".to_owned()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                let last = this.last_started.clone();
+                let Some(palette) = this.palette.as_mut() else { return };
+                let Some(starting) = palette.starting.as_mut().filter(|s| s.server == server)
+                else {
+                    return;
+                };
+                starting.offers = offers;
+                // The agent last started, chosen again.
+                let again = last.and_then(|last| {
+                    palette.rows().iter().position(|r| matches!(r, Row::Start(o) if o.id == last))
+                });
+                if let Some(at) = again.filter(|_| palette.query.is_empty()) {
+                    palette.selected = at;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The new session chosen, started (`terminal_ui`: an agent in its
+    /// terminal UI, though it has a conversation); or, missing, installed.
+    fn choose_start(&mut self, terminal_ui: bool, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.as_ref() else { return };
+        let Some(server) = palette.starting.as_ref().map(|s| s.server) else { return };
+        let offer = match palette.rows().get(palette.selected) {
+            Some(Row::Terminal) => None,
+            Some(Row::Start(offer)) => Some((*offer).clone()),
+            _ => return,
+        };
+        self.palette = None;
+        cx.notify();
+        let Some(window) = self.window_on(server) else { return };
+        let Some(offer) = offer else {
+            let spec = PaneSpec::default();
+            return self.send(ClientMessage::NewTab { window, workspace: None, spec }, cx);
+        };
+        let program = artty_core::launch::KINDS
+            .iter()
+            .find(|k| k.id == offer.id)
+            .map_or_else(|| offer.id.clone(), |k| k.program.to_owned());
+        let running = |argv| ClientMessage::NewTabRunning { window, workspace: None, argv };
+        if offer.conversation == Some(true) && !(terminal_ui && offer.terminal) {
+            self.last_started = Some(offer.id.clone());
+            let command = Some(vec![format!("{}-acp", offer.id)]);
+            let spec = PaneSpec { command, ..Default::default() };
+            self.send(ClientMessage::NewTab { window, workspace: None, spec }, cx);
+        } else if offer.terminal {
+            self.last_started = Some(offer.id.clone());
+            self.send(running(vec![program]), cx);
+        } else if let Some(install) = &offer.install {
+            self.send(running(install_argv(&offer.name, install)), cx);
+        } else {
+            let missing = offer.missing.as_deref().unwrap_or(&program);
+            let message = format!(
+                "{} isn't installed there ({missing}), and artty knows no installer for that machine",
+                offer.name
+            );
+            self.show_toast(message, cx);
+        }
     }
 }
 

@@ -523,7 +523,25 @@ pub fn tool_path() -> &'static str {
                 add(homebrew);
             }
         }
+        // Where agents' own installers put them (Claude Code's,
+        // Antigravity's), there or not yet: one installed later is found
+        // without starting again.
+        if let Some(home) = std::env::var_os("HOME") {
+            add(&std::path::Path::new(&home).join(".local/bin").to_string_lossy());
+        }
         directories.join(":")
+    })
+}
+
+/// Program `name` in [`tool_path`], if it's there (and can be run).
+pub fn find_program(name: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if name.contains('/') {
+        let path = std::path::PathBuf::from(name);
+        return path.is_file().then_some(path);
+    }
+    tool_path().split(':').map(|dir| std::path::Path::new(dir).join(name)).find(|path| {
+        path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     })
 }
 
