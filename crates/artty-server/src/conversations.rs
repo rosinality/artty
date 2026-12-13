@@ -165,6 +165,11 @@ pub fn start(
     if let Some((name, locale)) = artty_core::pane_locale() {
         env.push((name.to_owned(), locale));
     }
+    // (The agent installed here, not the adapter's own copy, if it is.)
+    let set = |name: &str| env.iter().any(|(n, _)| n == name) || std::env::var_os(name).is_some();
+    if let Some(var) = artty_core::launch::adapter_env(&agent, set, artty_core::find_program) {
+        env.push(var);
+    }
     let begin = Begin::New { agent, adapter, setup, env };
     let opened = Open {
         id: start.id,

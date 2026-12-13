@@ -17,6 +17,10 @@ pub struct Kind {
     /// Ways to install that program, best first: each needs a program
     /// (`curl`, `brew`, `npm`) and is a shell command.
     pub install: &'static [(&'static str, &'static str)],
+    /// The variable that points its adapter at the agent installed here
+    /// (else the adapter runs the copy it brings, which may be older:
+    /// Codex's knew fewer models than the user's own).
+    pub adapter_uses: Option<&'static str>,
 }
 
 /// The agents a new session offers, in order.
@@ -26,12 +30,14 @@ pub const KINDS: &[Kind] = &[
         name: "Claude Code",
         program: "claude",
         install: &[("curl", "curl -fsSL https://claude.ai/install.sh | bash")],
+        adapter_uses: None,
     },
     Kind {
         id: "codex",
         name: "Codex",
         program: "codex",
         install: &[("npm", "npm install -g @openai/codex"), ("brew", "brew install --cask codex")],
+        adapter_uses: Some("CODEX_PATH"),
     },
     Kind {
         id: "agy",
@@ -41,8 +47,22 @@ pub const KINDS: &[Kind] = &[
             ("curl", "curl -fsSL https://antigravity.google/cli/install.sh | bash"),
             ("brew", "brew install --cask antigravity-cli"),
         ],
+        adapter_uses: None,
     },
 ];
+
+/// What `agent`'s adapter is given to run the agent installed here, as
+/// `found` finds programs (none, if it isn't, or `set` has it already:
+/// the user's own choice).
+pub fn adapter_env(
+    agent: &str,
+    set: impl Fn(&str) -> bool,
+    found: impl Fn(&str) -> Option<std::path::PathBuf>,
+) -> Option<(String, String)> {
+    let kind = KINDS.iter().find(|k| k.id == agent)?;
+    let name = kind.adapter_uses.filter(|name| !set(name))?;
+    Some((name.to_owned(), found(kind.program)?.display().to_string()))
+}
 
 /// Node.js, which adapters started with `npx` need.
 const NODE_INSTALL: &[(&str, &str)] = &[("brew", "brew install node")];
@@ -118,6 +138,19 @@ pub fn offers(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn an_adapter_runs_the_agent_installed_here() {
+        let codex = |_: &str| Some(std::path::PathBuf::from("/opt/bin/codex"));
+        assert_eq!(
+            adapter_env("codex", |_| false, codex),
+            Some(("CODEX_PATH".into(), "/opt/bin/codex".into()))
+        );
+        // Not installed: the adapter's own; set already: left as it is.
+        assert_eq!(adapter_env("codex", |_| false, |_| None), None);
+        assert_eq!(adapter_env("codex", |name| name == "CODEX_PATH", codex), None);
+        assert_eq!(adapter_env("claude", |_| false, codex), None);
+    }
 
     #[test]
     fn what_runs_first() {

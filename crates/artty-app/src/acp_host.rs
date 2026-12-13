@@ -41,12 +41,20 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         .cloned()
         .ok_or_else(|| format!("acp: no adapter for {agent} (the acp.{agent} setting)"))?;
     let artty = crate::cli::own_tab().and_then(|tab| Some((crate::cli::socket().ok()?, tab)));
+    let env = artty_core::launch::adapter_env(
+        &agent,
+        |name| std::env::var_os(name).is_some(),
+        artty_core::find_program,
+    )
+    .into_iter()
+    .collect();
     let options = Options {
         agent,
         adapter,
         setup,
-        // (Its own environment is the pane's: the adapter inherits it.)
-        env: Vec::new(),
+        // (Its own environment is the pane's: the adapter inherits it; and
+        // the agent installed here, not the adapter's own copy, if it is.)
+        env,
         // The login shell's PATH (an adapter run by npx, node from a version
         // manager): the app, started from the Dock, has only macOS's.
         path: artty_core::tool_path().to_owned(),

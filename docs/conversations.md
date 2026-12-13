@@ -609,8 +609,13 @@ Claude Code and Codex have adapters by default (Codex's,
 needs only Node.js). Asked to start, it agreed to ACP v2 and offers
 titles, images, forks, deleting sessions, its settings and its sign-in's
 state; its ways to sign in are its own (`auth/login`: ChatGPT, ChatGPT
-by a one-time code, an API key from `OPENAI_API_KEY`). Not yet tried in
-a turn. Antigravity's (`agy acp`, said to speak ACP v1) hasn't been tried
+by a one-time code, an API key from `OPENAI_API_KEY`). Its adapter runs
+the Codex installed on the machine, if one is (`CODEX_PATH`, unless it's
+set already; `launch::Kind::adapter_uses`), else the copy it brings: that
+copy (0.172) refused the model a user's config named ("not supported
+with a ChatGPT account"), which their own Codex (0.177.4) answered with,
+in a real turn (2026-12-13: replied, usage told, ended `end_turn`; no
+fork points sent). Antigravity's (`agy acp`, said to speak ACP v1) hasn't been tried
 at all; `[acp] agy = "agy acp"` makes it a conversation for anyone who
 wants to. Adapters set in the config add to the built-in ones.
 
