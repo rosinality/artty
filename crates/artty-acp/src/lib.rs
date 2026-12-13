@@ -1,6 +1,6 @@
 //! An agent's conversation through its Agent Client Protocol adapter, for
 //! whoever runs it: `artty acp` in a pane, or the server (see
-//! `docs/artty-code.md`).
+//! `docs/conversations.md`).
 //!
 //! Three parts:
 //!

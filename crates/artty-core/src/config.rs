@@ -95,7 +95,7 @@ pub struct Config {
     /// command of each one's Agent Client Protocol adapter.
     pub acp: BTreeMap<String, String>,
     /// Run those agents in the server itself (a conversation pane, see
-    /// docs/artty-code.md); off, by `artty acp` in a terminal.
+    /// docs/conversations.md); off, by `artty acp` in a terminal.
     pub acp_in_server: bool,
     /// The Agent Client Protocol version to ask adapters for: 2 (a
     /// preview: conversations resumed with their history, turns as the

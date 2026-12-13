@@ -1,4 +1,4 @@
-//! What artty's apps (artty, artty-code) draw alike: agents' messages as
+//! What artty draws apart from terminals: agents' messages as
 //! markdown ([`markdown`]), and code's colors ([`highlight`]).
 
 #[cfg(target_os = "macos")]

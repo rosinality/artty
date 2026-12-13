@@ -1,16 +1,19 @@
-# artty-code
+# Conversation panes
 
 Agents' conversations shown as conversations: what each agent was asked
 and said, its tools' use as cards, its edits as diffs, its permission
-requests as buttons. A second app of the artty server, beside artty's
-own. Agents run in their own harness (Claude Code, Codex, Gemini CLI),
-through their Agent Client Protocol adapters; artty-code runs no model and
-no harness of its own.
+requests as buttons. Shown by artty itself, in a conversation pane (see
+"Decided: a view in artty"). Agents run in their own harness (Claude Code,
+Codex, Gemini CLI), through their Agent Client Protocol adapters; artty
+runs no model and no harness of its own.
 
-Status: a design, a skeleton (`crates/artty-code`, and the shapes in
-`artty_core::conversation`), the ACP client in a crate of its own
-(`crates/artty-acp`), and conversation panes run by the server itself
-(`acp-in-server`, off by default; see Order). The app shows nothing yet.
+Status: conversation panes run by the server (`artty-server`'s
+`conversations`), the ACP client in `crates/artty-acp`, the shapes in
+`artty_core::conversation`, and the view in
+`crates/artty-app/src/conversation_view/`. This began as the design of a
+second app, artty-code; that app was built as far as a window of
+conversations, then removed once artty's own view did more (see the end).
+The sections up to Order are the design as first written.
 
 ## What's there already
 
@@ -335,7 +338,7 @@ needs each, not before.
 ## Decided: a view in artty
 
 A conversation pane shows its conversation in artty itself, in place of
-its terminal (`crates/artty-app/src/conversation_view.rs`): in tabs,
+its terminal (`crates/artty-app/src/conversation_view/`): in tabs,
 splits and workspaces beside terminals, on any server artty reaches, with
 artty's sidebar, Needs you and notifications. ⇧⌘V (or the pane header's
 button) shows its terminal instead, and back. artty asks each server for
@@ -554,14 +557,14 @@ their transcripts), `session/delete`, `session/options`, `session/status`, `prov
 during a turn is still queued here, not sent for the agent to hold, and a
 queued one can't be edited or taken back; a sign-in by the agent's own way
 (`auth/login`) mid-conversation reopens the session over what's shown
-(Claude's ways are terminal ones); the artty-code app has none of the
-last rounds' changes.
+(Claude's ways are terminal ones).
 
 The code: `conversation_view/` (`mod.rs`: state and input; `items.rs`;
 `question.rs`; `composer.rs`; `words.rs`).
 
-The artty-code app stays for now, as a window of conversations alone.
-What's next is polish, in rounds, in artty: layout and type, tool calls
+The artty-code app is gone: artty's view does all it did, on every
+server, and its one view of its own (every conversation, by what it's
+doing) is artty's Agents panel and Needs you. What's next is polish, in rounds, in artty: layout and type, tool calls
 that open, streaming (pinned to the end unless scrolled up), the box,
 permission requests' detail, selection and copy, themes; and the agent's
 settings, questions, and subagents.

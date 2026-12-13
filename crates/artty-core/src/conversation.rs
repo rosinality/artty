@@ -1,9 +1,9 @@
-//! A conversation as artty-code shows it: an agent run through its Agent
+//! A conversation as artty shows it: an agent run through its Agent
 //! Client Protocol adapter (`artty acp`), told as data rather than drawn as
 //! text. The host (`artty acp`, in the agent's pane) turns the adapter's
 //! updates into [`Update`]s for the server; the server keeps each pane's in
 //! order and sends them to apps that read them; an app sends [`Input`]
-//! back, which the server passes to the host. See `docs/artty-code.md`.
+//! back, which the server passes to the host. See `docs/conversations.md`.
 //!
 //! They travel in a draft protocol extension
 //! ([`crate::protocol::extension::CONVERSATIONS`]): not released, so they

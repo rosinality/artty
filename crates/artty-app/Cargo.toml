@@ -7,7 +7,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-# Agents' messages as markdown, code's colors (artty-code's too).
+# Agents' messages as markdown, code's colors.
 artty-ui = { path = "../artty-ui" }
 artty-acp = { path = "../artty-acp" }
 artty-core = { path = "../artty-core" }

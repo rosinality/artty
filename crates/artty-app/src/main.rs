@@ -26,7 +26,6 @@ mod feed;
 mod forward;
 #[cfg(target_os = "macos")]
 mod fuzzy;
-// (artty-code's too: see `artty-ui`.)
 #[cfg(target_os = "macos")]
 use artty_ui::highlight;
 mod hooks;
