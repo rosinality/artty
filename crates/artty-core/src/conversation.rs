@@ -89,6 +89,11 @@ pub enum Change {
     /// The conversation went to the agent's terminal UI (^T), or came back.
     HandedOff(bool),
     Ended,
+    /// The messages written during a turn, waiting for its end, all of
+    /// them (oldest first).
+    Queue(Vec<Queued>),
+    // (New ones last: they're numbered in order on the wire, so a server
+    // and an app of different builds would read each other's wrong.)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -334,6 +339,17 @@ pub struct OptionValue {
     pub group: Option<String>,
 }
 
+/// A message written during a turn, waiting for its end: `id` names it
+/// (to take it back), with its text and files (paths on the agent's
+/// machine).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Queued {
+    pub id: u64,
+    pub text: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
 /// A command the agent takes (a slash command: `/name`, then its input,
 /// as a message).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -397,6 +413,12 @@ pub enum Input {
     },
     /// To the agent's terminal UI in the same pane, or back.
     HandOff,
+    /// Take back message `id`, waiting for the turn's end (to change it,
+    /// or not send it).
+    Unqueue {
+        id: u64,
+    },
+    // (New ones last: see `Change`.)
 }
 
 /// How much of a terminal's output a conversation keeps (its last bytes).
@@ -422,6 +444,9 @@ pub struct Shown {
     /// The commands the agent takes.
     #[serde(default)]
     pub commands: Vec<Command>,
+    /// Messages waiting for the turn's end.
+    #[serde(default)]
+    pub queued: Vec<Queued>,
     #[serde(default)]
     pub usage: Usage,
     /// Its work apart from the turn, if the agent says.
@@ -525,6 +550,7 @@ impl Shown {
             },
             Change::Options(options) => self.options = options.clone(),
             Change::Commands(commands) => self.commands = commands.clone(),
+            Change::Queue(queued) => self.queued = queued.clone(),
             Change::Usage(usage) => self.usage = usage.clone(),
             Change::Background(background) => self.background = background.clone(),
             Change::Account(account) => self.account = account.clone(),
@@ -557,6 +583,9 @@ impl Shown {
         }
         if !self.commands.is_empty() {
             changes.push(Change::Commands(self.commands.clone()));
+        }
+        if !self.queued.is_empty() {
+            changes.push(Change::Queue(self.queued.clone()));
         }
         if self.usage != Usage::default() {
             changes.push(Change::Usage(self.usage.clone()));

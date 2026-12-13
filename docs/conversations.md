@@ -567,11 +567,25 @@ right as it's pointed at, rather than keeping a row under every reply,
 and are hidden (not only clear) otherwise, so nothing unseen takes a
 click.
 
+### Messages waiting for the turn's end
+
+A message written during a turn waits for its end (artty holds it, as
+before), but now as itself: over the box, "After this turn" and its
+first line, with Edit (back into the box, its files attached again) and
+✕ (not sent). With the box empty, ↑ takes the last one back first, as
+Claude Code does; with none waiting, ↑ is your last message again. Each
+has an id (`artty_core::conversation::Queued`; `Change::Queue` says all
+of them each time one comes, goes or is taken back; `Input::Unqueue`
+takes one back). The "(after this turn)" notice they left in the
+conversation is gone: what's sent shows as your message when it is.
+(`artty ask` to a busy agent still waits in the server's own queue, for
+its quiet, not here.)
+
 Not done (listed): `session/list` (artty lists past conversations from
 their transcripts), `session/delete`, `session/options`, `session/status`, `providers`,
 `session/archive`, prompt suggestions (Claude's sent none); a message sent
-during a turn is still queued here, not sent for the agent to hold, and a
-queued one can't be edited or taken back; a sign-in by the agent's own way
+during a turn is still held here, not sent for the agent to hold (taking
+one back is ours, then); a sign-in by the agent's own way
 (`auth/login`) mid-conversation reopens the session over what's shown
 (Claude's ways are terminal ones).
 

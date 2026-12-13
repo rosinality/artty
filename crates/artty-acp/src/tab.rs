@@ -664,6 +664,8 @@ impl Tab<'_> {
                 );
             },
             E::Queued { text } => self.say(&format!("\x1b[2m(after this turn) {text}\x1b[0m")),
+            // (For apps: see `told`.)
+            E::Queue(_) => {},
             E::OwnTurn => {
                 let notice = "<task-notification>\n<summary>The agent went on by itself (a \
                               background task finished)</summary>\n</task-notification>";
@@ -938,6 +940,9 @@ impl Tab<'_> {
                 if !text.is_empty() || !files.is_empty() {
                     self.conversation.prompt_with(text, files);
                 }
+            },
+            I::Unqueue { id } => {
+                self.conversation.unqueue(id);
             },
             I::SetTitle { title } => self.conversation.set_title(&title),
             I::SignIn { method } => {
@@ -1418,7 +1423,9 @@ impl Told {
                 let item = self.item(id, Item::User { text: text.clone(), from: None });
                 vec![item, Change::State(Shown::Running)]
             },
-            E::Queued { text } => vec![self.notice(format!("(after this turn) {text}"))],
+            // (Shown as waiting, apart from the conversation: see `Queue`.)
+            E::Queued { .. } => Vec::new(),
+            E::Queue(queued) => vec![Change::Queue(queued.clone())],
             E::OwnTurn => {
                 self.reply = None;
                 let notice = self.notice("The agent went on by itself.".into());

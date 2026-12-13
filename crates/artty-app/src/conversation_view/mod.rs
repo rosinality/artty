@@ -273,8 +273,19 @@ impl WindowView {
         }
         let draft = self.conversations.drafts.entry(pane).or_default();
         match event.keystroke.key.as_str() {
-            // Nothing written: your last message, to send again or change.
+            // Nothing written: the last message waiting for the turn's end,
+            // taken back to change; else your last message, to send again
+            // or change.
             "up" if draft.text.is_empty() && !modifiers.modified() => {
+                let waiting = cx
+                    .global::<Shared>()
+                    .conversations
+                    .get(&pane)
+                    .and_then(|shown| shown.queued.last().cloned());
+                if let Some(waiting) = waiting {
+                    self.take_back_queued(pane, &waiting, cx);
+                    return true;
+                }
                 let last = cx.global::<Shared>().conversations.get(&pane).and_then(|shown| {
                     shown.items.iter().rev().find_map(|(_, item)| match item {
                         artty_core::conversation::Item::User { text, from: None } => {
@@ -485,6 +496,30 @@ impl WindowView {
             if !attached.contains(&path) {
                 attached.push(path);
             }
+        }
+        cx.notify();
+    }
+
+    /// A message waiting for the turn's end, taken back into the box (after
+    /// what's written there), its files attached again.
+    pub(super) fn take_back_queued(
+        &mut self,
+        pane: PaneId,
+        queued: &artty_core::conversation::Queued,
+        cx: &mut Context<Self>,
+    ) {
+        crate::app_state::conversation_input(pane, Input::Unqueue { id: queued.id }, cx);
+        let draft = self.conversations.drafts.entry(pane).or_default();
+        if !draft.text.is_empty() {
+            draft.cursor = draft.text.len();
+            draft.insert("\n");
+        }
+        draft.insert(&queued.text);
+        if !queued.files.is_empty() {
+            let attached = self.conversations.attachments.entry(pane).or_default();
+            attached.extend(
+                queued.files.iter().filter(|f| !attached.contains(f)).cloned().collect::<Vec<_>>(),
+            );
         }
         cx.notify();
     }

@@ -73,12 +73,27 @@ pub enum Phase {
 pub type TerminalSignIn = (Vec<String>, Vec<(String, String)>);
 
 /// A message waiting for the turn to end: its text (as kept before files
-/// were), or its text and files.
+/// were), or its text and files, and its id (kept before ids were: 0).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 enum Queued {
     Text(String),
-    With { text: String, files: Vec<String> },
+    With {
+        text: String,
+        files: Vec<String>,
+        #[serde(default)]
+        id: u64,
+    },
+}
+
+impl Queued {
+    fn shown(&self) -> artty_core::conversation::Queued {
+        let (id, text, files) = match self {
+            Queued::Text(text) => (0, text.clone(), Vec::new()),
+            Queued::With { text, files, id } => (*id, text.clone(), files.clone()),
+        };
+        artty_core::conversation::Queued { id, text, files }
+    }
 }
 
 /// What happened, for the owner to show and report, in order.
@@ -103,6 +118,9 @@ pub enum Event {
     Queued {
         text: String,
     },
+    /// The messages held for the turn's end, all of them (one came, went
+    /// or was taken back).
+    Queue(Vec<artty_core::conversation::Queued>),
     /// The agent went on by itself (a background task finished).
     OwnTurn,
     /// Some of the agent's message `id` (the agent's, if it said); the first
@@ -401,6 +419,9 @@ pub struct Conversation {
     next_id: u64,
     asked: HashMap<u64, Asked>,
     queued: VecDeque<Queued>,
+    /// The last queued message's id.
+    #[serde(default)]
+    queued_ids: u64,
     /// The turn's last message: its id, its text.
     reply: (Option<String>, String),
     doing: Option<String>,
@@ -490,6 +511,7 @@ impl Conversation {
             next_id: 0,
             asked: HashMap::new(),
             queued: VecDeque::new(),
+            queued_ids: 0,
             reply: (None, String::new()),
             doing: None,
             tools: HashMap::new(),
@@ -675,9 +697,24 @@ impl Conversation {
             Phase::Idle => self.send_prompt(text, files),
             _ => {
                 self.events.push(Event::Queued { text: with_files(&text, &files) });
-                self.queued.push_back(Queued::With { text, files });
+                self.queued_ids += 1;
+                self.queued.push_back(Queued::With { text, files, id: self.queued_ids });
+                self.queue_changed();
             },
         }
+    }
+
+    /// Take back queued message `id` (to change it, or not send it): its
+    /// text and files, if it's still waiting.
+    pub fn unqueue(&mut self, id: u64) -> Option<artty_core::conversation::Queued> {
+        let at = self.queued.iter().position(|q| q.shown().id == id)?;
+        let taken = self.queued.remove(at)?.shown();
+        self.queue_changed();
+        Some(taken)
+    }
+
+    fn queue_changed(&mut self) {
+        self.events.push(Event::Queue(self.queued.iter().map(Queued::shown).collect()));
     }
 
     /// Rename the conversation, if the agent can be told (v2's
@@ -2004,10 +2041,11 @@ impl Conversation {
     }
 
     fn next_queued(&mut self) {
-        match self.queued.pop_front() {
-            Some(Queued::Text(text)) => self.send_prompt(text, Vec::new()),
-            Some(Queued::With { text, files }) => self.send_prompt(text, files),
-            None => {},
+        let Some(next) = self.queued.pop_front() else { return };
+        self.queue_changed();
+        match next {
+            Queued::Text(text) => self.send_prompt(text, Vec::new()),
+            Queued::With { text, files, .. } => self.send_prompt(text, files),
         }
     }
 }
@@ -2627,15 +2665,52 @@ mod tests {
         c.receive(&answer(id, json!({ "stopReason": "end_turn" })));
         let out = sent(&mut c);
         assert_eq!(out[0].1["params"]["prompt"][0]["text"], "second");
+        let waiting = |id: u64, text: &str| artty_core::conversation::Queued {
+            id,
+            text: text.into(),
+            files: Vec::new(),
+        };
         assert_eq!(
             quiet(c.events()),
             [
                 Event::PromptSent { text: "first".into() },
                 Event::Queued { text: "second".into() },
+                Event::Queue(vec![waiting(1, "second")]),
                 Event::TurnEnded { reply: String::new() },
+                Event::Queue(Vec::new()),
                 Event::PromptSent { text: "second".into() },
             ]
         );
+    }
+
+    #[test]
+    fn taken_back_before_the_turns_end() {
+        let mut c = ready();
+        c.prompt("first".into());
+        c.prompt("second".into());
+        c.prompt_with("third".into(), vec!["/a.txt".into()]);
+        let first = sent(&mut c);
+        let id = first[0].1["id"].as_u64().unwrap();
+        c.events();
+        // Taken back (to change it): its text and files; gone from the queue.
+        let taken = c.unqueue(2).unwrap();
+        assert_eq!(
+            (taken.text.as_str(), taken.files.as_slice()),
+            ("third", &["/a.txt".to_owned()][..])
+        );
+        assert!(
+            matches!(&quiet(c.events())[..], [Event::Queue(q)] if q.len() == 1 && q[0].id == 1)
+        );
+        // Not there (sent, or taken already): nothing.
+        assert!(c.unqueue(2).is_none());
+        c.unqueue(1).unwrap();
+        // The turn's end: nothing left to send.
+        c.receive(&answer(id, json!({ "stopReason": "end_turn" })));
+        assert!(sent(&mut c).is_empty());
+        // Kept by an older build: its id 0, still taken back by it.
+        let old: VecDeque<Queued> =
+            serde_json::from_value(json!([{ "text": "x", "files": [] }])).unwrap();
+        assert_eq!(old[0].shown().id, 0);
     }
 
     #[test]

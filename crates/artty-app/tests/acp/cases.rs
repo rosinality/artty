@@ -1274,3 +1274,40 @@ fn forked_from_a_message() {
     let expected = format!("session: fork-of-fake-acp-session-at-{}", cursor.replace(':', "-"));
     assert_eq!(stdout(&out), expected, "{}", stderr(&out));
 }
+
+#[test]
+fn queued_and_taken_back_from_apps() {
+    use artty_core::conversation::{Input, Item, State};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    let send = |app: &mut Watching, text: &str| {
+        let input = Input::Send { text: text.into(), files: Vec::new() };
+        app.client.conversation_input(id, input).unwrap();
+    };
+    send(&mut app, "slow");
+    app.until(&pane, |shown| matches!(shown.state, Some(State::Running)));
+    // Written during the turn: waiting for its end, shown as waiting.
+    send(&mut app, "later one");
+    send(&mut app, "later two");
+    app.until(&pane, |shown| shown.queued.len() == 2);
+    let first = app.shown[&id].queued[0].clone();
+    assert_eq!(first.text, "later one");
+    // Taken back: no longer waiting.
+    app.client.conversation_input(id, Input::Unqueue { id: first.id }).unwrap();
+    app.until(&pane, |shown| shown.queued.len() == 1 && shown.queued[0].text == "later two");
+    // The turn's end: the one left sent, the one taken back not.
+    app.client.conversation_input(id, Input::Cancel { item: None }).unwrap();
+    app.until(&pane, |shown| says(shown, "echo: later two") && shown.queued.is_empty());
+    let sent = |text: &str| {
+        app.shown[&id]
+            .items
+            .iter()
+            .any(|(_, item)| matches!(item, Item::User { text: t, .. } if t == text))
+    };
+    assert!(sent("later two"));
+    assert!(!sent("later one"));
+}

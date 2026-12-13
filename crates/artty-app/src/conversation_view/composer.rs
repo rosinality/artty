@@ -520,8 +520,84 @@ impl WindowView {
             // Lists opened over it: commands matching, a setting's values.
             .children((!commands.is_empty()).then(|| self.command_list(pane, &commands, cx)))
             .children(settings_list)
+            .children(self.queued_rows(pane, shown, cx))
             .child(row)
             .children(settings)
+    }
+
+    /// Messages written during the turn, waiting for its end: each to take
+    /// back into the box (to change it) or not send.
+    fn queued_rows(
+        &self,
+        pane: PaneId,
+        shown: &Shown,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if shown.queued.is_empty() {
+            return None;
+        }
+        let link = |id: String, label: &'static str| {
+            div()
+                .id(SharedString::from(id))
+                .flex_none()
+                .px(px(6.))
+                .rounded(px(4.))
+                .text_color(ui(0xffffff70))
+                .hover(|d| d.text_color(ui(0xffffffd0)).bg(ui(0xffffff10)))
+                .cursor_pointer()
+                .child(label)
+        };
+        Some(div().flex().flex_col().gap(px(2.)).px(px(10.)).pt(px(6.)).children(
+            shown.queued.iter().map(|queued| {
+                let first = queued.text.lines().next().unwrap_or_default().to_owned();
+                let mut more =
+                    if queued.text.lines().count() > 1 { " …".to_owned() } else { String::new() };
+                match queued.files.len() {
+                    0 => {},
+                    1 => more.push_str(" · 1 file"),
+                    n => more.push_str(&format!(" · {n} files")),
+                }
+                let (edited, dropped) = (queued.clone(), queued.id);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(ui(0xffffff08))
+                    .text_size(px(12.5))
+                    .child(div().flex_none().text_color(ui(0xffffff60)).child("After this turn"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(ui(0xffffffc0))
+                            .child(format!("{first}{more}")),
+                    )
+                    .child(
+                        link(format!("queued-edit-{pane}-{}", queued.id), "Edit")
+                            .tooltip(|_, cx| {
+                                let tip = "Back into the box, to change it (↑ with the box empty takes the last)";
+                                cx.new(|_| Tooltip(tip.into())).into()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.take_back_queued(pane, &edited, cx);
+                                cx.stop_propagation();
+                            })),
+                    )
+                    .child(
+                        link(format!("queued-drop-{pane}-{}", queued.id), "✕")
+                            .tooltip(|_, cx| cx.new(|_| Tooltip("Don't send it".into())).into())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let input = Input::Unqueue { id: dropped };
+                                crate::app_state::conversation_input(pane, input, cx);
+                                cx.stop_propagation();
+                            })),
+                    )
+            }),
+        ))
     }
 }
 
