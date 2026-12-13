@@ -486,10 +486,16 @@ impl WindowView {
                             .max_h(px(160.))
                             .overflow_y_scroll()
                             .child(if empty {
-                                let hint = format!(
-                                    "{cursor}Message {}…  ⏎ sends · ⇧⏎ new line · ⇧⌘V terminal",
-                                    if shown.agent.is_empty() { "the agent" } else { &shown.agent }
-                                );
+                                let draft = shown.state
+                                    == Some(artty_core::conversation::State::Draft);
+                                let hint = if draft {
+                                    format!("{cursor}The first message…  ⏎ starts the session · ⇧⏎ new line")
+                                } else {
+                                    format!(
+                                        "{cursor}Message {}…  ⏎ sends · ⇧⏎ new line · ⇧⌘V terminal",
+                                        if shown.agent.is_empty() { "the agent" } else { &shown.agent }
+                                    )
+                                };
                                 div().text_color(ui(0xffffff50)).truncate().child(hint)
                             } else {
                                 div().child(format!("{before}{marked}{cursor}{after}"))

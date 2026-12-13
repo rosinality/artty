@@ -319,6 +319,9 @@ pub struct Shared {
     /// as their last connection said: kept while one's lost, so a message
     /// sent meanwhile is kept to be sent again.
     pub resumes: std::collections::HashSet<ServerId>,
+    /// First messages that didn't start their new session's tab, by pane:
+    /// put back in its box.
+    pub not_started: HashMap<PaneId, (String, Vec<String>)>,
     /// Typing shown before its echo comes back, per pane (see `echo`).
     pub echoes: HashMap<PaneId, crate::echo::Echo>,
     /// Views by the server windows they show (a view shows one window of
@@ -448,6 +451,7 @@ pub fn init(spec: PaneSpec, cx: &mut App) {
         terminal_shown: Default::default(),
         unneeded_told: HashMap::new(),
         resumes: Default::default(),
+        not_started: HashMap::new(),
         panes: HashMap::new(),
         statuses: HashMap::new(),
         queues: HashMap::new(),
@@ -1123,6 +1127,8 @@ pub struct Sending {
     pub key: String,
     pub text: String,
     pub files: Vec<String>,
+    /// It starts a new session's tab (`Input::Begin`'s, but its message).
+    pub begin: Option<artty_core::conversation::Input>,
     /// When it was sent: shown as being sent only once it's waited
     /// [`SENDING_SHOWN_AFTER`] (on a near server, it's had at once).
     pub at: Instant,
@@ -1132,10 +1138,22 @@ pub const SENDING_SHOWN_AFTER: Duration = Duration::from_millis(300);
 
 impl Sending {
     fn input(&self) -> artty_core::conversation::Input {
-        artty_core::conversation::Input::SendKeyed {
-            key: self.key.clone(),
-            text: self.text.clone(),
-            files: self.files.clone(),
+        use artty_core::conversation::Input;
+        match &self.begin {
+            Some(Input::Begin { agent, cwd, worktree, terminal, .. }) => Input::Begin {
+                agent: agent.clone(),
+                cwd: cwd.clone(),
+                worktree: worktree.clone(),
+                terminal: *terminal,
+                key: self.key.clone(),
+                text: self.text.clone(),
+                files: self.files.clone(),
+            },
+            _ => Input::SendKeyed {
+                key: self.key.clone(),
+                text: self.text.clone(),
+                files: self.files.clone(),
+            },
         }
     }
 }
@@ -1144,11 +1162,14 @@ impl Sending {
 /// pane's id tagged).
 fn conversation_changed(changed: artty_core::conversation::Changed, cx: &mut App) {
     let shared = cx.global_mut::<Shared>();
-    // Messages it says it has: sent.
+    // Messages it says it has: sent (one starting a new session's tab that
+    // didn't start: back to its box, below).
+    let mut starts = Vec::new();
     for change in &changed.changes {
         if let artty_core::conversation::Change::Received(key) = change
             && let Some(sending) = shared.sending.get_mut(&changed.pane)
         {
+            starts.extend(sending.iter().filter(|s| s.key == *key && s.begin.is_some()).cloned());
             sending.retain(|s| s.key != *key);
         }
     }
@@ -1168,6 +1189,11 @@ fn conversation_changed(changed: artty_core::conversation::Changed, cx: &mut App
         for change in &changed.changes {
             shown.apply(change);
             touched.note(change, shown, now);
+        }
+        if shown.state == Some(artty_core::conversation::State::Draft) {
+            for start in starts {
+                shared.not_started.insert(changed.pane, (start.text, start.files));
+            }
         }
     }
     screens_unneeded(ids::server_of(changed.pane), cx);
@@ -1207,13 +1233,26 @@ pub fn conversation_input(pane: PaneId, input: artty_core::conversation::Input, 
     // (sent again if the connection's lost first).
     let keyed = cx.global::<Shared>().resumes.contains(&server);
     let input = match input {
-        artty_core::conversation::Input::Send { text, files } if keyed => {
+        artty_core::conversation::Input::Send { .. }
+        | artty_core::conversation::Input::Begin { .. }
+            if keyed =>
+        {
             static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp =
                 SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
             let key = format!("{:x}-{}-{n}", stamp.as_nanos(), std::process::id());
-            let sending = Sending { key, text, files, at: Instant::now() };
+            let (text, files, begin) = match input {
+                artty_core::conversation::Input::Send { text, files } => (text, files, None),
+                begin @ artty_core::conversation::Input::Begin { .. } => {
+                    let artty_core::conversation::Input::Begin { text, files, .. } = &begin else {
+                        unreachable!()
+                    };
+                    (text.clone(), files.clone(), Some(begin))
+                },
+                _ => unreachable!(),
+            };
+            let sending = Sending { key, text, files, begin, at: Instant::now() };
             let input = sending.input();
             cx.global_mut::<Shared>().sending.entry(pane).or_default().push(sending);
             // (Shown once it's waited, if it has.)
@@ -1228,6 +1267,14 @@ pub fn conversation_input(pane: PaneId, input: artty_core::conversation::Input, 
     };
     let pane = ids::local_id(pane);
     deliver(server, artty_core::conversation::ToServer::Input { pane, input }.message(), cx);
+}
+
+/// Whether `server` says it takes extension `kind` (its connection's).
+pub fn server_takes(server: ServerId, kind: &str, cx: &App) -> bool {
+    cx.global::<Shared>()
+        .kinds
+        .get(&server)
+        .is_some_and(|(kinds, _)| kinds.iter().any(|k| k == kind))
 }
 
 /// Whether `server`'s connection is up (as far as this end knows).

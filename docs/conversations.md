@@ -668,6 +668,35 @@ a reply's chunks aren't joined while nothing waits; no comparison with a
 terminal agent over the same link yet. The app's resuming and resending
 are tested through the client library, not through the app itself.
 
+### New sessions as tabs
+
+⌥⌘T (Shell ▸ New Session…, the sidebar's agent button beside New Tab)
+opens a new session's tab on the focused pane's machine, where its server
+makes them (`conversation-drafts.draft`; else the palette's list, as
+before). The tab is the server's (`ClientMessage::NewDraftTab`): a pane
+whose program (`true`) ends at once and is kept (`Server::drafts`), shown
+as a conversation in `State::Draft`, so it's a tab like any (the sidebar,
+other windows, other apps). Above its box: **Agent** (what that machine has,
+`Request::Startable`, the last one started chosen), **Project** (its
+folders lately worked in, `Request::RecentFolders`: the pane it was
+opened beside first, then the panes open, then conversations had; "Choose
+a folder…" on this Mac, a typed path for another machine), and **In the
+folder / In a new worktree** (in a git folder: a branch, generated and
+editable). The first message sent starts it in place
+(`Input::Begin`, keyed as messages are: sent again, it starts once and the
+message goes once): the worktree made first (`worktrees::make`, off the
+server's loop: a big checkout doesn't hold it), then the agent's
+conversation in the same pane (`spawn_pane_as` into it, as waking does),
+its message held till the agent's ready; an agent with no adapter there
+opens in its terminal UI instead (no message); one not installed offers
+its install. The choices go with it: what the pane header shows. If it
+can't start (no such folder, not a git folder, a bad branch, no adapter),
+the tab stays a draft, says why, and the message is back in the box.
+Closed, nothing ran; a worktree it made is removed as `artty new
+--worktree`'s are. Drafts aren't kept across a restart or a new build
+(their pane's `true` is gone). The choices are the app's (not other
+windows', not across its restart).
+
 ### Messages during a turn (steering)
 
 ACP v2 lets a message go in at any time: the agent steers the turn with it,

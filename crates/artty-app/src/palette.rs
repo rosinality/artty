@@ -816,7 +816,7 @@ fn start_detail(offer: &artty_core::launch::Offer) -> (String, bool) {
 
 /// A shell command line installing `name` by `command`: shown first, run
 /// only once the user says so.
-fn install_argv(name: &str, command: &str) -> Vec<String> {
+pub(super) fn install_argv(name: &str, command: &str) -> Vec<String> {
     const SCRIPT: &str = r#"printf '\nTo install %s, artty would run:\n\n    %s\n\nRun it now? [y/N] ' "$1" "$2"
 read answer
 case "$answer" in
@@ -830,6 +830,10 @@ impl WindowView {
     /// New Session (⌥⌘T): the palette, choosing what a new tab starts, on
     /// the focused pane's machine (asked what's there).
     pub(super) fn open_new_session(&mut self, cx: &mut Context<Self>) {
+        // A new session's tab, where its server makes them.
+        if self.open_draft(cx) {
+            return;
+        }
         if self.renaming.is_some() {
             self.finish_rename(true, cx);
         }

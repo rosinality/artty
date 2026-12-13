@@ -29,6 +29,7 @@ pub(super) use super::compose::Draft;
 use super::*;
 
 mod composer;
+mod draft;
 mod items;
 mod question;
 mod words;
@@ -61,6 +62,8 @@ pub(super) struct Conversations {
     /// the fork point before it, and its item (sent, it replaces that
     /// message and everything after it).
     editing: HashMap<PaneId, (String, String)>,
+    /// New sessions' tabs being set up (`State::Draft`), by pane.
+    setups: HashMap<PaneId, draft::Setup>,
     /// Tool calls opened or closed by a click (an edit starts open, the
     /// rest closed), by pane and item.
     toggled: HashSet<(PaneId, String)>,
@@ -270,7 +273,13 @@ impl WindowView {
             match event.keystroke.key.as_str() {
                 "enter" if modifiers.shift || modifiers.alt => field.insert("\n"),
                 "enter" | "escape" | "tab" => {
+                    // (A draft's folder typed: set, on Enter.)
+                    let folder = self.conversations.typing_into.get(&pane)
+                        == Some(&(draft::DRAFT_FORM, "folder".to_owned()));
                     self.conversations.typing_into.remove(&pane);
+                    if folder && event.keystroke.key == "enter" {
+                        self.set_typed_folder(pane);
+                    }
                 },
                 "backspace" if modifiers.platform => field.delete_line_start(),
                 "backspace" => field.backspace(),
@@ -329,6 +338,21 @@ impl WindowView {
                     let text = std::mem::take(&mut draft.text);
                     draft.cursor = 0;
                     let files = self.conversations.attachments.remove(&pane).unwrap_or_default();
+                    // A new session's tab: started with it.
+                    let draft =
+                        cx.global::<Shared>().conversations.get(&pane).is_some_and(|s| {
+                            s.state == Some(artty_core::conversation::State::Draft)
+                        });
+                    if draft {
+                        if !self.begin_draft(pane, text.clone(), files.clone(), cx) {
+                            // (Not yet startable: what was written stays.)
+                            let draft = self.conversations.drafts.entry(pane).or_default();
+                            draft.insert(&text);
+                            self.conversations.attachments.insert(pane, files);
+                        }
+                        cx.notify();
+                        return true;
+                    }
                     // (An earlier message edited: in its place.)
                     let input = match self.conversations.editing.remove(&pane) {
                         Some((cursor, _)) => Input::EditFrom { cursor, text, files },
@@ -469,6 +493,19 @@ impl WindowView {
             .filter_map(|(id, r)| {
                 let shared = cx.global::<Shared>();
                 let shown = shared.conversations.get(&id)?.clone();
+                // A new session's tab: what its machine has, asked once; a
+                // first message it couldn't start with, back in the box.
+                if shown.state == Some(artty_core::conversation::State::Draft) {
+                    self.draft_setup(id, cx);
+                    if let Some((text, files)) = cx.global_mut::<Shared>().not_started.remove(&id) {
+                        let draft = self.conversations.drafts.entry(id).or_default();
+                        if draft.text.is_empty() {
+                            draft.insert(&text);
+                        }
+                        self.conversations.attachments.entry(id).or_default().extend(files);
+                    }
+                }
+                let shared = cx.global::<Shared>();
                 let (touched, now) = (shared.touched.get(&id), shared.conversation_changes);
                 let width = px(r.width);
                 let list = match self.conversations.lists.get_mut(&id) {

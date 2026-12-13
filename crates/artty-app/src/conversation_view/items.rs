@@ -18,6 +18,10 @@ impl WindowView {
         list: gpui::ListState,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        // A new session's tab: its choices, till it starts.
+        if shown.state == Some(artty_core::conversation::State::Draft) {
+            return self.draft_view(pane, shown, cx);
+        }
         if shown.items.is_empty() {
             return div()
                 .flex_1()
