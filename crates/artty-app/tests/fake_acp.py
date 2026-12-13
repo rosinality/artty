@@ -18,6 +18,12 @@ What a prompt does, by its text:
   long...    (v2) everything at its longest (a thought, a plan, a command and
              its output, an edit, a notice, a subagent, markdown): for looks
   quiet      (v2) its background work done: answers "quiet now"
+  deep       (v2) a subagent with its own notice, compaction, usage and
+             subagent; a tool call that touched files: answers "went deep"
+  childask   (v2) a subagent asks to run a command: "child allowed"/"denied"
+  maxed      (v2) a turn stopped at its length limit (max_tokens)
+  signedout  (v2) refused: not signed in (-32000)
+  key?       answers "key: yes" if the last message had an idempotencyKey
   files?     (v2) answers what came with it: "got: image MIME Nb, link NAME
              True" (each image's base64 length; whether a link's a file URI)
 A working directory holding `slow-start`: initializing waits while it's
@@ -116,6 +122,7 @@ def signed_out(cwd):
     return found_signed_out[0]
 
 last_prompt = [[]]
+last_key = [None]
 
 # A terminal's way to sign in: run as `fake_acp.py --login`, in a pane.
 if "--login" in sys.argv:
@@ -182,6 +189,10 @@ def own_turn(session, work):
 
 def prompt(rid, session, text):
     cancelled.clear()
+    if text == "signedout" and v2[0]:
+        # Refused before it went in: not signed in.
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Sign in to go on"}})
+        return
     if v2[0]:
         # Running before the answer, which says only that it went in.
         state(session, "running")
@@ -420,6 +431,45 @@ def prompt(rid, session, text):
                          "state": {"state": "idle", "stopReason": stop}})
         time.sleep(0.3)
         say(session, "delegated" if stop == "end_turn" else "delegation stopped", "m-delegate")
+    elif text == "deep" and v2[0]:
+        child = f"child-{rid}-of-{session}"
+        grandchild = f"grand-{rid}-of-{child}"
+        update(session, {"sessionUpdate": "subagent_update", "sessionId": child, "title": "Helper",
+                         "description": "Looks deeper", "state": {"state": "running"}})
+        update(child, {"sessionUpdate": "notice", "severity": "warning", "title": "Child notice"})
+        update(child, {"sessionUpdate": "compaction_update", "compactionId": "k1", "status": "completed",
+                       "summary": [{"type": "text", "text": "child kept"}]})
+        update(child, {"sessionUpdate": "usage_update", "used": 7000, "size": 100000})
+        update(child, {"sessionUpdate": "subagent_update", "sessionId": grandchild, "title": "Deeper",
+                       "description": "Looks deeper still", "state": {"state": "running"}})
+        update(grandchild, {"sessionUpdate": "agent_message", "messageId": f"g-{rid}",
+                            "content": [{"type": "text", "text": "the grandchild's words"}]})
+        update(child, {"sessionUpdate": "subagent_update", "sessionId": grandchild,
+                       "state": {"state": "idle", "stopReason": "end_turn"}})
+        update(session, {"sessionUpdate": "subagent_update", "sessionId": child,
+                         "state": {"state": "idle", "stopReason": "end_turn"}})
+        tool(session, {"toolCallId": f"read-{rid}", "title": "Read files", "kind": "read", "status": "completed",
+                       "locations": [{"path": "/src/a.rs", "line": 12}, {"path": "/src/b.rs"}]})
+        say(session, "went deep", f"m-{rid}")
+    elif text == "childask" and v2[0]:
+        child = f"child-{rid}-of-{session}"
+        update(session, {"sessionUpdate": "subagent_update", "sessionId": child, "title": "Helper",
+                         "description": "Runs a command", "state": {"state": "running"}})
+        options = [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                   {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]
+        answer = ask("session/request_permission", {
+            "sessionId": child, "title": "Run make?",
+            "subject": {"type": "command", "command": "make all", "cwd": "/src"}, "options": options})
+        chosen = ((answer or {}).get("result", {}).get("outcome", {}) or {}).get("optionId")
+        update(session, {"sessionUpdate": "subagent_update", "sessionId": child,
+                         "state": {"state": "idle", "stopReason": "end_turn"}})
+        say(session, "child " + ("allowed" if chosen == "allow" else "denied"), f"m-{rid}")
+    elif text == "maxed" and v2[0]:
+        say(session, "too long", f"m-{rid}")
+        end(rid, session, "max_tokens")
+        return
+    elif text == "key?":
+        say(session, "key: " + ("yes" if last_key[0] else "no"), f"m-{rid}")
     elif text == "bg":
         say(session, "started", "m-bg")
 
@@ -475,7 +525,8 @@ for line in sys.stdin:
             v2[0] = True
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "protocolVersion": 2, "info": {"name": "fake", "version": "0"},
-                "capabilities": {"session": {"title": {}, "prompt": {"image": {}}}},
+                "capabilities": {"session": {"title": {}, "prompt": {"image": {}}},
+                                 "auth": {"status": {}}, "quota": {}},
                 "authMethods": [
                     {"methodId": "fake-login", "name": "Fake login", "type": "agent"},
                     {"methodId": "term-login", "name": "Terminal login", "type": "terminal",
@@ -487,6 +538,16 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "method": "auth/status_update", "params": {"state": "authenticated"}})
     elif method == "session/new" and v2[0] and not signed_in[0] and signed_out(params.get("cwd", "")):
         send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Authentication required"}})
+    elif method == "auth/status" and v2[0]:
+        send({"jsonrpc": "2.0", "id": rid, "result": {"state": "authenticated",
+                                                      "accounts": [{"label": "Fake Pro", "active": True}]}})
+    elif method == "quota/status" and v2[0]:
+        send({"jsonrpc": "2.0", "id": rid, "result": {"pools": [{"poolId": "p", "label": "Fake", "meters": [
+            {"meterId": "5h", "window": "PT5H", "usedPercent": 42, "status": "ok"},
+            {"meterId": "week", "window": "P7D", "usedPercent": 85, "status": "warning"}]}]}})
+    elif method == "auth/logout" and v2[0]:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        send({"jsonrpc": "2.0", "method": "auth/status_update", "params": {"state": "unauthenticated", "accounts": []}})
     elif method == "auth/login" and v2[0]:
         signed_in[0] = params.get("methodId") == "fake-login"
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
@@ -521,6 +582,7 @@ for line in sys.stdin:
     elif method == "session/prompt":
         text = "".join(p.get("text", "") for p in params.get("prompt", []))
         last_prompt[0] = params.get("prompt", [])
+        last_key[0] = params.get("idempotencyKey")
         threading.Thread(target=prompt, args=(rid, params["sessionId"], text), daemon=True).start()
     elif method == "terminal/cancel":
         stopped.add(params.get("terminalId"))

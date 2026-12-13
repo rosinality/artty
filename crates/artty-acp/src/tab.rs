@@ -719,6 +719,8 @@ impl Tab<'_> {
             E::Subagent { .. } | E::Child { .. } | E::State { .. } | E::SessionMessage { .. } => {},
             // (The view's: ⇧⌘V.)
             E::Options(_)
+            | E::Account(_)
+            | E::Quota(_)
             | E::PlanRemoved { .. }
             | E::Commands(_)
             | E::Thought { .. }
@@ -925,6 +927,7 @@ impl Tab<'_> {
             // Signed in (in a terminal): the adapter started again, as ACP
             // asks (the one running may not see the new sign-in), and the
             // conversation opened. (Only while it asks to be signed in to.)
+            I::SignOut => self.conversation.sign_out(),
             I::Restart => {
                 if self.told.said.contains("sign-in") {
                     self.stop_adapter();
@@ -946,7 +949,7 @@ impl Tab<'_> {
             I::Cancel { item: Some(item) } if item.contains('/') => {
                 let (session, item) = item.split_once('/').unwrap_or_default();
                 let target =
-                    self.told.children.get(session).and_then(|told| told.cancel_target(item));
+                    self.told.child_told(session).and_then(|told| told.cancel_target(item));
                 match target {
                     Some((true, tool)) => self.conversation.cancel_tool(Some(session), &tool),
                     Some((false, terminal)) => {
@@ -1199,6 +1202,8 @@ pub struct ToolTold {
     input: Option<String>,
     content: Vec<artty_core::conversation::ToolContent>,
     cancel: bool,
+    #[serde(default)]
+    locations: Vec<String>,
 }
 
 /// A subagent, as told (what an update leaves out stays as it was).
@@ -1243,6 +1248,9 @@ pub struct Told {
     /// The permission requests waiting: request, item id, title.
     #[serde(default)]
     permissions: Vec<(Value, String, String)>,
+    /// Theirs, by item id: the subagent asking, the command it's for.
+    #[serde(default)]
+    permission_details: HashMap<String, (Option<String>, Option<String>)>,
     /// The questions waiting: request, item id, and the item.
     #[serde(default)]
     questions: Vec<(Value, String, Item)>,
@@ -1271,6 +1279,28 @@ impl Told {
     fn item(&mut self, id: String, item: Item) -> Change {
         self.last = Some(id.clone());
         Change::Item { id, item }
+    }
+
+    /// A subagent's title, as told (its session's id, if it's not).
+    fn subagent_title(&self, session: &str) -> String {
+        self.subagent_told(session)
+            .map(|told| told.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "a subagent".to_owned())
+    }
+
+    /// A subagent as told, this conversation's or one of its subagents'.
+    fn subagent_told(&self, session: &str) -> Option<&SubagentTold> {
+        self.subagents
+            .get(session)
+            .or_else(|| self.children.values().find_map(|child| child.subagent_told(session)))
+    }
+
+    /// A subagent's own conversation as told, however deep.
+    fn child_told(&self, session: &str) -> Option<&Told> {
+        self.children
+            .get(session)
+            .or_else(|| self.children.values().find_map(|child| child.child_told(session)))
     }
 
     fn notice(&mut self, text: String) -> Change {
@@ -1351,7 +1381,7 @@ impl Told {
                 }
             },
             E::Doing(_) | E::ToolDone { .. } => Vec::new(),
-            E::Tool { id, title, kind, status, input, content, cancel } => {
+            E::Tool { id, title, kind, status, input, content, cancel, locations } => {
                 use artty_core::conversation::ToolContent;
                 let told = self.tools.entry(id.clone()).or_insert(ToolTold {
                     title: String::new(),
@@ -1360,7 +1390,11 @@ impl Told {
                     input: None,
                     content: Vec::new(),
                     cancel: false,
+                    locations: Vec::new(),
                 });
+                if let Some(locations) = locations {
+                    told.locations = locations.clone();
+                }
                 if !title.is_empty() {
                     told.title = title.clone();
                 }
@@ -1519,6 +1553,7 @@ impl Told {
                     child: Some(session.clone()),
                     input: told.description.clone(),
                     cancel: told.cancel && told.status == ToolStatus::Running,
+                    locations: Vec::new(),
                 };
                 let item_id = format!("s:{session}");
                 // (Not `item` but for its first: it's the same row, kept in
@@ -1560,7 +1595,8 @@ impl Told {
                 self.said.insert(item_id.clone());
                 vec![self.item(item_id, Item::User { text: text.clone(), from })]
             },
-            E::Permission { id, title, options, .. } => {
+            E::Permission { id, title, options, session, command, .. } => {
+                let from = session.as_ref().map(|s| self.subagent_title(s));
                 let item_id = format!("p:{id}");
                 let request = id.as_u64().unwrap_or(0);
                 self.permissions.push((id.clone(), item_id.clone(), title.clone()));
@@ -1572,8 +1608,15 @@ impl Told {
                         kind: kind.clone(),
                     })
                     .collect();
-                let item =
-                    Item::Permission { request, title: title.clone(), options, decided: None };
+                self.permission_details.insert(item_id.clone(), (from.clone(), command.clone()));
+                let item = Item::Permission {
+                    request,
+                    title: title.clone(),
+                    options,
+                    decided: None,
+                    from,
+                    command: command.clone(),
+                };
                 vec![self.item(item_id, item), Change::State(Shown::NeedsYou)]
             },
             E::PermissionAnswered { id, kind, working, .. } => {
@@ -1592,7 +1635,8 @@ impl Told {
                 changes.push(Change::State(Shown::Idle { stop: Some(how.clone()) }));
                 changes
             },
-            E::Question { id, message, fields, url } => {
+            E::Question { id, message, fields, url, session } => {
+                let from = session.as_ref().map(|s| self.subagent_title(s));
                 let item_id = format!("q:{id}");
                 let item = Item::Question {
                     request: id.as_u64().unwrap_or(0),
@@ -1600,6 +1644,7 @@ impl Told {
                     fields: fields.clone(),
                     url: url.clone(),
                     answered: None,
+                    from,
                 };
                 self.questions.push((id.clone(), item_id.clone(), item.clone()));
                 vec![self.item(item_id, item), Change::State(Shown::NeedsYou)]
@@ -1651,6 +1696,8 @@ impl Told {
                 Item::Compaction { status: status.clone(), summary: summary.clone() },
             )],
             E::Usage(usage) => vec![Change::Usage(usage.clone())],
+            E::Account(account) => vec![Change::Account(account.clone())],
+            E::Quota(quota) => vec![Change::Quota(quota.clone())],
             E::Background(background) => vec![Change::Background(background.clone())],
             E::Commands(commands) => vec![Change::Commands(commands.clone())],
             E::Replay(event) => self.changes(event),
@@ -1693,6 +1740,7 @@ impl Told {
             child: None,
             input: told.input,
             cancel: running && (told.cancel || terminal_cancel),
+            locations: told.locations,
         };
         self.item(format!("t:{id}"), tool)
     }
@@ -1719,11 +1767,14 @@ impl Told {
         self.permissions = waiting;
         done.into_iter()
             .map(|(request, id, title)| {
+                let (from, command) = self.permission_details.remove(&id).unwrap_or_default();
                 let item = Item::Permission {
                     request: request.as_u64().unwrap_or(0),
                     title,
                     options: Vec::new(),
                     decided: Some(decided.to_owned()),
+                    from,
+                    command,
                 };
                 // (Not `item`: it changes one told before, not the last.)
                 Change::Item { id, item }
@@ -1764,6 +1815,7 @@ mod tests {
             input: Some("a.rs".into()),
             content: None,
             cancel: None,
+            locations: None,
         });
         let changes = told.changes(&Event::Tool {
             id: "t1".into(),
@@ -1773,6 +1825,7 @@ mod tests {
             input: None,
             content: None,
             cancel: None,
+            locations: None,
         });
         let tool = Item::Tool {
             title: "Read a.rs".into(),
@@ -1782,6 +1835,7 @@ mod tests {
             child: None,
             input: Some("a.rs".into()),
             cancel: false,
+            locations: Vec::new(),
         };
         assert_eq!(changes, [Change::Item { id: "t:t1".into(), item: tool }]);
     }
@@ -1801,6 +1855,7 @@ mod tests {
             input: Some("make".into()),
             content: Some(vec![crate::Piece::Terminal("term".into())]),
             cancel: None,
+            locations: None,
         });
         let Change::Item { item: Item::Tool { content, cancel: false, .. }, .. } = &changes[0]
         else {
@@ -1844,6 +1899,7 @@ mod tests {
             input: None,
             content: None,
             cancel: None,
+            locations: None,
         });
         let Change::Item { item: Item::Tool { content, .. }, .. } = &changes[0] else { panic!() };
         assert_eq!(

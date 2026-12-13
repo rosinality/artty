@@ -138,6 +138,8 @@ pub enum Event {
         content: Option<Vec<Piece>>,
         /// Whether it can be stopped alone, if this said.
         cancel: Option<bool>,
+        /// The files it touched (`path` or `path:line`), if this said.
+        locations: Option<Vec<String>>,
     },
     /// A piece added to a tool call's content.
     ToolChunk {
@@ -211,6 +213,10 @@ pub enum Event {
         tool_input: Value,
         /// Its options: id, name, kind (`allow_once`, `reject_once`, …).
         options: Vec<(String, String, String)>,
+        /// A subagent's request: its session.
+        session: Option<String>,
+        /// The command it's for (a `command` subject).
+        command: Option<String>,
     },
     /// A permission request answered: an option of `kind` (`allow_once`,
     /// ...) or cancelled (`None`: by the user, or withdrawn by the agent);
@@ -237,6 +243,8 @@ pub enum Event {
         message: String,
         fields: Vec<artty_core::conversation::Field>,
         url: Option<String>,
+        /// A subagent's question: its session.
+        session: Option<String>,
     },
     /// A question answered (`accept`, `decline`, `cancel`: by the user, or
     /// withdrawn by the agent), or its page's work done (`completed`), and
@@ -276,6 +284,11 @@ pub enum Event {
     PlanRemoved {
         id: String,
     },
+    /// The account it's signed in to (its label), as it says; None: signed
+    /// out, or not said.
+    Account(Option<String>),
+    /// Its quota meters, all of them, as it says.
+    Quota(Vec<artty_core::conversation::QuotaMeter>),
     /// It can't open the conversation until it's signed in to: how.
     SignIn {
         message: String,
@@ -318,6 +331,10 @@ enum Asked {
     Title,
     /// Signed in (by the agent): the session opened again.
     Login,
+    /// The account's sign-in status: its account.
+    AuthStatus,
+    /// Its quota.
+    Quota,
     Other,
 }
 
@@ -396,6 +413,21 @@ pub struct Conversation {
     /// It takes images in messages.
     #[serde(default)]
     can_image: bool,
+    /// It says which account it's signed in to (`auth.status`), and its
+    /// quota (`quota`).
+    #[serde(default)]
+    can_auth_status: bool,
+    #[serde(default)]
+    can_quota: bool,
+    /// Subagents' own subagents: by session, the subagent it's of.
+    #[serde(default)]
+    parents: HashMap<String, String>,
+    /// Prompts sent, for their keys (`idempotencyKey`).
+    #[serde(default)]
+    prompts_sent: u64,
+    /// Subagents' usage, by session.
+    #[serde(default)]
+    child_usage: HashMap<String, artty_core::conversation::Usage>,
     /// The ways to sign in it offers, as it says them.
     #[serde(default)]
     auth_methods: Vec<Value>,
@@ -444,6 +476,11 @@ impl Conversation {
             background: None,
             can_title: false,
             can_image: false,
+            can_auth_status: false,
+            can_quota: false,
+            parents: HashMap::new(),
+            prompts_sent: 0,
+            child_usage: HashMap::new(),
             auth_methods: Vec::new(),
             title: None,
             working_on_load: false,
@@ -504,6 +541,7 @@ impl Conversation {
                 message: q.message.clone(),
                 fields: q.fields.clone(),
                 url: q.url.clone(),
+                session: None,
             })
             .collect()
     }
@@ -547,6 +585,8 @@ impl Conversation {
                 tool_name: p.tool_name.clone(),
                 tool_input: p.tool_input.clone(),
                 options: choices(&p.options),
+                session: None,
+                command: None,
             })
             .collect()
     }
@@ -764,8 +804,68 @@ impl Conversation {
                     });
                 }
             },
-            // (Others, as the account's sign-in status: not shown, not kept.)
+            // The account's sign-in status, its quota: as they change.
+            (Some(method), None) if method == "auth/status_update" => {
+                self.auth_status(&message["params"]);
+            },
+            (Some(method), None) if method == "quota/status_update" => {
+                self.quota(&message["params"]);
+            },
+            // (Others, as the adapter's own `_auth/…`: not shown, not kept.)
             _ => {},
+        }
+    }
+
+    /// The account it says it's signed in to (the active one's label; none
+    /// for one signed out). Only its label: it goes to every app.
+    fn auth_status(&mut self, status: &Value) {
+        let signed_in = status.get("state").and_then(Value::as_str) == Some("authenticated");
+        let accounts = status.get("accounts").and_then(Value::as_array);
+        let label = accounts.and_then(|accounts| {
+            let active = accounts
+                .iter()
+                .find(|a| a.get("active").and_then(Value::as_bool) == Some(true))
+                .or(accounts.first())?;
+            active.get("label").and_then(Value::as_str).map(str::to_owned)
+        });
+        let account = if signed_in { label.or(Some("signed in".into())) } else { None };
+        self.events.push(Event::Account(account));
+    }
+
+    /// Its quota meters, every pool's (a pool's label before a meter's, if
+    /// it's not the only pool).
+    fn quota(&mut self, said: &Value) {
+        use artty_core::conversation::QuotaMeter;
+        let pools = said.get("pools").and_then(Value::as_array).cloned().unwrap_or_default();
+        let several = pools.len() > 1;
+        let mut meters = Vec::new();
+        for pool in &pools {
+            let pool_label = pool.get("label").and_then(Value::as_str).unwrap_or_default();
+            for meter in pool.get("meters").and_then(Value::as_array).into_iter().flatten() {
+                let text = |key: &str| meter.get(key).and_then(Value::as_str).map(str::to_owned);
+                let own = text("label").or_else(|| text("window").map(|w| window_words(&w)));
+                let label = match (several && !pool_label.is_empty(), own) {
+                    (true, Some(own)) => format!("{pool_label} {own}"),
+                    (true, None) => pool_label.to_owned(),
+                    (false, Some(own)) => own,
+                    (false, None) => "quota".into(),
+                };
+                meters.push(QuotaMeter {
+                    label,
+                    used_percent: meter.get("usedPercent").and_then(Value::as_f64),
+                    status: text("status"),
+                    resets_at: text("resetsAt"),
+                });
+            }
+        }
+        self.events.push(Event::Quota(meters));
+    }
+
+    /// Sign out of the agent's account, if it says how (`auth/logout`).
+    pub fn sign_out(&mut self) {
+        if self.version >= 2 && !self.auth_methods.is_empty() {
+            self.request("auth/logout", json!({}), Asked::Other);
+            self.events.push(Event::Account(None));
         }
     }
 
@@ -801,6 +901,13 @@ impl Conversation {
             // Not signed in to: the ways it offers, and the session opened
             // again once it is.
             let auth = error.get("code").and_then(Value::as_i64) == Some(-32000);
+            if auth && asked == Asked::Prompt && !self.auth_methods.is_empty() {
+                // (A message refused: its turn never started.)
+                self.interrupted("failed");
+                let methods = self.auth_methods.iter().filter_map(sign_in_method).collect();
+                self.events.push(Event::SignIn { message: text.to_owned(), methods });
+                return;
+            }
             if auth
                 && matches!(asked, Asked::NewSession | Asked::LoadSession | Asked::Login)
                 && !self.auth_methods.is_empty()
@@ -820,7 +927,12 @@ impl Conversation {
                 },
                 // (v2: it never went in, and its turn never started.)
                 Asked::Prompt => self.interrupted("failed"),
-                Asked::Config | Asked::Title | Asked::Login | Asked::Other => {},
+                Asked::Config
+                | Asked::Title
+                | Asked::Login
+                | Asked::AuthStatus
+                | Asked::Quota
+                | Asked::Other => {},
             }
             return;
         }
@@ -848,6 +960,14 @@ impl Conversation {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                self.can_auth_status = self.version >= 2 && on("/auth/status");
+                self.can_quota = self.version >= 2 && on("/quota");
+                if self.can_auth_status {
+                    self.request("auth/status", json!({}), Asked::AuthStatus);
+                }
+                if self.can_quota {
+                    self.request("quota/status", json!({}), Asked::Quota);
+                }
                 self.open_session();
             },
             Asked::NewSession | Asked::LoadSession => {
@@ -899,6 +1019,8 @@ impl Conversation {
                 }
             },
             Asked::Login => self.open_session(),
+            Asked::AuthStatus => self.auth_status(result),
+            Asked::Quota => self.quota(result),
             Asked::Other => {},
         }
     }
@@ -917,7 +1039,22 @@ impl Conversation {
                             .unwrap_or("failed");
                         let what = "Turn".to_owned();
                         self.events.push(Event::Error { what, text: text.to_owned() });
-                        self.interrupted("failed")
+                        self.interrupted("failed");
+                        // Signed out as it worked: the ways to sign in.
+                        let code = update.pointer("/error/code").and_then(Value::as_i64);
+                        if code == Some(-32000) && !self.auth_methods.is_empty() {
+                            let methods =
+                                self.auth_methods.iter().filter_map(sign_in_method).collect();
+                            let message = text.to_owned();
+                            self.events.push(Event::SignIn { message, methods });
+                        }
+                    },
+                    // (Ended for a reason of its own, as a limit: the turn
+                    // ended, and why.)
+                    Some(stop @ ("max_tokens" | "max_turn_requests" | "refusal")) => {
+                        let stop = stop.to_owned();
+                        self.turn_ended();
+                        self.events.push(Event::State { state: "idle".into(), stop: Some(stop) });
                     },
                     _ => self.turn_ended(),
                 }
@@ -984,11 +1121,19 @@ impl Conversation {
     /// A compaction's update (its status, its summary whole) or a part of
     /// its summary: told as it is now.
     fn compaction(&mut self, kind: &str, update: &Value) {
+        self.compaction_of(None, kind, update);
+    }
+
+    /// A compaction's, this conversation's or a subagent's (`session`): kept
+    /// by both.
+    fn compaction_of(&mut self, session: Option<&str>, kind: &str, update: &Value) {
         let Some(id) = update.get("compactionId").and_then(Value::as_str) else { return };
-        let entry = self
-            .compactions
-            .entry(id.to_owned())
-            .or_insert_with(|| ("in_progress".into(), String::new()));
+        let key = match session {
+            Some(session) => format!("{session}/{id}"),
+            None => id.to_owned(),
+        };
+        let entry =
+            self.compactions.entry(key).or_insert_with(|| ("in_progress".into(), String::new()));
         if kind == "compaction_summary_chunk" {
             entry.1.push_str(
                 update.pointer("/content/text").and_then(Value::as_str).unwrap_or_default(),
@@ -1012,30 +1157,16 @@ impl Conversation {
     /// What it uses: each of its fields a patch (left out: as it was; null:
     /// cleared).
     fn usage(&mut self, update: &Value) {
-        let usage = &mut self.usage;
-        match update.get("used") {
-            Some(Value::Null) => usage.used = None,
-            Some(used) => usage.used = used.as_u64().or(usage.used),
-            None => {},
-        }
-        match update.get("size") {
-            Some(Value::Null) => usage.size = None,
-            Some(size) => usage.size = size.as_u64().or(usage.size),
-            None => {},
-        }
-        match update.get("cost") {
-            Some(Value::Null) => usage.cost = None,
-            Some(cost) => {
-                if let (Some(amount), Some(unit)) = (
-                    cost.get("amount").and_then(Value::as_f64),
-                    cost.get("currency").and_then(Value::as_str),
-                ) {
-                    usage.cost = Some((amount, unit.to_owned()));
-                }
-            },
-            None => {},
-        }
+        patch_usage(&mut self.usage, update);
         self.events.push(Event::Usage(self.usage.clone()));
+    }
+
+    /// A subagent's usage: kept apart from this one's.
+    fn child_usage(&mut self, session: &str, update: &Value) {
+        let usage = self.child_usage.entry(session.to_owned()).or_default();
+        patch_usage(usage, update);
+        let usage = usage.clone();
+        self.events.push(Event::Usage(usage));
     }
 
     /// A state update's `background` list, told when it changes (left out:
@@ -1111,7 +1242,12 @@ impl Conversation {
             url: url.clone(),
             elicitation,
         });
-        self.events.push(Event::Question { id, message, fields, url });
+        let session = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| self.children.contains_key(*s))
+            .map(str::to_owned);
+        self.events.push(Event::Question { id, message, fields, url, session });
     }
 
     fn set_option(&mut self, session: &str, config: &str, value: &str) {
@@ -1192,7 +1328,22 @@ impl Conversation {
             tool_name: tool_name.clone(),
             tool_input: tool_input.clone(),
         });
-        self.events.push(Event::Permission { id, title, tool_name, tool_input, options: choices });
+        let session = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| self.children.contains_key(*s))
+            .map(str::to_owned);
+        let command_line =
+            params.pointer("/subject/command").and_then(Value::as_str).map(str::to_owned);
+        self.events.push(Event::Permission {
+            id,
+            title,
+            tool_name,
+            tool_input,
+            options: choices,
+            session,
+            command: command_line,
+        });
     }
 
     /// Answer the adapter's permission request: an option of `kind`
@@ -1344,6 +1495,7 @@ impl Conversation {
             cancel: update
                 .get("capabilities")
                 .map(|c| c.get("cancel").is_some_and(|c| !c.is_null())),
+            locations: locations_of(update),
         });
         // What it's doing now (a tool's generic title, as "Terminal", comes
         // first: its own, with its input, next).
@@ -1507,6 +1659,7 @@ impl Conversation {
                     cancel: update
                         .get("capabilities")
                         .map(|c| c.get("cancel").is_some_and(|c| !c.is_null())),
+                    locations: locations_of(update),
                 });
             },
             "tool_call_content_chunk" => {
@@ -1525,7 +1678,26 @@ impl Conversation {
                 self.events.push(Event::TerminalChunk { id, text: chunk });
             },
             "plan" | "plan_update" => self.plan(update),
-            "subagent_update" => self.subagent(update),
+            "subagent_update" => {
+                // A subagent's own: its parent's, as it's told.
+                if let Some(theirs) = update.get("sessionId").and_then(Value::as_str) {
+                    self.parents.insert(theirs.to_owned(), session.to_owned());
+                }
+                self.subagent(update)
+            },
+            "notice" => {
+                if let Some(title) = text("title") {
+                    self.events.push(Event::Notice {
+                        severity: text("severity").unwrap_or_else(|| "info".into()),
+                        title,
+                        description: text("description"),
+                    });
+                }
+            },
+            "compaction_update" | "compaction_summary_chunk" => {
+                self.compaction_of(Some(session), kind, update)
+            },
+            "usage_update" => self.child_usage(session, update),
             "agent_thought" | "agent_thought_chunk" => self.thought(kind, update),
             "session_info_update" => {
                 if let Some(title) = text("title") {
@@ -1563,9 +1735,14 @@ impl Conversation {
         }
         let events: Vec<Event> = self.events.drain(from..).collect();
         for event in events {
-            // (A subagent's own subagent: its parent's child, as it's known.)
-            let session = session.to_owned();
-            self.events.push(Event::Child { session, event: Box::new(event) });
+            // (A subagent's own subagent's: within its parent's, and so on.)
+            let mut event = Event::Child { session: session.to_owned(), event: Box::new(event) };
+            let mut at = session.to_owned();
+            while let Some(parent) = self.parents.get(&at).cloned() {
+                event = Event::Child { session: parent.clone(), event: Box::new(event) };
+                at = parent;
+            }
+            self.events.push(event);
         }
     }
 
@@ -1622,6 +1799,7 @@ impl Conversation {
                     content: update.get("content").and_then(Value::as_array).map(|c| pieces(c)),
                     // (Replayed: nothing of it runs now.)
                     cancel: Some(false),
+                    locations: locations_of(update),
                 }
             },
             "plan" | "plan_update" => {
@@ -1682,11 +1860,14 @@ impl Conversation {
         }
         prompt.extend(files.iter().map(|file| attachment(file, self.can_image)));
         let prompt = Value::Array(prompt);
-        self.request(
-            "session/prompt",
-            json!({ "sessionId": session, "prompt": prompt }),
-            Asked::Prompt,
-        );
+        // v2: a key of its own (the same were it sent again: no path here
+        // sends one again yet).
+        self.prompts_sent += 1;
+        let mut params = json!({ "sessionId": session, "prompt": prompt });
+        if self.version >= 2 {
+            params["idempotencyKey"] = json!(prompt_key(&session, self.prompts_sent));
+        }
+        self.request("session/prompt", params, Asked::Prompt);
     }
 
     fn own_turn(&mut self) {
@@ -2064,6 +2245,82 @@ fn attachment(path: &str, images: bool) -> Value {
     json!({ "type": "resource_link", "uri": format!("file://{path}"), "name": name })
 }
 
+/// What a usage update says, patched in (each field: left out, as it was;
+/// null, cleared).
+fn patch_usage(usage: &mut artty_core::conversation::Usage, update: &Value) {
+    match update.get("used") {
+        Some(Value::Null) => usage.used = None,
+        Some(used) => usage.used = used.as_u64().or(usage.used),
+        None => {},
+    }
+    match update.get("size") {
+        Some(Value::Null) => usage.size = None,
+        Some(size) => usage.size = size.as_u64().or(usage.size),
+        None => {},
+    }
+    match update.get("cost") {
+        Some(Value::Null) => usage.cost = None,
+        Some(cost) => {
+            if let (Some(amount), Some(unit)) = (
+                cost.get("amount").and_then(Value::as_f64),
+                cost.get("currency").and_then(Value::as_str),
+            ) {
+                usage.cost = Some((amount, unit.to_owned()));
+            }
+        },
+        None => {},
+    }
+}
+
+/// A prompt's key (`idempotencyKey`): its session's, this process's and its
+/// number, so a key isn't used twice in the session.
+fn prompt_key(session: &str, n: u64) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    session.hash(&mut hash);
+    std::process::id().hash(&mut hash);
+    std::time::SystemTime::now().hash(&mut hash);
+    format!("artty-{:016x}-{n}", hash.finish())
+}
+
+/// An ISO 8601 duration (`PT5H`, `P7D`) as words (`5-hour`, `7-day`).
+fn window_words(window: &str) -> String {
+    let time = window.starts_with("PT");
+    let rest = window.strip_prefix("PT").or_else(|| window.strip_prefix('P')).unwrap_or("");
+    if rest.len() < 2 {
+        return window.to_owned();
+    }
+    let (number, unit) = rest.split_at(rest.len() - 1);
+    let unit = match (time, unit) {
+        (true, "H") => "hour",
+        (true, "M") => "minute",
+        (false, "D") => "day",
+        (false, "W") => "week",
+        (false, "M") => "month",
+        _ => return window.to_owned(),
+    };
+    format!("{number}-{unit}")
+}
+
+/// A tool call's files (`locations`: `path`, `path:line`), if it says.
+fn locations_of(update: &Value) -> Option<Vec<String>> {
+    let locations = update.get("locations")?;
+    Some(
+        locations
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| {
+                let path = l.get("path").and_then(Value::as_str)?;
+                Some(match l.get("line").and_then(Value::as_u64) {
+                    Some(line) => format!("{path}:{line}"),
+                    None => path.to_owned(),
+                })
+            })
+            .collect(),
+    )
+}
+
 /// A way to sign in's id (v2: `methodId`; v1: `id`).
 fn auth_id(method: &Value) -> Option<&str> {
     method.get("methodId").or_else(|| method.get("id")).and_then(Value::as_str)
@@ -2336,6 +2593,8 @@ mod tests {
                 tool_name: "Edit".into(),
                 tool_input: json!({ "file_path": "notes.txt" }),
                 options: Vec::new(),
+                session: None,
+                command: None,
             }]
         );
     }
@@ -2440,6 +2699,7 @@ mod tests {
                 input: None,
                 content: None,
                 cancel: None,
+                locations: None,
             }]
         );
     }
@@ -2654,6 +2914,8 @@ mod tests {
                 tool_name: "Edit".into(),
                 tool_input: json!({ "file_path": "notes.txt" }),
                 options: vec![("yes".into(), "Yes".into(), "allow_once".into())],
+                session: None,
+                command: None,
             }
         );
         assert_eq!(c.permissions_waiting().len(), 2);
@@ -2901,7 +3163,9 @@ mod tests {
             }),
         ));
         let events = quiet(c.events());
-        let Event::Question { id, message, fields, url } = &events[0] else { panic!("{events:?}") };
+        let Event::Question { id, message, fields, url, .. } = &events[0] else {
+            panic!("{events:?}")
+        };
         assert_eq!((id, message.as_str(), url), (&json!(9), "Which color?", &None));
         let kinds: Vec<(&str, bool)> = fields
             .iter()
@@ -3345,6 +3609,56 @@ mod tests {
             Some(
                 "--login X=1 NODE_OPTIONS=-r x (not set: it changes how programs are found or trusted)"
             )
+        );
+    }
+
+    #[test]
+    fn quota_keys_and_grandchildren() {
+        assert_eq!(
+            (window_words("PT5H"), window_words("P7D"), window_words("odd")),
+            ("5-hour".into(), "7-day".into(), "odd".into())
+        );
+        let mut c = ready_v2();
+        // Several pools: each meter under its pool's label.
+        c.quota(&json!({ "pools": [
+            { "label": "Max", "meters": [{ "meterId": "a", "window": "PT5H", "usedPercent": 10 }] },
+            { "label": "Extra", "meters": [{ "meterId": "b", "label": "balance", "status": "exceeded" }] },
+        ]}));
+        let Some(Event::Quota(meters)) = c.events().pop() else { panic!() };
+        assert_eq!(
+            meters.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
+            ["Max 5-hour", "Extra balance"]
+        );
+        // v2: each message keyed; v1: not.
+        c.prompt("hi".into());
+        let out = sent(&mut c);
+        assert!(
+            out[0].1["params"]["idempotencyKey"].as_str().is_some_and(|k| k.starts_with("artty-"))
+        );
+        let mut v1 = ready();
+        v1.prompt("hi".into());
+        assert!(sent(&mut v1)[0].1["params"].get("idempotencyKey").is_none());
+        // A subagent's own subagent: its events within its parent's.
+        let mut c = ready_v2();
+        c.receive(&update(
+            json!({ "sessionUpdate": "subagent_update", "sessionId": "c1", "title": "C" }),
+        ));
+        let on = |session: &str, update: Value| {
+            json!({
+                "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": session, "update": update },
+            })
+        };
+        c.receive(&on(
+            "c1",
+            json!({ "sessionUpdate": "subagent_update", "sessionId": "g1", "title": "G" }),
+        ));
+        c.events();
+        c.receive(&on("g1", json!({ "sessionUpdate": "agent_message", "messageId": "m", "content": [{ "type": "text", "text": "deep" }] })));
+        let events = c.events();
+        assert!(
+            matches!(&events[..], [Event::Child { session, event }]
+            if session == "c1" && matches!(&**event, Event::Child { session, .. } if session == "g1")),
+            "{events:?}"
         );
     }
 }

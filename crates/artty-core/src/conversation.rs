@@ -71,6 +71,10 @@ pub enum Change {
     Usage(Usage),
     /// Its work apart from the turn, all of it (None: not said).
     Background(Option<Vec<Background>>),
+    /// The account the agent's signed in to (its label; None: none).
+    Account(Option<String>),
+    /// The agent's quota meters, all of them.
+    Quota(Vec<QuotaMeter>),
     /// It replayed the conversation so far; what follows is live.
     Replayed,
     /// The conversation went to the agent's terminal UI (^T), or came back.
@@ -120,6 +124,9 @@ pub enum Item {
         /// It (or its terminal) can be stopped alone (`Input::Cancel` with
         /// its id).
         cancel: bool,
+        /// The files it touched (`path`, or `path:line`), as the agent says.
+        #[serde(default)]
+        locations: Vec<String>,
     },
     Plan {
         entries: Vec<PlanEntry>,
@@ -130,6 +137,12 @@ pub enum Item {
         title: String,
         options: Vec<Choice>,
         decided: Option<String>,
+        /// A subagent's request: its title.
+        #[serde(default)]
+        from: Option<String>,
+        /// The command it's for, if it says (a `command` subject).
+        #[serde(default)]
+        command: Option<String>,
     },
     /// A question of the agent's (an ACP elicitation: Claude Code's
     /// AskUserQuestion, an MCP server's form): a form to fill in, or a page to
@@ -141,6 +154,9 @@ pub enum Item {
         fields: Vec<Field>,
         url: Option<String>,
         answered: Option<(String, String)>,
+        /// A subagent's question: its title.
+        #[serde(default)]
+        from: Option<String>,
     },
     /// Something the adapter said about the session (compacted, resumed, …),
     /// or the agent's notice (`severity`: `info`, `warning`, `error`, or
@@ -176,6 +192,17 @@ pub struct SignInMethod {
     /// environment), shown before it is.
     #[serde(default)]
     pub runs: Option<String>,
+}
+
+/// One of the agent's quota meters (a 5-hour window, a weekly one, a
+/// balance), as last said: how much of it's used, how close to its limit
+/// (`status`), when it resets (RFC 3339).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaMeter {
+    pub label: String,
+    pub used_percent: Option<f64>,
+    pub status: Option<String>,
+    pub resets_at: Option<String>,
 }
 
 /// What the conversation uses, as the agent last said: tokens in its
@@ -329,6 +356,9 @@ pub enum Input {
     },
     /// Try again to open the conversation (after signing in).
     Restart,
+    /// Sign out of the agent's account (every conversation of that agent's
+    /// on its machine is signed out with it).
+    SignOut,
     /// Stop the turn (or one item of it).
     Cancel {
         item: Option<String>,
@@ -383,6 +413,11 @@ pub struct Shown {
     /// Its work apart from the turn, if the agent says.
     #[serde(default)]
     pub background: Option<Vec<Background>>,
+    /// The account the agent's signed in to: its label only.
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub quota: Vec<QuotaMeter>,
 }
 
 impl Shown {
@@ -466,6 +501,8 @@ impl Shown {
             Change::Commands(commands) => self.commands = commands.clone(),
             Change::Usage(usage) => self.usage = usage.clone(),
             Change::Background(background) => self.background = background.clone(),
+            Change::Account(account) => self.account = account.clone(),
+            Change::Quota(quota) => self.quota = quota.clone(),
             Change::Replayed | Change::HandedOff(_) | Change::Ended => {},
         }
     }
@@ -492,6 +529,12 @@ impl Shown {
         }
         if self.background.is_some() {
             changes.push(Change::Background(self.background.clone()));
+        }
+        if self.account.is_some() {
+            changes.push(Change::Account(self.account.clone()));
+        }
+        if !self.quota.is_empty() {
+            changes.push(Change::Quota(self.quota.clone()));
         }
         for (session, child) in &self.children {
             changes.extend(child.replay().into_iter().map(|change| Change::Child {

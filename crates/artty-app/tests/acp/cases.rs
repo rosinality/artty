@@ -1150,3 +1150,79 @@ fn signed_in_from_apps() {
     app.client.conversation_input(id, Input::Restart).unwrap();
     app.until(&pane, signed_in);
 }
+
+#[test]
+fn its_account_quota_and_keys_for_apps() {
+    use artty_core::conversation::{Input, Item, State};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    // Its account (its label only) and quota.
+    app.until(&pane, |shown| {
+        shown.account.as_deref() == Some("Fake Pro")
+            && shown.quota.iter().map(|m| (m.label.as_str(), m.used_percent)).collect::<Vec<_>>()
+                == [("5-hour", Some(42.)), ("7-day", Some(85.))]
+    });
+    // Each message keyed.
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "key?"]);
+    assert_eq!(stdout(&out), "key: yes", "{}", stderr(&out));
+    // Stopped at its length limit: said so.
+    app.client.conversation_input(id, Input::Send { text: "maxed".into(), files: Vec::new() }).unwrap();
+    app.until(&pane, |shown| shown.state == Some(State::Idle { stop: Some("max_tokens".into()) }));
+    // A message refused for want of signing in: the ways to.
+    app.client.conversation_input(id, Input::Send { text: "signedout".into(), files: Vec::new() }).unwrap();
+    app.until(&pane, |shown| shown.items.iter().any(|(_, i)| matches!(i, Item::SignIn { .. })));
+    // Signed out: no account.
+    app.client.conversation_input(id, Input::SignOut).unwrap();
+    app.until(&pane, |shown| shown.account.is_none());
+}
+
+#[test]
+fn subagents_deeper_for_apps() {
+    use artty_core::conversation::{Input, Item};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "deep"]);
+    assert_eq!(stdout(&out), "went deep", "{}", stderr(&out));
+    app.until(&pane, |shown| {
+        let Some((_, child)) = shown.children.iter().find(|(s, _)| s.starts_with("child-")) else {
+            return false;
+        };
+        // Its own notice, compaction and usage; its own subagent, in it.
+        let notice = child.items.iter().any(|(_, i)| matches!(i, Item::Notice { text, .. } if text == "Child notice"));
+        let compaction = child.items.iter().any(|(_, i)| matches!(i, Item::Compaction { summary, .. } if summary == "child kept"));
+        let grand = child.children.iter().any(|(s, g)| s.starts_with("grand-")
+            && g.items.iter().any(|(_, i)| matches!(i, Item::Agent { text } if text == "the grandchild's words")));
+        notice && compaction && child.usage.used == Some(7000) && grand
+            && !shown.children.iter().any(|(s, _)| s.starts_with("grand-"))
+            && shown.usage.used.is_none_or(|used| used != 7000)
+    });
+    // A tool call's files.
+    app.until(&pane, |shown| {
+        shown.items.iter().any(|(_, i)| matches!(i, Item::Tool { locations, .. }
+            if locations == &["/src/a.rs:12".to_owned(), "/src/b.rs".to_owned()]))
+    });
+    // A subagent's permission request: said whose, and for what.
+    scratch.ask(&["--tab", &pane, "--no-wait", "childask"]);
+    app.until(&pane, |shown| {
+        shown.items.iter().any(|(_, i)| matches!(i, Item::Permission { from: Some(from), command: Some(c), decided: None, .. }
+            if from == "Helper" && c == "make all"))
+    });
+    let request = app.shown[&id]
+        .items
+        .iter()
+        .find_map(|(_, i)| match i {
+            Item::Permission { request, decided: None, .. } => Some(*request),
+            _ => None,
+        })
+        .unwrap();
+    app.client.conversation_input(id, Input::Decide { request, choice: "allow".into() }).unwrap();
+    app.until(&pane, |shown| says(shown, "child allowed"));
+}

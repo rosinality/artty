@@ -145,7 +145,7 @@ impl WindowView {
                 };
                 self.fold_view(pane, id, "⇲", label, color, summary, cx).into_any_element()
             },
-            Item::Tool { title, kind, status, content, input, cancel, .. } => self
+            Item::Tool { title, kind, status, content, input, cancel, locations, .. } => self
                 .tool_view(
                     pane,
                     id,
@@ -155,10 +155,11 @@ impl WindowView {
                     content,
                     input.as_deref(),
                     *cancel,
+                    locations,
                     cx,
                 )
                 .into_any_element(),
-            Item::Permission { request, title, options, decided } => {
+            Item::Permission { request, title, options, decided, from, command } => {
                 let (said, color) = match decided.as_deref() {
                     None => ("waits for an answer", 0xe0af68ff),
                     Some(kind) if kind.starts_with("allow") => ("allowed", 0x9ece6aff),
@@ -202,15 +203,29 @@ impl WindowView {
                             .flex()
                             .gap(px(8.))
                             .child(div().text_color(ui(0xe0af68ff)).child("?"))
-                            .child(div().flex_1().min_w(px(0.)).child(title.clone()))
+                            .child(div().flex_1().min_w(px(0.)).child(match from {
+                                Some(from) => format!("{from} asks: {title}"),
+                                None => title.clone(),
+                            }))
                             .child(div().text_color(ui(color)).child(said)),
                     )
+                    .children(command.clone().map(|command| {
+                        div()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(5.))
+                            .bg(ui(0x00000033))
+                            .font_family(self.metrics.font.family.clone())
+                            .text_size(px(11.5))
+                            .text_color(ui(0xffffffb0))
+                            .child(format!("$ {command}"))
+                    }))
                     .children(buttons)
                     .into_any_element()
             },
             Item::Plan { entries } => self.plan_view(pane, id, entries).into_any_element(),
-            Item::Question { request, message, fields, url, answered } => self
-                .question_view(
+            Item::Question { request, message, fields, url, answered, from } => {
+                let question = self.question_view(
                     pane,
                     *request,
                     message,
@@ -218,8 +233,21 @@ impl WindowView {
                     url.as_deref(),
                     answered.as_ref(),
                     cx,
-                )
-                .into_any_element(),
+                );
+                // A subagent's: said whose.
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(from.clone().map(|from| {
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(ui(0xffffff70))
+                            .child(format!("↳ {from} asks"))
+                    }))
+                    .child(question)
+                    .into_any_element()
+            },
             Item::Notice { text, severity } => {
                 let (mark, color) = match severity.as_deref() {
                     Some("warning") => ("⚠", 0xe0af68ff),
@@ -496,7 +524,8 @@ impl WindowView {
                 .flex_col()
                 .gap(px(8.))
                 .children(own.items.iter().map(|(item_id, item)| {
-                    self.conversation_item(pane, &format!("{session}/{item_id}"), item, root, cx)
+                    // (Its own subagents: in its conversation.)
+                    self.conversation_item(pane, &format!("{session}/{item_id}"), item, own, cx)
                 }))
                 .children(own.state.as_ref().map(|state| {
                     let (mark, color) = state_mark(Some(state));
@@ -519,6 +548,7 @@ impl WindowView {
         content: &[artty_core::conversation::ToolContent],
         input: Option<&str>,
         cancel: bool,
+        locations: &[String],
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         use artty_core::conversation::ToolContent;
@@ -534,7 +564,9 @@ impl WindowView {
         // (An edit's diff starts open, as Claude Code's own UI shows it.)
         let edit = content.iter().any(|c| matches!(c, ToolContent::Patch { .. }));
         let open = edit != self.conversations.toggled.contains(&key);
-        let opens = !content.is_empty() || input.is_some_and(|i| i.len() > 60 || i.contains('\n'));
+        let opens = !content.is_empty()
+            || !locations.is_empty()
+            || input.is_some_and(|i| i.len() > 60 || i.contains('\n'));
         // The row's words: its title, a path in it from the home folder
         // (`~`); beside it, what it was given, unless the title says it.
         let (label, beside) = row_words(title, input);
@@ -779,6 +811,38 @@ impl WindowView {
                     view = view.child(shown);
                 },
             }
+        }
+        // The files it touched: each opened by a click (a line's, at its
+        // file).
+        if !locations.is_empty() {
+            let mut files = div()
+                .ml(px(20.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .text_size(px(12.))
+                .child(div().text_size(px(11.)).text_color(ui(0xffffff58)).child("Files"));
+            for (n, location) in locations.iter().enumerate() {
+                let path =
+                    location.rsplit_once(':').filter(|(_, line)| line.parse::<u32>().is_ok());
+                let file = path.map_or(location.as_str(), |(file, _)| file).to_owned();
+                files = files.child(
+                    div()
+                        .id(SharedString::from(format!("file-{pane}-{id}-{n}")))
+                        .min_w(px(0.))
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_color(ui(0x8fb4ffff))
+                        .hover(|d| d.underline())
+                        .cursor_pointer()
+                        .child(short_home(location))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_link(pane, format!("file://{file}"), cx);
+                            cx.stop_propagation();
+                        })),
+                );
+            }
+            view = view.child(files);
         }
         view
     }

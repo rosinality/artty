@@ -125,7 +125,12 @@ impl WindowView {
         use artty_core::conversation::OptionKind;
         let usage = usage_text(&shown.usage);
         let background = shown.background.clone().unwrap_or_default();
-        if shown.options.is_empty() && usage.is_none() && background.is_empty() {
+        if shown.options.is_empty()
+            && usage.is_none()
+            && background.is_empty()
+            && shown.account.is_none()
+            && shown.quota.is_empty()
+        {
             return (None, None);
         }
         let mut options: Vec<&artty_core::conversation::ConfigOption> =
@@ -352,18 +357,83 @@ impl WindowView {
                 );
             }
         }
-        if let Some(usage) = usage {
-            row = row.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .justify_end()
-                    .items_center()
-                    .text_size(px(11.5))
-                    .text_color(ui(0xffffff58))
-                    .child(usage),
+        // At the right: its quota, what the conversation uses, its account.
+        let quota = quota_text(&shown.quota);
+        let account_open = open.as_deref() == Some("\u{0}account");
+        let mut right = div()
+            .flex_1()
+            .flex()
+            .justify_end()
+            .items_center()
+            .gap(px(10.))
+            .text_size(px(11.5))
+            .text_color(ui(0xffffff58))
+            .children(quota.into_iter().map(|(text, near)| {
+                div().text_color(ui(if near { 0xe0af68ff } else { 0xffffff58 })).child(text)
+            }))
+            .children(usage);
+        if let Some(account) = shown.account.clone() {
+            right = right.child(
+                chip(format!("account-{pane}"), account_open)
+                    .child(div().text_color(ui(0xffffff70)).child("◉"))
+                    .child(div().text_color(ui(0xffffffb0)).child(account.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let key = "\u{0}account".to_owned();
+                        if this.conversations.menu.get(&pane) == Some(&key) {
+                            this.conversations.menu.remove(&pane);
+                        } else {
+                            this.conversations.menu.insert(pane, key);
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    })),
             );
+            if account_open {
+                // Signing out: every conversation of this agent's on its
+                // machine with it, so said, and a second click.
+                list = Some(
+                    div()
+                        .mx(px(10.))
+                        .mt(px(4.))
+                        .p(px(10.))
+                        .rounded(px(6.))
+                        .bg(ui(0x1e2430f8))
+                        .border_1()
+                        .border_color(ui(0xffffff1a))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .text_size(px(12.5))
+                        .child(div().text_color(ui(0xffffffd0)).child(format!("Signed in as {account}")))
+                        .child(div().text_color(ui(0xffffff60)).child(format!(
+                            "Signing out signs out every {} on its machine, not only this conversation.",
+                            if shown.agent.is_empty() { "agent" } else { &shown.agent }
+                        )))
+                        .child(
+                            div().flex().child(
+                                div()
+                                    .id(SharedString::from(format!("sign-out-{pane}")))
+                                    .px(px(10.))
+                                    .py(px(3.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(ui(0xf7768e99))
+                                    .text_color(ui(0xf7768eff))
+                                    .hover(|d| d.bg(ui(0xffffff10)))
+                                    .cursor_pointer()
+                                    .child("Sign out")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.conversations.menu.remove(&pane);
+                                        crate::app_state::conversation_input(pane, Input::SignOut, cx);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    })),
+                            ),
+                        ),
+                );
+            }
         }
+        row = row.child(right);
         (list, Some(row))
     }
 
@@ -465,6 +535,19 @@ pub(super) fn command_matches(
         return Vec::new();
     };
     commands.iter().filter(|c| c.name.starts_with(typed)).take(8).cloned().collect()
+}
+
+/// The agent's quota meters in short (`5-hour 42%`), each with whether
+/// it's near its limit (`warning`, `exceeded`, or 80% used).
+pub(super) fn quota_text(quota: &[artty_core::conversation::QuotaMeter]) -> Vec<(String, bool)> {
+    quota
+        .iter()
+        .filter_map(|m| {
+            let used = m.used_percent?;
+            let near = used >= 80. || matches!(m.status.as_deref(), Some("warning" | "exceeded"));
+            Some((format!("{} {}%", m.label, used.round() as i64), near))
+        })
+        .collect()
 }
 
 /// What the conversation uses, in short (`53k / 200k context · $0.05`).

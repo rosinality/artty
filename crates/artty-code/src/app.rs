@@ -360,7 +360,7 @@ impl Code {
     fn item_view(&self, pane: u64, id: &str, item: &Item, cx: &mut Context<Self>) -> Div {
         match item {
             Item::Agent { text } => div().min_w(px(0.)).child(self.markdown(pane, id, text)),
-            Item::Permission { request, title, options, decided } => {
+            Item::Permission { request, title, options, decided, .. } => {
                 let mut row = permission_view(title, decided.as_deref());
                 if decided.is_none() {
                     let request = *request;
