@@ -2345,6 +2345,25 @@ pub fn open_inactive() -> bool {
     std::env::var_os("ARTTY_OPEN_INACTIVE").is_some_and(|v| v == "1")
 }
 
+/// Images pasted into conversations (kept as files to be sent) a day or
+/// more ago: gone, off the main thread.
+pub fn sweep_pasted_images() {
+    std::thread::spawn(|| {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        for entry in entries.flatten() {
+            let pasted = entry.file_name().to_string_lossy().starts_with("artty-pasted-");
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > day));
+            if pasted && old {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

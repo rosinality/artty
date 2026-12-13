@@ -35,6 +35,7 @@ mod words;
 
 use composer::command_matches;
 use question::Form;
+use words::next_mode;
 
 /// Agents' messages parsed as markdown, by pane and item: the length they
 /// were parsed at, and what they made.
@@ -222,6 +223,16 @@ impl WindowView {
                         *draft = Default::default();
                     }
                 }
+            },
+            // ⇧Tab: its mode, the next (as in Claude Code).
+            "tab" if modifiers.shift => {
+                let next = cx
+                    .global::<Shared>()
+                    .conversations
+                    .get(&pane)
+                    .and_then(|shown| next_mode(&shown.options));
+                let Some((id, value)) = next else { return false };
+                crate::app_state::conversation_input(pane, Input::SetOption { id, value }, cx);
             },
             // A command being typed: completed (its first match).
             "tab" => {

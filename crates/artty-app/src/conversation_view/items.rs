@@ -119,18 +119,7 @@ impl WindowView {
                     } else {
                         "A new conversation, in a new tab, with what was said up to this message"
                     };
-                    div()
-                        .id(SharedString::from(format!("fork-{pane}-{id}")))
-                        .flex_none()
-                        .px(px(6.))
-                        .rounded(px(4.))
-                        .text_size(px(11.5))
-                        // (Seen while its message is pointed at.)
-                        .text_color(ui(0x00000000))
-                        .group_hover(group.clone(), |d| d.text_color(ui(0xffffff60)))
-                        .hover(|d| d.text_color(ui(0xffffffc0)).bg(ui(0xffffff10)))
-                        .cursor_pointer()
-                        .child("⑂ Fork here")
+                    message_link(format!("fork-{pane}-{id}"), "⑂ Fork here", &group)
                         .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
                         .on_click(cx.listener(move |_, _, _, cx| {
                             let input = Input::Fork { cursor: cursor.clone() };
@@ -138,6 +127,13 @@ impl WindowView {
                             cx.stop_propagation();
                         }))
                 });
+                let copied = text.clone();
+                let copy = message_link(format!("copy-{pane}-{id}"), "⧉ Copy", &group).on_click(
+                    cx.listener(move |_, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()));
+                        cx.stop_propagation();
+                    }),
+                );
                 div()
                     .group(group)
                     .flex()
@@ -154,37 +150,33 @@ impl WindowView {
                             .font_weight(FontWeight::MEDIUM)
                             .child(text.clone()),
                     )
-                    .children(fork)
+                    .child(div().flex_none().flex().child(copy).children(fork))
                     .into_any_element()
             },
             Item::Agent { text } => {
-                // A fork point after it: a new conversation with it.
+                // Under it, seen while it's pointed at: copy it; a fork point
+                // after it, a new conversation with it.
                 let group = SharedString::from(format!("message-{pane}-{id}"));
+                let copied = text.clone();
+                let copy = message_link(format!("copy-{pane}-{id}"), "⧉ Copy", &group).on_click(
+                    cx.listener(move |_, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()));
+                        cx.stop_propagation();
+                    }),
+                );
                 let fork = root.fork_points.iter().find(|p| p.item == id).map(|point| {
                     let cursor = point.cursor.clone();
-                    div().flex().child(
-                        div()
-                            .id(SharedString::from(format!("fork-{pane}-{id}")))
-                            .px(px(6.))
-                            .rounded(px(4.))
-                            .text_size(px(11.5))
-                            // (Seen while its message is pointed at.)
-                            .text_color(ui(0x00000000))
-                            .group_hover(group.clone(), |d| d.text_color(ui(0xffffff60)))
-                            .hover(|d| d.text_color(ui(0xffffffc0)).bg(ui(0xffffff10)))
-                            .cursor_pointer()
-                            .child("⑂ Fork here")
-                            .tooltip(|_, cx| {
-                                let tip =
-                                    "A new conversation, in a new tab, with what was said up to here";
-                                cx.new(|_| Tooltip(tip.into())).into()
-                            })
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                let input = Input::Fork { cursor: cursor.clone() };
-                                crate::app_state::conversation_input(pane, input, cx);
-                                cx.stop_propagation();
-                            })),
-                    )
+                    message_link(format!("fork-{pane}-{id}"), "⑂ Fork here", &group)
+                        .tooltip(|_, cx| {
+                            let tip =
+                                "A new conversation, in a new tab, with what was said up to here";
+                            cx.new(|_| Tooltip(tip.into())).into()
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let input = Input::Fork { cursor: cursor.clone() };
+                            crate::app_state::conversation_input(pane, input, cx);
+                            cx.stop_propagation();
+                        }))
                 });
                 div()
                     .group(group)
@@ -193,7 +185,7 @@ impl WindowView {
                     .flex_col()
                     .gap(px(2.))
                     .child(self.conversation_markdown(pane, id, text))
-                    .children(fork)
+                    .child(div().flex().gap(px(2.)).child(copy).children(fork))
                     .into_any_element()
             },
             Item::Thought { text } => {
@@ -1023,4 +1015,24 @@ impl WindowView {
                 )))
             }))
     }
+}
+
+/// A link of a message's (Copy, Fork here): seen while the message (its
+/// group) is pointed at.
+fn message_link(
+    id: String,
+    label: &'static str,
+    group: &SharedString,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(id))
+        .flex_none()
+        .px(px(6.))
+        .rounded(px(4.))
+        .text_size(px(11.5))
+        .text_color(ui(0x00000000))
+        .group_hover(group.clone(), |d| d.text_color(ui(0xffffff60)))
+        .hover(|d| d.text_color(ui(0xffffffc0)).bg(ui(0xffffff10)))
+        .cursor_pointer()
+        .child(label)
 }

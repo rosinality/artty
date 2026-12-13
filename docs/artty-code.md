@@ -537,6 +537,11 @@ there (`session/fork` with `cursorId`; `artty new` takes it as
 `--fork SESSION@CURSOR`). A live message's cursor names it by the id its
 answer gives (`messageId`), so cursors told before that wait for it.
 
+In the pane too: ⧉ Copy under a reply (its markdown) and on a message,
+seen while it's pointed at; ⇧Tab cycles the agent's mode (its `mode`
+setting), as in Claude Code; images pasted a day ago or more are cleared
+from the temporary folder as artty starts.
+
 Not done (listed): `session/list` (artty lists past conversations from
 their transcripts), `session/delete`, `session/close` (Claude's adapter
 doesn't advertise it), `session/options`, `session/status`, `providers`,

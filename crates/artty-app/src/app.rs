@@ -215,6 +215,7 @@ pub fn main() {
         keymap::refresh(cx);
         notify::init();
         app_state::init(PaneSpec { command, ..Default::default() }, cx);
+        app_state::sweep_pasted_images();
         if !app_state::open_inactive() {
             cx.activate(true);
         }

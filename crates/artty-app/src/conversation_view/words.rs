@@ -109,6 +109,23 @@ pub(super) fn short_home(path: &str) -> String {
     }
 }
 
+/// The agent's mode after the one it's in (⇧Tab): its mode setting's id,
+/// and the next value, round to the first.
+pub(super) fn next_mode(
+    options: &[artty_core::conversation::ConfigOption],
+) -> Option<(String, String)> {
+    use artty_core::conversation::OptionKind;
+    options.iter().find_map(|option| match &option.kind {
+        OptionKind::Select { value, values }
+            if option.category.as_deref() == Some("mode") && !values.is_empty() =>
+        {
+            let at = values.iter().position(|v| v.value == *value).unwrap_or(0);
+            Some((option.id.clone(), values[(at + 1) % values.len()].value.clone()))
+        },
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +152,29 @@ mod tests {
     #[test]
     fn a_patchs_size() {
         assert_eq!(patch_size("--- a\n+++ a\n@@ -1 +1 @@\n-x\n+y\n+z\n"), (2, 1));
+    }
+
+    #[test]
+    fn the_next_mode() {
+        use artty_core::conversation::{ConfigOption, OptionKind, OptionValue};
+        let value = |v: &str| OptionValue {
+            value: v.into(),
+            name: v.into(),
+            description: None,
+            group: None,
+        };
+        let mode = |now: &str| ConfigOption {
+            id: "mode".into(),
+            name: "Mode".into(),
+            description: None,
+            category: Some("mode".into()),
+            kind: OptionKind::Select {
+                value: now.into(),
+                values: vec![value("default"), value("plan")],
+            },
+        };
+        assert_eq!(next_mode(&[mode("default")]), Some(("mode".into(), "plan".into())));
+        assert_eq!(next_mode(&[mode("plan")]), Some(("mode".into(), "default".into())));
+        assert_eq!(next_mode(&[]), None);
     }
 }
