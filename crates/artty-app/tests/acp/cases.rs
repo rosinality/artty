@@ -1034,3 +1034,39 @@ fn its_settings_and_commands_for_apps() {
             && matches!(shown.options.iter().find(|o| o.id == "mode").map(|o| &o.kind), Some(OptionKind::Select { .. }))
     });
 }
+
+#[test]
+fn its_thoughts_notices_compactions_usage_and_background_for_apps() {
+    use artty_core::conversation::{Background, Item, Usage};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "extras"]);
+    assert_eq!(stdout(&out), "extras said", "{}", stderr(&out));
+    app.until(&pane, |shown| {
+        let item = |f: &dyn Fn(&Item) -> bool| shown.items.iter().any(|(_, i)| f(i));
+        item(&|i| matches!(i, Item::Thought { text } if text == "Weighing the options"))
+            && item(&|i| matches!(i, Item::Notice { text, severity: Some(s) }
+                if s == "warning" && text == "MCP server unavailable\nContinuing without it."))
+            && item(&|i| matches!(i, Item::Compaction { status, summary }
+                if status == "completed" && summary == "Kept: the plan"))
+            && shown.usage == Usage { used: Some(53000), size: Some(200000), cost: Some((0.045, "USD".into())) }
+            && matches!(&shown.background, Some(list) if list.len() == 1
+                && list[0] == Background { kind: "tool_call".into(), id: list[0].id.clone() }
+                && list[0].id.starts_with("watch-"))
+    });
+    // Its background work done: the list said empty.
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "quiet"]);
+    assert_eq!(stdout(&out), "quiet now", "{}", stderr(&out));
+    app.until(&pane, |shown| shown.background == Some(Vec::new()));
+    // Resumed: the thought replayed with the conversation; usage as said now.
+    let mut scratch = scratch;
+    scratch.restart();
+    let mut after = Watching::new(&scratch);
+    after.until(&pane, |shown| {
+        shown.items.iter().any(|(_, i)| matches!(i, Item::Thought { text } if text == "an old thought"))
+            && shown.usage.used == Some(1000)
+    });
+}

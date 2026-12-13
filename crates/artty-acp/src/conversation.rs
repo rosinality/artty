@@ -239,6 +239,29 @@ pub enum Event {
     Options(Vec<artty_core::conversation::ConfigOption>),
     /// The commands it takes, all of them.
     Commands(Vec<artty_core::conversation::Command>),
+    /// Its reasoning: a part of it (`whole`: all of it said so far, in place
+    /// of what was).
+    Thought {
+        id: Option<String>,
+        text: String,
+        whole: bool,
+    },
+    /// The agent's notice (not history: not replayed).
+    Notice {
+        severity: String,
+        title: String,
+        description: Option<String>,
+    },
+    /// Its context compacted: as it is now, what it kept said so far.
+    Compaction {
+        id: String,
+        status: String,
+        summary: String,
+    },
+    /// What it uses, all of it as it is now.
+    Usage(artty_core::conversation::Usage),
+    /// Its work apart from the turn, all of it (None: not said).
+    Background(Option<Vec<artty_core::conversation::Background>>),
     /// The conversation's title, as the agent named it.
     Title(String),
     /// What the conversation said before, replayed as it's resumed: for
@@ -333,6 +356,15 @@ pub struct Conversation {
     /// The agent's settings, as last offered (what a change is sent as).
     #[serde(default)]
     options: Vec<artty_core::conversation::ConfigOption>,
+    /// What it uses, as last said (its updates patch it).
+    #[serde(default)]
+    usage: artty_core::conversation::Usage,
+    /// Its compactions: status, summary.
+    #[serde(default)]
+    compactions: HashMap<String, (String, String)>,
+    /// Its work apart from the turn, as last said.
+    #[serde(default)]
+    background: Option<Vec<artty_core::conversation::Background>>,
     /// The subagents' sessions known, and whether each can be stopped alone.
     #[serde(default)]
     children: HashMap<String, bool>,
@@ -373,6 +405,9 @@ impl Conversation {
             split: HashMap::new(),
             children: HashMap::new(),
             options: Vec::new(),
+            usage: Default::default(),
+            compactions: HashMap::new(),
+            background: None,
             title: None,
             working_on_load: false,
             replayed: None,
@@ -781,6 +816,125 @@ impl Conversation {
         }
     }
 
+    /// v2: the foreground's state, as a state update says.
+    fn state(&mut self, update: &Value) {
+        match update.get("state").and_then(Value::as_str) {
+            Some("running" | "requires_action") if self.phase == Phase::Idle => self.own_turn(),
+            Some("idle") if matches!(self.phase, Phase::Working(_)) => {
+                match update.get("stopReason").and_then(Value::as_str) {
+                    Some("cancelled") => self.interrupted("interrupted"),
+                    Some("error") => {
+                        let text = update
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("failed");
+                        let what = "Turn".to_owned();
+                        self.events.push(Event::Error { what, text: text.to_owned() });
+                        self.interrupted("failed")
+                    },
+                    _ => self.turn_ended(),
+                }
+            },
+            _ => {},
+        }
+    }
+
+    /// Its reasoning, a part or all of it so far.
+    fn thought(&mut self, kind: &str, update: &Value) {
+        let id = update.get("messageId").and_then(Value::as_str).map(str::to_owned);
+        let (text, whole) = if kind == "agent_thought" {
+            if id.is_none() {
+                return;
+            }
+            (content_text(update.get("content")), true)
+        } else {
+            let text = update.pointer("/content/text").and_then(Value::as_str).unwrap_or_default();
+            (text.to_owned(), false)
+        };
+        self.events.push(Event::Thought { id, text, whole });
+    }
+
+    /// A compaction's update (its status, its summary whole) or a part of
+    /// its summary: told as it is now.
+    fn compaction(&mut self, kind: &str, update: &Value) {
+        let Some(id) = update.get("compactionId").and_then(Value::as_str) else { return };
+        let entry = self
+            .compactions
+            .entry(id.to_owned())
+            .or_insert_with(|| ("in_progress".into(), String::new()));
+        if kind == "compaction_summary_chunk" {
+            entry.1.push_str(
+                update.pointer("/content/text").and_then(Value::as_str).unwrap_or_default(),
+            );
+        } else {
+            match update.get("status") {
+                Some(Value::String(status)) => entry.0 = status.clone(),
+                Some(Value::Null) => entry.0 = "in_progress".into(),
+                _ => {},
+            }
+            match update.get("summary") {
+                Some(summary @ Value::Array(_)) => entry.1 = content_text(Some(summary)),
+                Some(Value::Null) => entry.1.clear(),
+                _ => {},
+            }
+        }
+        let (status, summary) = entry.clone();
+        self.events.push(Event::Compaction { id: id.to_owned(), status, summary });
+    }
+
+    /// What it uses: each of its fields a patch (left out: as it was; null:
+    /// cleared).
+    fn usage(&mut self, update: &Value) {
+        let usage = &mut self.usage;
+        match update.get("used") {
+            Some(Value::Null) => usage.used = None,
+            Some(used) => usage.used = used.as_u64().or(usage.used),
+            None => {},
+        }
+        match update.get("size") {
+            Some(Value::Null) => usage.size = None,
+            Some(size) => usage.size = size.as_u64().or(usage.size),
+            None => {},
+        }
+        match update.get("cost") {
+            Some(Value::Null) => usage.cost = None,
+            Some(cost) => {
+                if let (Some(amount), Some(unit)) = (
+                    cost.get("amount").and_then(Value::as_f64),
+                    cost.get("currency").and_then(Value::as_str),
+                ) {
+                    usage.cost = Some((amount, unit.to_owned()));
+                }
+            },
+            None => {},
+        }
+        self.events.push(Event::Usage(self.usage.clone()));
+    }
+
+    /// A state update's `background` list, told when it changes (left out:
+    /// not said, so not known).
+    fn background(&mut self, update: &Value) {
+        use artty_core::conversation::Background;
+        let listed = update.get("background").and_then(Value::as_array).map(|list| {
+            list.iter()
+                .map(|entry| {
+                    let kind =
+                        entry.get("type").and_then(Value::as_str).unwrap_or("other").to_owned();
+                    let id = ["terminalId", "toolCallId", "sessionId"]
+                        .iter()
+                        .find_map(|key| entry.get(*key).and_then(Value::as_str))
+                        .unwrap_or_default()
+                        .to_owned();
+                    Background { kind, id }
+                })
+                .collect::<Vec<_>>()
+        });
+        if listed != self.background {
+            self.background = listed.clone();
+            self.events.push(Event::Background(listed));
+        }
+    }
+
     /// What a setup answer, or a setting's change, says the agent offers: its
     /// settings, its commands (each said whole, if said at all).
     fn offered(&mut self, said: &Value) {
@@ -993,6 +1147,17 @@ impl Conversation {
             "plan" | "plan_update" => self.plan(update),
             "subagent_update" => self.subagent(update),
             "config_option_update" | "available_commands_update" => self.offered(update),
+            "agent_thought" | "agent_thought_chunk" => self.thought(kind, update),
+            "compaction_update" | "compaction_summary_chunk" => self.compaction(kind, update),
+            "usage_update" if self.version >= 2 => self.usage(update),
+            "notice" => {
+                let Some(title) = text("title") else { return };
+                self.events.push(Event::Notice {
+                    severity: text("severity").unwrap_or_else(|| "info".into()),
+                    title,
+                    description: text("description"),
+                });
+            },
             "session_info_update" => {
                 if let Some(title) = text("title") {
                     self.title = Some(title.clone());
@@ -1000,25 +1165,10 @@ impl Conversation {
                 }
             },
             // v2: the foreground's state (only changes count: it may say
-            // the same again).
-            "state_update" => match update.get("state").and_then(Value::as_str) {
-                Some("running" | "requires_action") if self.phase == Phase::Idle => self.own_turn(),
-                Some("idle") if matches!(self.phase, Phase::Working(_)) => {
-                    match update.get("stopReason").and_then(Value::as_str) {
-                        Some("cancelled") => self.interrupted("interrupted"),
-                        Some("error") => {
-                            let text = update
-                                .pointer("/error/message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("failed");
-                            let what = "Turn".to_owned();
-                            self.events.push(Event::Error { what, text: text.to_owned() });
-                            self.interrupted("failed")
-                        },
-                        _ => self.turn_ended(),
-                    }
-                },
-                _ => {},
+            // the same again), and the work going on apart from it.
+            "state_update" => {
+                self.background(update);
+                self.state(update)
             },
             // v1: the end of a turn of the agent's own: its cost, once it's
             // done.
@@ -1244,6 +1394,7 @@ impl Conversation {
             },
             "plan" | "plan_update" => self.plan(update),
             "subagent_update" => self.subagent(update),
+            "agent_thought" | "agent_thought_chunk" => self.thought(kind, update),
             "session_info_update" => {
                 if let Some(title) = text("title") {
                     self.events.push(Event::Title(title));
@@ -1356,11 +1507,24 @@ impl Conversation {
                 self.title = Some(title.to_owned());
                 Event::Title(title.to_owned())
             },
-            // (What it offers now: not history.)
+            // (What it offers now, what it uses now: not history.)
             "config_option_update" | "available_commands_update" => return self.offered(update),
+            "usage_update" => return self.usage(update),
+            "agent_thought" | "agent_thought_chunk" => {
+                message(self, kind);
+                self.thought(kind, update);
+                let Some(event) = self.events.pop() else { return };
+                event
+            },
+            "compaction_update" | "compaction_summary_chunk" => {
+                self.compaction(kind, update);
+                let Some(event) = self.events.pop() else { return };
+                event
+            },
             // v2: the state after the replay (resumed mid-turn, it's at
-            // work).
+            // work), and the work going on apart from it.
             "state_update" => {
+                self.background(update);
                 let state = update.get("state").and_then(Value::as_str);
                 self.working_on_load = matches!(state, Some("running" | "requires_action"));
                 return;
@@ -2774,5 +2938,56 @@ mod tests {
         // (A child's are read-only, and not the parent's.)
         assert!(quiet(c.events()).is_empty());
         assert!(c.options.is_empty());
+    }
+
+    #[test]
+    fn its_usage_thoughts_compactions_and_background() {
+        use artty_core::conversation::{Background, Usage};
+        let mut c = ready_v2();
+        c.receive(&update(json!({ "sessionUpdate": "usage_update", "used": 10, "size": 100 })));
+        c.receive(&update(json!({ "sessionUpdate": "usage_update", "used": 20, "cost": { "amount": 0.5, "currency": "USD" } })));
+        c.receive(&update(json!({ "sessionUpdate": "usage_update", "size": null })));
+        assert_eq!(
+            quiet(c.events()).last(),
+            Some(&Event::Usage(Usage {
+                used: Some(20),
+                size: None,
+                cost: Some((0.5, "USD".into()))
+            }))
+        );
+        // A thought said whole, in place of its parts.
+        c.receive(&update(json!({ "sessionUpdate": "agent_thought_chunk", "messageId": "th", "content": { "type": "text", "text": "a" } })));
+        c.receive(&update(json!({ "sessionUpdate": "agent_thought", "messageId": "th", "content": [{ "type": "text", "text": "all" }] })));
+        assert_eq!(
+            quiet(c.events()),
+            [
+                Event::Thought { id: Some("th".into()), text: "a".into(), whole: false },
+                Event::Thought { id: Some("th".into()), text: "all".into(), whole: true },
+            ]
+        );
+        // A summary given whole replaces what was streamed.
+        c.receive(&update(json!({ "sessionUpdate": "compaction_summary_chunk", "compactionId": "k", "content": { "type": "text", "text": "x" } })));
+        c.receive(&update(json!({ "sessionUpdate": "compaction_update", "compactionId": "k", "status": "completed", "summary": [{ "type": "text", "text": "kept" }] })));
+        assert_eq!(
+            quiet(c.events()).last(),
+            Some(&Event::Compaction {
+                id: "k".into(),
+                status: "completed".into(),
+                summary: "kept".into()
+            })
+        );
+        // The background list: told when it changes; left out, not known.
+        let listed = json!({ "sessionUpdate": "state_update", "state": "idle", "background": [{ "type": "terminal", "terminalId": "t1" }] });
+        c.receive(&update(listed.clone()));
+        c.receive(&update(listed));
+        assert_eq!(
+            quiet(c.events()),
+            [Event::Background(Some(vec![Background {
+                kind: "terminal".into(),
+                id: "t1".into()
+            }]))]
+        );
+        c.receive(&update(json!({ "sessionUpdate": "state_update", "state": "idle" })));
+        assert_eq!(quiet(c.events()), [Event::Background(None)]);
     }
 }

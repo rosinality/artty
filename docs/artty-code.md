@@ -417,6 +417,25 @@ message's start: those whose names start so, with what each does and its
 input's hint; Tab or a click completes one. A command is sent as a
 message (`/name input`), as ACP says.
 
+### What the agent says beside its messages
+
+- **Thoughts** (`agent_thought`, `agent_thought_chunk`): a Thinking row,
+  its first line beside it, that opens to the whole. Replayed with the
+  conversation; a subagent's, in its own.
+- **Notices** (`notice`): a line, marked by its severity (a warning, an
+  error, else a note), its description under it. Live only: not replayed.
+- **Compactions** (`compaction_update`, `compaction_summary_chunk`): a row
+  (compacting, compacted, failed) that opens to what was kept; status and
+  summary patched as ACP says (a summary given whole replaces the streamed
+  one).
+- **Usage** (`usage_update`): on the settings row's right, the context
+  used of its size and the cost; each field a patch (left out: kept;
+  null: cleared). v1's `usage_update` still only ends the agent's own turn.
+- **Background work** (`state_update`'s `background`): a chip, "N in the
+  background", that opens to what each is (a tool call's title, a
+  terminal's command, a subagent's title). Told when the list changes; a
+  state update without it makes it not known (no chip), as ACP says.
+
 The artty-code app stays for now, as a window of conversations alone.
 What's next is polish, in rounds, in artty: layout and type, tool calls
 that open, streaming (pinned to the end unless scrolled up), the box,

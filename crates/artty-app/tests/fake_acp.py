@@ -13,6 +13,9 @@ What a prompt does, by its text:
   hook       runs the agent's hooks as Claude Code would (artty status
              --hook: under artty acp, they keep quiet), answers "echo: hook"
   which      answers "session: ID", the conversation it was given
+  extras     (v2) a thought, a notice, a compaction, usage, and work in
+             the background (a tool call, listed); answers "extras said"
+  quiet      (v2) its background work done: answers "quiet now"
   mode?      (v2) answers "mode: MODE, fast: FAST", its settings
   /review X  (v2) a command it offers: answers "reviewing: X"
   pid        answers "pid: PID", its process's
@@ -91,10 +94,17 @@ def say(session, text, message):
     update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}, "messageId": message})
 
 
+# Its work apart from the turn, once it's said any (on every state update
+# after, as ACP asks).
+background = [None]
+
+
 def state(session, now, stop=None):
     body = {"sessionUpdate": "state_update", "state": now}
     if stop is not None:
         body["stopReason"] = stop
+    if background[0] is not None:
+        body["background"] = background[0]
     update(session, body)
 
 
@@ -218,6 +228,27 @@ def prompt(rid, session, text):
         subprocess.run([os.environ["ARTTY_BIN"], "status", "done", "--hook", "--agent", "claude"],
                        input=event, text=True)
         say(session, "echo: hook", "m-hook")
+    elif text == "extras" and v2[0]:
+        update(session, {"sessionUpdate": "agent_thought_chunk", "messageId": f"th-{rid}",
+                         "content": {"type": "text", "text": "Weighing "}})
+        update(session, {"sessionUpdate": "agent_thought_chunk", "messageId": f"th-{rid}",
+                         "content": {"type": "text", "text": "the options"}})
+        update(session, {"sessionUpdate": "notice", "severity": "warning", "title": "MCP server unavailable",
+                         "description": "Continuing without it."})
+        update(session, {"sessionUpdate": "compaction_update", "compactionId": f"cmp-{rid}", "status": "in_progress"})
+        update(session, {"sessionUpdate": "compaction_summary_chunk", "compactionId": f"cmp-{rid}",
+                         "content": {"type": "text", "text": "Kept: the plan"}})
+        update(session, {"sessionUpdate": "compaction_update", "compactionId": f"cmp-{rid}", "status": "completed"})
+        update(session, {"sessionUpdate": "usage_update", "used": 53000, "size": 200000,
+                         "cost": {"amount": 0.045, "currency": "USD"}})
+        tool(session, {"toolCallId": f"watch-{rid}", "title": "Watch the build", "kind": "other",
+                       "status": "in_progress"})
+        background[0] = [{"type": "tool_call", "toolCallId": f"watch-{rid}"}]
+        state(session, "running")
+        say(session, "extras said", f"m-{rid}")
+    elif text == "quiet" and v2[0]:
+        background[0] = []
+        say(session, "quiet now", f"m-{rid}")
     elif text == "mode?":
         say(session, "mode: " + config["mode"] + ", fast: " + str(config["fast"]).lower(), "m-mode")
     elif text.startswith("/review"):
@@ -323,6 +354,9 @@ def replay(session):
     if v2[0]:
         update(session, {"sessionUpdate": "user_message", "messageId": "u-old",
                          "content": [{"type": "text", "text": "an old message"}]})
+        update(session, {"sessionUpdate": "agent_thought", "messageId": "th-old",
+                         "content": [{"type": "text", "text": "an old thought"}]})
+        update(session, {"sessionUpdate": "usage_update", "used": 1000, "size": 200000})
     else:
         update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "an old message"}})
     say(session, "an old reply", "m-old")

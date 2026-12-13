@@ -701,7 +701,18 @@ impl Tab<'_> {
             },
             E::Subagent { .. } | E::Child { .. } | E::State { .. } | E::SessionMessage { .. } => {},
             // (The view's: ⇧⌘V.)
-            E::Options(_) | E::Commands(_) => {},
+            E::Options(_)
+            | E::Commands(_)
+            | E::Thought { .. }
+            | E::Compaction { .. }
+            | E::Usage(_)
+            | E::Background(_) => {},
+            E::Notice { severity, title, .. } => {
+                self.show_reply(true);
+                let mark =
+                    if severity == "error" { "\x1b[31m!\x1b[0m" } else { "\x1b[2m·\x1b[0m" };
+                self.say(&format!("{mark} \x1b[2m{title}\x1b[0m"));
+            },
             // Told as data only (see `Event::Replay`).
             E::UserText { .. } | E::Replay(_) | E::Replayed => {},
             E::ToolDone { name, input, title, failed } => {
@@ -1148,6 +1159,9 @@ pub struct Told {
     /// The user's message being replayed, its item's id.
     #[serde(default)]
     user: Option<String>,
+    /// Its reasoning being written (with no id), its item's id.
+    #[serde(default)]
+    thought: Option<String>,
     /// The agent's messages told of, by item id.
     #[serde(default)]
     said: std::collections::HashSet<String>,
@@ -1186,7 +1200,7 @@ impl Told {
 
     fn notice(&mut self, text: String) -> Change {
         let id = self.id("n");
-        self.item(id, Item::Notice { text })
+        self.item(id, Item::Notice { text, severity: None })
     }
 
     /// `event` as changes to the conversation.
@@ -1507,6 +1521,37 @@ impl Told {
             },
             E::Title(title) => vec![Change::Title(title.clone())],
             E::Options(options) => vec![Change::Options(options.clone())],
+            E::Thought { id, text, whole } => {
+                let item = match id {
+                    Some(id) => format!("th:{id}"),
+                    None => match &self.thought {
+                        Some(thought) if self.last.as_ref() == Some(thought) => thought.clone(),
+                        _ => self.id("th"),
+                    },
+                };
+                self.thought = Some(item.clone());
+                if !*whole && self.said.contains(&item) {
+                    self.last = Some(item.clone());
+                    vec![Change::Chunk { id: item, text: text.clone() }]
+                } else {
+                    self.said.insert(item.clone());
+                    vec![self.item(item, Item::Thought { text: text.clone() })]
+                }
+            },
+            E::Notice { severity, title, description } => {
+                let text = match description {
+                    Some(description) => format!("{title}\n{description}"),
+                    None => title.clone(),
+                };
+                let id = self.id("n");
+                vec![self.item(id, Item::Notice { text, severity: Some(severity.clone()) })]
+            },
+            E::Compaction { id, status, summary } => vec![self.item(
+                format!("c:{id}"),
+                Item::Compaction { status: status.clone(), summary: summary.clone() },
+            )],
+            E::Usage(usage) => vec![Change::Usage(usage.clone())],
+            E::Background(background) => vec![Change::Background(background.clone())],
             E::Commands(commands) => vec![Change::Commands(commands.clone())],
             E::Replay(event) => self.changes(event),
             E::Replayed => vec![Change::Replayed],

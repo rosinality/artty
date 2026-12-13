@@ -67,6 +67,10 @@ pub enum Change {
     Options(Vec<ConfigOption>),
     /// The commands it takes, all of them.
     Commands(Vec<Command>),
+    /// What it uses, all of it as it is now.
+    Usage(Usage),
+    /// Its work apart from the turn, all of it (None: not said).
+    Background(Option<Vec<Background>>),
     /// It replayed the conversation so far; what follows is live.
     Replayed,
     /// The conversation went to the agent's terminal UI (^T), or came back.
@@ -138,10 +142,37 @@ pub enum Item {
         url: Option<String>,
         answered: Option<(String, String)>,
     },
-    /// Something the adapter said about the session (compacted, resumed, …).
+    /// Something the adapter said about the session (compacted, resumed, …),
+    /// or the agent's notice (`severity`: `info`, `warning`, `error`, or
+    /// another: a hint for how it's shown).
     Notice {
         text: String,
+        #[serde(default)]
+        severity: Option<String>,
     },
+    /// The agent's context compacted (`status`: `in_progress`,
+    /// `completed`, `failed`, …), with what it kept, as said so far.
+    Compaction {
+        status: String,
+        summary: String,
+    },
+}
+
+/// What the conversation uses, as the agent last said: tokens in its
+/// context, its context's size, what it's cost (amount, unit).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub used: Option<u64>,
+    pub size: Option<u64>,
+    pub cost: Option<(f64, String)>,
+}
+
+/// Work going on apart from the turn (ACP's `background` list): a
+/// `terminal`, a `tool_call` or a `subagent`, by its id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Background {
+    pub kind: String,
+    pub id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +344,11 @@ pub struct Shown {
     /// The commands the agent takes.
     #[serde(default)]
     pub commands: Vec<Command>,
+    #[serde(default)]
+    pub usage: Usage,
+    /// Its work apart from the turn, if the agent says.
+    #[serde(default)]
+    pub background: Option<Vec<Background>>,
 }
 
 impl Shown {
@@ -394,6 +430,8 @@ impl Shown {
             },
             Change::Options(options) => self.options = options.clone(),
             Change::Commands(commands) => self.commands = commands.clone(),
+            Change::Usage(usage) => self.usage = usage.clone(),
+            Change::Background(background) => self.background = background.clone(),
             Change::Replayed | Change::HandedOff(_) | Change::Ended => {},
         }
     }
@@ -414,6 +452,12 @@ impl Shown {
         }
         if !self.commands.is_empty() {
             changes.push(Change::Commands(self.commands.clone()));
+        }
+        if self.usage != Usage::default() {
+            changes.push(Change::Usage(self.usage.clone()));
+        }
+        if self.background.is_some() {
+            changes.push(Change::Background(self.background.clone()));
         }
         for (session, child) in &self.children {
             changes.extend(child.replay().into_iter().map(|change| Change::Child {

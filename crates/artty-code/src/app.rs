@@ -611,7 +611,10 @@ fn item_view(item: &Item) -> Div {
                 .child(div().text_color(rgb(WAITING)).child(format!("? {message}")))
                 .child(dim(format!("  {said}")))
         },
-        Item::Notice { text } => dim(text.clone()).text_size(px(12.)),
+        Item::Notice { text, .. } => dim(text.clone()).text_size(px(12.)),
+        Item::Compaction { status, .. } => {
+            dim(format!("context compacted ({status})")).text_size(px(12.))
+        },
     }
 }
 

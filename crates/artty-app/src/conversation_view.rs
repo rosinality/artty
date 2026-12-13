@@ -452,7 +452,16 @@ impl WindowView {
                 .child(self.conversation_markdown(pane, id, text))
                 .into_any_element(),
             Item::Thought { text } => {
-                div().text_color(ui(0xffffff70)).child(text.clone()).into_any_element()
+                self.fold_view(pane, id, "✻", "Thinking", 0xffffff70, text, cx).into_any_element()
+            },
+            Item::Compaction { status, summary } => {
+                let (label, color) = match status.as_str() {
+                    "in_progress" => ("Compacting the context…", 0x8fb4ffff),
+                    "completed" => ("Context compacted", 0xffffff70),
+                    "failed" => ("Compacting the context failed", 0xf7768eff),
+                    _ => ("Context compaction", 0xffffff70),
+                };
+                self.fold_view(pane, id, "⇲", label, color, summary, cx).into_any_element()
             },
             Item::Tool { title, kind, status, content, input, cancel, .. } => self
                 .tool_view(
@@ -541,12 +550,98 @@ impl WindowView {
                     cx,
                 )
                 .into_any_element(),
-            Item::Notice { text } => div()
-                .text_size(px(12.))
-                .text_color(ui(0xffffff60))
-                .child(text.clone())
-                .into_any_element(),
+            Item::Notice { text, severity } => {
+                let (mark, color) = match severity.as_deref() {
+                    Some("warning") => ("⚠", 0xe0af68ff),
+                    Some("error") => ("✕", 0xf7768eff),
+                    Some(_) => ("ⓘ", 0xffffff70),
+                    None => ("", 0xffffff60),
+                };
+                let mut lines = text.lines();
+                let first = lines.next().unwrap_or_default().to_owned();
+                let rest = lines.collect::<Vec<_>>().join("\n");
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .children(
+                        (!mark.is_empty())
+                            .then(|| div().flex_none().text_color(ui(color)).child(mark)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_color(ui(color)).child(first))
+                            .children(
+                                (!rest.is_empty())
+                                    .then(|| div().text_color(ui(0xffffff60)).child(rest)),
+                            ),
+                    )
+                    .into_any_element()
+            },
         }
+    }
+
+    /// A row that opens to its text (the agent's reasoning, a compaction's
+    /// summary): closed, the text's first line beside it.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_view(
+        &self,
+        pane: PaneId,
+        id: &str,
+        mark: &'static str,
+        label: &str,
+        color: u32,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let key = (pane, id.to_owned());
+        let open = self.conversations.toggled.contains(&key);
+        let opens = !text.trim().is_empty();
+        let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().to_owned();
+        let row = div()
+            .id(SharedString::from(format!("fold-{pane}-{id}")))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(12.5))
+            .rounded(px(4.))
+            .when(opens, |row| row.cursor_pointer().hover(|r| r.bg(ui(0xffffff08))))
+            .child(div().flex_none().text_color(ui(color)).child(mark))
+            .child(div().flex_none().text_color(ui(color)).child(label.to_owned()))
+            .child(
+                div().flex_1().min_w(px(0.)).truncate().text_color(ui(0xffffff48)).child(if open {
+                    String::new()
+                } else {
+                    first
+                }),
+            )
+            .children(opens.then(|| {
+                div().flex_none().text_color(ui(0xffffff50)).child(if open { "⌄" } else { "›" })
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !opens {
+                    return;
+                }
+                if !this.conversations.toggled.remove(&key) {
+                    this.conversations.toggled.insert(key.clone());
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }));
+        div().flex().flex_col().gap(px(4.)).child(row).children(open.then(|| {
+            div()
+                .ml(px(6.))
+                .pl(px(12.))
+                .border_l_1()
+                .border_color(ui(0xffffff1a))
+                .text_size(px(12.5))
+                .text_color(ui(0xffffff80))
+                .child(text.to_owned())
+        }))
     }
 
     /// A subagent: a row (its title, what it was asked to do, its state;
@@ -1386,7 +1481,9 @@ impl WindowView {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         use artty_core::conversation::OptionKind;
-        if shown.options.is_empty() {
+        let usage = usage_text(&shown.usage);
+        let background = shown.background.clone().unwrap_or_default();
+        if shown.options.is_empty() && usage.is_none() && background.is_empty() {
             return None;
         }
         let mut options: Vec<&artty_core::conversation::ConfigOption> =
@@ -1547,6 +1644,84 @@ impl WindowView {
                 },
             }
         }
+        // The work going on apart from the turn: how much, and opened, what.
+        if !background.is_empty() {
+            let is_open = open.as_deref() == Some("\u{0}background");
+            row = row.child(
+                chip(format!("background-{pane}"), is_open)
+                    .child(div().text_color(ui(0x8fb4ffff)).child("◌"))
+                    .child(
+                        div()
+                            .text_color(ui(0xffffffc0))
+                            .child(format!("{} in the background", background.len())),
+                    )
+                    .child(div().text_color(ui(0xffffff50)).child(if is_open {
+                        "⌃"
+                    } else {
+                        "⌄"
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.conversations.menu.get(&pane).map(String::as_str)
+                            == Some("\u{0}background")
+                        {
+                            this.conversations.menu.remove(&pane);
+                        } else {
+                            this.conversations.menu.insert(pane, "\u{0}background".into());
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    })),
+            );
+            if is_open {
+                list = Some(
+                    div()
+                        .mx(px(10.))
+                        .mt(px(4.))
+                        .p(px(4.))
+                        .rounded(px(6.))
+                        .bg(ui(0x1f2430f8))
+                        .border_1()
+                        .border_color(ui(0xffffff1a))
+                        .flex()
+                        .flex_col()
+                        .text_size(px(12.5))
+                        .children(background.iter().map(|work| {
+                            let (mark, name) = background_name(shown, work);
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(14.))
+                                        .text_color(ui(0xffffff60))
+                                        .child(mark),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_color(ui(0xffffffd0))
+                                        .child(name),
+                                )
+                        })),
+                );
+            }
+        }
+        if let Some(usage) = usage {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .text_color(ui(0xffffff58))
+                    .child(usage),
+            );
+        }
         Some(div().flex().flex_col().children(list).child(row))
     }
 
@@ -1633,6 +1808,63 @@ fn command_matches(
         return Vec::new();
     };
     commands.iter().filter(|c| c.name.starts_with(typed)).take(8).cloned().collect()
+}
+
+/// What the conversation uses, in short (`53k / 200k context · $0.05`).
+fn usage_text(usage: &artty_core::conversation::Usage) -> Option<String> {
+    let tokens = |n: u64| {
+        if n >= 1_000_000 {
+            format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M")
+        } else if n >= 1_000 {
+            format!("{}k", (n + 500) / 1_000)
+        } else {
+            n.to_string()
+        }
+    };
+    let context = match (usage.used, usage.size) {
+        (Some(used), Some(size)) if size > 0 => {
+            Some(format!("{} / {} context ({}%)", tokens(used), tokens(size), used * 100 / size))
+        },
+        (Some(used), _) => Some(format!("{} context", tokens(used))),
+        _ => None,
+    };
+    let cost = usage.cost.as_ref().map(|(amount, unit)| match unit.as_str() {
+        "USD" => format!("${amount:.2}"),
+        unit => format!("{amount:.2} {unit}"),
+    });
+    let parts: Vec<String> = context.into_iter().chain(cost).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// A piece of background work, named by what the conversation shows of it:
+/// its tool call's title, its terminal's (the tool call showing it), its
+/// subagent's.
+fn background_name(
+    shown: &Shown,
+    work: &artty_core::conversation::Background,
+) -> (&'static str, String) {
+    let tool = |id: &str| {
+        shown.items.iter().find_map(|(item, it)| match it {
+            Item::Tool { title, .. } if item == id => Some(title.clone()),
+            _ => None,
+        })
+    };
+    match work.kind.as_str() {
+        "terminal" => {
+            let name = shown.items.iter().find_map(|(_, it)| match it {
+                Item::Tool { title, content, input, .. }
+                    if content.iter().any(|c| matches!(c, artty_core::conversation::ToolContent::Output { terminal, .. } if *terminal == work.id)) =>
+                {
+                    Some(input.clone().unwrap_or_else(|| title.clone()))
+                },
+                _ => None,
+            });
+            ("$", name.unwrap_or_else(|| format!("terminal {}", work.id)))
+        },
+        "tool_call" => ("⚙", tool(&format!("t:{}", work.id)).unwrap_or_else(|| work.id.clone())),
+        "subagent" => ("↳", tool(&format!("s:{}", work.id)).unwrap_or_else(|| work.id.clone())),
+        _ => ("·", work.id.clone()),
+    }
 }
 
 /// Where a setting's shown: by what it's about (the model first).
