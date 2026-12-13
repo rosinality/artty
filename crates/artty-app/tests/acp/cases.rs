@@ -1457,3 +1457,80 @@ fn resumed_after_a_lost_connection() {
         }
     }
 }
+
+#[test]
+fn a_message_sent_again_is_sent_once() {
+    use artty_core::conversation::{Input, Item};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    // Sent, and sent again (as after a lost connection, not knowing).
+    let keyed = || Input::SendKeyed { key: "k1".into(), text: "once".into(), files: Vec::new() };
+    app.client.conversation_input(id, keyed()).unwrap();
+    app.client.conversation_input(id, keyed()).unwrap();
+    // Said to be had; answered once.
+    app.until(&pane, |shown| says(shown, "echo: once") && shown.received.contains(&"k1".into()));
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "after"]);
+    assert_eq!(stdout(&out), "echo: after", "{}", stderr(&out));
+    app.until(&pane, |shown| says(shown, "echo: after"));
+    let sent = app.shown[&id]
+        .items
+        .iter()
+        .filter(|(_, item)| matches!(item, Item::User { text, .. } if text == "once"))
+        .count();
+    assert_eq!(sent, 1);
+    // Sent once more much later: still had, still not sent again.
+    app.client.conversation_input(id, keyed()).unwrap();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "last"]);
+    assert_eq!(stdout(&out), "echo: last", "{}", stderr(&out));
+    app.until(&pane, |shown| says(shown, "echo: last"));
+    let sent = app.shown[&id]
+        .items
+        .iter()
+        .filter(|(_, item)| matches!(item, Item::User { text, .. } if text == "once"))
+        .count();
+    assert_eq!(sent, 1);
+}
+
+#[test]
+fn no_screens_for_a_pane_shown_as_its_conversation() {
+    use artty_client::Event;
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let id: u64 = pane.parse().unwrap();
+    let out = scratch.artty(&["focus", &pane]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let (client, events) = numbered(&scratch);
+    client.watch_conversations_since(Vec::new()).unwrap();
+    client.list_windows().unwrap();
+    // Screens of the pane while `message` is answered.
+    let screens_while = |message: &str| {
+        let out = scratch.ask(&["--tab", &pane, "--timeout", "20", message]);
+        assert_eq!(stdout(&out), format!("echo: {message}"), "{}", stderr(&out));
+        std::thread::sleep(Duration::from_millis(500));
+        let mut screens = 0;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                Event::Windows(windows) => client.attach(Some(windows[0].window), true).unwrap(),
+                Event::Screen { pane, .. } if pane == id => screens += 1,
+                _ => {},
+            }
+        }
+        screens
+    };
+    // Attached, as an app's window: its screens come.
+    screens_while("warm up");
+    assert!(screens_while("first") > 0);
+    // Shown as its conversation here: they don't.
+    client.shown_as_conversations(vec![id]).unwrap();
+    screens_while("settle");
+    assert_eq!(screens_while("second"), 0);
+    // Its terminal again (⇧⌘V): they come again.
+    client.shown_as_conversations(Vec::new()).unwrap();
+    assert!(screens_while("third") > 0);
+}

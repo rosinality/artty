@@ -283,6 +283,9 @@ struct Client {
     /// in one waits as its end, not as all of it, ahead of everything else.
     /// With the number of the last change in each.
     conversations_waiting: Vec<(PaneId, Vec<artty_core::conversation::Change>, u64)>,
+    /// Panes it shows as their conversations: their screens aren't sent
+    /// (`ToServer::ShownAsConversations`).
+    shown_as_conversations: HashSet<PaneId>,
 }
 
 impl Client {
@@ -2373,6 +2376,7 @@ impl Server {
                         extensions,
                         peek: None,
                         conversations_waiting: Vec::new(),
+                        shown_as_conversations: HashSet::new(),
                     },
                 );
             },
@@ -2894,7 +2898,34 @@ impl Server {
                     let (watch, since) = match ToServer::decode(&data) {
                         Some(ToServer::Watch(watch)) => (watch, None),
                         Some(ToServer::WatchSince(since)) => (true, Some(since)),
+                        Some(ToServer::ShownAsConversations(panes)) => {
+                            if let Some(c) = self.clients.get_mut(&client) {
+                                c.shown_as_conversations = panes.into_iter().collect();
+                            }
+                            return;
+                        },
                         Some(ToServer::Input { pane, input }) => {
+                            use artty_core::conversation::{Change, Input};
+                            let input = match input {
+                                // Named by the app: said to be had (again, if
+                                // it was already: the app missed that), and
+                                // sent only the first time.
+                                Input::SendKeyed { key, text, files } => {
+                                    if !self.conversations.contains_key(&pane) {
+                                        return;
+                                    }
+                                    let had = self
+                                        .shown
+                                        .get(&pane)
+                                        .is_some_and(|shown| shown.received.contains(&key));
+                                    self.conversation_changed(pane, vec![Change::Received(key)]);
+                                    if had {
+                                        return;
+                                    }
+                                    Input::Send { text, files }
+                                },
+                                input => input,
+                            };
                             if let Some(handle) = self.conversations.get(&pane) {
                                 handle.input(input);
                             }
@@ -6124,6 +6155,10 @@ impl Server {
                 .collect();
             let mut visible: Vec<PaneId> =
                 windows.iter().flat_map(|(_, _, v)| v.iter().copied()).collect();
+            // (Shown as their conversations: their screens unneeded.)
+            if let Some(client) = self.clients.get(&client_id) {
+                visible.retain(|pane| !client.shown_as_conversations.contains(pane));
+            }
             // And the one it peeks at.
             let peek = self.clients.get(&client_id).and_then(|c| c.peek);
             if let Some(pane) = peek.filter(|p| self.panes.contains_key(p) && !visible.contains(p))

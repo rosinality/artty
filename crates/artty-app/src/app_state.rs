@@ -306,6 +306,15 @@ pub struct Shared {
     /// run, the last change's number), to resume from after a lost
     /// connection (`extension::CONVERSATIONS_RESUME`).
     pub conversation_at: HashMap<PaneId, (u64, u64)>,
+    /// Messages sent to conversations their servers haven't said they have
+    /// yet (`Change::Received`), by pane: sent again on the next
+    /// connection, shown as being sent till then.
+    pub sending: HashMap<PaneId, Vec<Sending>>,
+    /// Conversation panes a window shows as their terminal (⇧⌘V): their
+    /// screens are needed; the others' aren't (see `screens_unneeded`).
+    pub terminal_shown: std::collections::HashSet<PaneId>,
+    /// Each server as last told which panes' screens aren't needed.
+    unneeded_told: HashMap<ServerId, Vec<u64>>,
     /// Typing shown before its echo comes back, per pane (see `echo`).
     pub echoes: HashMap<PaneId, crate::echo::Echo>,
     /// Views by the server windows they show (a view shows one window of
@@ -431,6 +440,9 @@ pub fn init(spec: PaneSpec, cx: &mut App) {
         touched: HashMap::new(),
         conversation_changes: 0,
         conversation_at: HashMap::new(),
+        sending: HashMap::new(),
+        terminal_shown: Default::default(),
+        unneeded_told: HashMap::new(),
         panes: HashMap::new(),
         statuses: HashMap::new(),
         queues: HashMap::new(),
@@ -892,6 +904,22 @@ fn handle(server: ServerId, message: ServerMessage, cx: &mut App) {
                     .collect();
                 let watch = artty_core::conversation::ToServer::WatchSince(since).message();
                 deliver(server, watch, cx);
+                // (A new connection: told again.)
+                cx.global_mut::<Shared>().unneeded_told.remove(&server);
+                screens_unneeded(server, cx);
+                // What wasn't had yet, again (sent once, whatever reached it).
+                let again: Vec<(PaneId, artty_core::conversation::Input)> = cx
+                    .global::<Shared>()
+                    .sending
+                    .iter()
+                    .filter(|(pane, _)| ids::server_of(**pane) == server)
+                    .flat_map(|(&pane, sending)| sending.iter().map(move |s| (pane, s.input())))
+                    .collect();
+                for (pane, input) in again {
+                    let pane = ids::local_id(pane);
+                    let message = artty_core::conversation::ToServer::Input { pane, input };
+                    deliver(server, message.message(), cx);
+                }
             } else if conversations {
                 let shared = cx.global_mut::<Shared>();
                 shared.conversations.retain(|&pane, _| ids::server_of(pane) != server);
@@ -1079,10 +1107,36 @@ pub fn peek(server: ServerId, pane: Option<PaneId>, cx: &App) -> Option<u64> {
 
 /// Do `input` in conversation pane `pane`'s conversation (its id tagged),
 /// on its server.
+/// A message sent to a conversation, till its server says it has it.
+#[derive(Clone, Debug)]
+pub struct Sending {
+    pub key: String,
+    pub text: String,
+    pub files: Vec<String>,
+}
+
+impl Sending {
+    fn input(&self) -> artty_core::conversation::Input {
+        artty_core::conversation::Input::SendKeyed {
+            key: self.key.clone(),
+            text: self.text.clone(),
+            files: self.files.clone(),
+        }
+    }
+}
+
 /// A conversation pane's conversation changed, as its server says (the
 /// pane's id tagged).
 fn conversation_changed(changed: artty_core::conversation::Changed, cx: &mut App) {
     let shared = cx.global_mut::<Shared>();
+    // Messages it says it has: sent.
+    for change in &changed.changes {
+        if let artty_core::conversation::Change::Received(key) = change
+            && let Some(sending) = shared.sending.get_mut(&changed.pane)
+        {
+            sending.retain(|s| s.key != *key);
+        }
+    }
     if changed.changes.iter().any(|c| matches!(c, artty_core::conversation::Change::Ended)) {
         shared.conversations.remove(&changed.pane);
         shared.touched.remove(&changed.pane);
@@ -1101,13 +1155,66 @@ fn conversation_changed(changed: artty_core::conversation::Changed, cx: &mut App
             touched.note(change, shown, now);
         }
     }
+    screens_unneeded(ids::server_of(changed.pane), cx);
     cx.refresh_windows();
 }
 
-pub fn conversation_input(pane: PaneId, input: artty_core::conversation::Input, cx: &App) {
+/// Tell `server` which of its panes are shown here as their conversations,
+/// so their screens (the conversation drawn as text) aren't sent; when
+/// that's changed (a conversation began or ended, one shown as its
+/// terminal or back).
+pub fn screens_unneeded(server: ServerId, cx: &mut App) {
+    let shared = cx.global::<Shared>();
+    let resumes = shared.kinds.get(&server).is_some_and(|(kinds, _)| {
+        kinds.iter().any(|k| k == artty_core::protocol::extension::CONVERSATIONS_RESUME)
+    });
+    if !resumes {
+        return;
+    }
+    let mut panes: Vec<u64> = shared
+        .conversations
+        .keys()
+        .filter(|&&pane| ids::server_of(pane) == server && !shared.terminal_shown.contains(&pane))
+        .map(|&pane| ids::local_id(pane))
+        .collect();
+    panes.sort_unstable();
+    if shared.unneeded_told.get(&server) == Some(&panes) {
+        return;
+    }
+    cx.global_mut::<Shared>().unneeded_told.insert(server, panes.clone());
+    let message = artty_core::conversation::ToServer::ShownAsConversations(panes).message();
+    deliver(server, message, cx);
+}
+
+pub fn conversation_input(pane: PaneId, input: artty_core::conversation::Input, cx: &mut App) {
     let server = ids::server_of(pane);
+    // A message, to a server that can say it has it: kept till it does
+    // (sent again if the connection's lost first).
+    let keyed = cx.global::<Shared>().kinds.get(&server).is_some_and(|(kinds, _)| {
+        kinds.iter().any(|k| k == artty_core::protocol::extension::CONVERSATIONS_RESUME)
+    });
+    let input = match input {
+        artty_core::conversation::Input::Send { text, files } if keyed => {
+            static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let stamp =
+                SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+            let key = format!("{:x}-{}-{n}", stamp.as_nanos(), std::process::id());
+            let sending = Sending { key, text, files };
+            let input = sending.input();
+            cx.global_mut::<Shared>().sending.entry(pane).or_default().push(sending);
+            cx.refresh_windows();
+            input
+        },
+        input => input,
+    };
     let pane = ids::local_id(pane);
     deliver(server, artty_core::conversation::ToServer::Input { pane, input }.message(), cx);
+}
+
+/// Whether `server`'s connection is up (as far as this end knows).
+pub fn connected(server: ServerId, cx: &App) -> bool {
+    cx.global::<Shared>().connections.get(server as usize).is_some_and(|c| c.outgoing.is_some())
 }
 
 /// `server`'s connection, as `peek` counts them.
@@ -2211,6 +2318,7 @@ fn drop_remote(server: ServerId, cx: &mut App) {
     shared.conversations.retain(|&pane, _| ids::server_of(pane) != server);
     shared.touched.retain(|&pane, _| ids::server_of(pane) != server);
     shared.conversation_at.retain(|&pane, _| ids::server_of(pane) != server);
+    shared.sending.retain(|&pane, _| ids::server_of(pane) != server);
     shared.panes.retain(|&pane, _| ids::server_of(pane) != server);
     shared.kinds.remove(&server);
     shared.images.retain(|&image, _| ids::server_of(image) != server);

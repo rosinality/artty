@@ -682,6 +682,17 @@ impl Client {
         self.send(&artty_core::conversation::ToServer::WatchSince(since).message())
     }
 
+    /// The conversation panes this app shows as conversations (all of
+    /// them): their screens aren't sent it. The server must resume
+    /// conversations (`extension::CONVERSATIONS_RESUME`).
+    pub fn shown_as_conversations(&self, panes: Vec<u64>) -> Result<(), String> {
+        if !self.supports(artty_core::protocol::extension::CONVERSATIONS_RESUME) {
+            return Err("this server doesn't take that".into());
+        }
+        let told = artty_core::conversation::ToServer::ShownAsConversations(panes);
+        self.send(&told.message())
+    }
+
     /// Do `input` in `pane`'s conversation (see [`Client::watch_conversations`]).
     pub fn conversation_input(
         &self,

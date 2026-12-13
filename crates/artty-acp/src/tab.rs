@@ -935,7 +935,8 @@ impl Tab<'_> {
     fn app(&mut self, input: artty_core::conversation::Input) {
         use artty_core::conversation::Input as I;
         match input {
-            I::Send { text, files } => {
+            // (A key is the server's to check: here, a message.)
+            I::Send { text, files } | I::SendKeyed { text, files, .. } => {
                 let text = text.trim().to_owned();
                 if !text.is_empty() || !files.is_empty() {
                     self.conversation.prompt_with(text, files);

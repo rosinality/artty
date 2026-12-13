@@ -92,6 +92,8 @@ pub enum Change {
     /// The messages written during a turn, waiting for its end, all of
     /// them (oldest first).
     Queue(Vec<Queued>),
+    /// The server has message `key` an app sent ([`Input::SendKeyed`]).
+    Received(String),
     // (New ones last: they're numbered in order on the wire, so a server
     // and an app of different builds would read each other's wrong.)
 }
@@ -418,11 +420,24 @@ pub enum Input {
     Unqueue {
         id: u64,
     },
+    /// As [`Input::Send`], named by the app: a `key` already had (sent again
+    /// after a lost connection) isn't sent twice; the server says it has it
+    /// ([`Change::Received`]). Only to a server offering
+    /// [`crate::protocol::extension::CONVERSATIONS_RESUME`].
+    SendKeyed {
+        key: String,
+        text: String,
+        #[serde(default)]
+        files: Vec<String>,
+    },
     // (New ones last: see `Change`.)
 }
 
 /// How much of a terminal's output a conversation keeps (its last bytes).
 pub const OUTPUT_KEPT: usize = 64 << 10;
+
+/// How many message keys a conversation keeps (see [`Shown::received`]).
+pub const RECEIVED_KEPT: usize = 64;
 
 /// How much of a terminal's output goes to an app at once (its last bytes):
 /// more than it shows (its last 200 lines).
@@ -581,6 +596,10 @@ pub struct Shown {
     /// Messages waiting for the turn's end.
     #[serde(default)]
     pub queued: Vec<Queued>,
+    /// The keys of the messages apps sent lately (the last
+    /// [`RECEIVED_KEPT`]), so one sent again isn't sent twice.
+    #[serde(default)]
+    pub received: Vec<String>,
     #[serde(default)]
     pub usage: Usage,
     /// Its work apart from the turn, if the agent says.
@@ -685,6 +704,14 @@ impl Shown {
             Change::Options(options) => self.options = options.clone(),
             Change::Commands(commands) => self.commands = commands.clone(),
             Change::Queue(queued) => self.queued = queued.clone(),
+            Change::Received(key) => {
+                if !self.received.contains(key) {
+                    self.received.push(key.clone());
+                    if self.received.len() > RECEIVED_KEPT {
+                        self.received.remove(0);
+                    }
+                }
+            },
             Change::Usage(usage) => self.usage = usage.clone(),
             Change::Background(background) => self.background = background.clone(),
             Change::Account(account) => self.account = account.clone(),
@@ -721,6 +748,7 @@ impl Shown {
         if !self.queued.is_empty() {
             changes.push(Change::Queue(self.queued.clone()));
         }
+        changes.extend(self.received.iter().cloned().map(Change::Received));
         if self.usage != Usage::default() {
             changes.push(Change::Usage(self.usage.clone()));
         }
@@ -763,6 +791,9 @@ pub enum ToServer {
     /// a server offering [`crate::protocol::extension::CONVERSATIONS_RESUME`],
     /// which then sends [`ChangedAt`]s.
     WatchSince(Vec<Since>),
+    /// The conversation panes this app shows as conversations, all of them:
+    /// their screens (the conversation drawn as text) aren't sent it.
+    ShownAsConversations(Vec<u64>),
     // (New ones last: they're numbered in order on the wire.)
 }
 
@@ -885,6 +916,23 @@ mod tests {
             Change::State(State::Idle { stop: None }),
         ]);
         assert_eq!((merged, waiting), (one_by_one, 2));
+    }
+
+    #[test]
+    fn keys_had_are_kept_and_told_again() {
+        let mut shown = Shown::default();
+        for n in 0..RECEIVED_KEPT + 5 {
+            shown.apply(&Change::Received(format!("k{n}")));
+        }
+        shown.apply(&Change::Received("k70".into()));
+        assert_eq!(shown.received.len(), RECEIVED_KEPT);
+        assert_eq!(shown.received.first().map(String::as_str), Some("k6"));
+        // Whole again (an app back after its server's restart): still had.
+        let mut again = Shown::default();
+        for change in shown.replay() {
+            again.apply(&change);
+        }
+        assert_eq!(again.received, shown.received);
     }
 
     #[test]

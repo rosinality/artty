@@ -619,6 +619,49 @@ fork points sent). Antigravity's (`agy acp`, said to speak ACP v1) hasn't been t
 at all; `[acp] agy = "agy acp"` makes it a conversation for anyone who
 wants to. Adapters set in the config add to the built-in ones.
 
+### Slow links
+
+Measured with an app (`artty-client`'s example `convbench`) behind a link
+shaper, the server remote (the task's runs are in the shared notes,
+`tasks/artty/conversation-slow-link`). At 300 ms round trip and
+256 kbit/s, with a window attached as the app has:
+
+| | before | now |
+|---|---|---|
+| your message, behind a 20,000-line output flood | 3.9 s | 0.5 s |
+| that flood seen ended (bytes on the link) | 4.2 s (124 KB) | 0.8 s (17 KB) |
+| reconnecting (a long conversation, four panes) | 1.1 s (14.8 KB) | 0.4 s (120 B) |
+| a streamed reply's bytes | 11.1 KB | 7.5 KB |
+
+Your message echoing, and a reply's first words, stay at about a round
+trip.
+
+- **Paced.** Conversations' changes go with an app's screen updates, in
+  their window of what may be on the link before the app acknowledges it
+  (`flow`); while it's full they wait per app, merged
+  (`conversation::merge_into`: text appended joined, the latest state,
+  usage, settings and queue only, a command's output and a tool's to its
+  last 24 KB, more than the app shows).
+- **Resumed.** With `conversations-resume.draft`, changes come numbered
+  (the server's run, and each pane's count); the server keeps each pane's
+  last 2,000 batches, and an app back from a lost connection keeps its
+  conversations and asks for what came after (`WatchSince`), else (another
+  run, too far back) gets them whole; one ended meanwhile, ended. Older apps
+  and servers do as before.
+- **No screens for conversations.** An app says which panes it shows as
+  conversations (`ShownAsConversations`, again when one's shown as its
+  terminal, ⇧⌘V); their screens (the conversation drawn as text) aren't
+  sent it.
+- **Messages kept till had.** A message from the box is sent with a key
+  (`SendKeyed`) and shown as being sent ("Sent when connected" while
+  there's no connection) till the server says it has it (`Received`); one
+  not said to be had is sent again on the next connection, and the server
+  sends a key it already had only once (it keeps the last 64).
+
+Open: the window counts uncompressed bytes; with numbering on, the first
+message behind a flood waited 1.0 s, not 0.6 (unexplained); no comparison
+with a terminal agent over the same link yet.
+
 Not done (listed): `session/list` (artty lists past conversations from
 their transcripts), `session/delete`, `session/options`, `session/status`, `providers`,
 `session/archive`, prompt suggestions (Claude's sent none); a message sent

@@ -223,6 +223,15 @@ impl WindowView {
             }
             self.conversations.terminal.insert(pane);
         }
+        // Its screens needed (shown as its terminal), or not, from now.
+        let terminal = self.conversations.terminal.contains(&pane);
+        let shared = cx.global_mut::<Shared>();
+        if terminal {
+            shared.terminal_shown.insert(pane);
+        } else {
+            shared.terminal_shown.remove(&pane);
+        }
+        crate::app_state::screens_unneeded(crate::ids::server_of(pane), cx);
         cx.notify();
     }
 
@@ -418,7 +427,7 @@ impl WindowView {
         true
     }
 
-    pub(super) fn stop_conversation(&mut self, pane: PaneId, cx: &App) {
+    pub(super) fn stop_conversation(&mut self, pane: PaneId, cx: &mut App) {
         let shown = cx.global::<Shared>().conversations.get(&pane);
         if matches!(shown.and_then(|s| s.state.as_ref()), Some(State::Running | State::NeedsYou)) {
             crate::app_state::conversation_input(pane, Input::Cancel { item: None }, cx);

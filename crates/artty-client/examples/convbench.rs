@@ -32,6 +32,10 @@ fn main() {
     // from; unless `CONVBENCH_NO_RESUME` is set (as an older app).
     let resume = std::env::var_os("CONVBENCH_NO_RESUME").is_none();
     let mut at: HashMap<u64, (u64, u64)> = HashMap::new();
+    let mut frames = 0u64;
+    // As the app: the server told which panes are shown as conversations
+    // (their screens not needed), unless `CONVBENCH_SCREENS` is set.
+    let screens = std::env::var_os("CONVBENCH_SCREENS").is_some();
     let say = |what: serde_json::Value| {
         let mut what = what;
         what["t"] = serde_json::json!(start.elapsed().as_secs_f64());
@@ -49,9 +53,18 @@ fn main() {
             let since =
                 at.iter().map(|(&pane, &(epoch, seq))| Since { pane, epoch, seq }).collect();
             client.watch_conversations_since(since).expect("watch");
+            // (A new connection: told again, as the app does.)
+            if !screens && !shown.is_empty() {
+                let _ = client.shown_as_conversations(shown.keys().copied().collect());
+            }
         } else {
             shown.clear();
             client.watch_conversations().expect("watch");
+        }
+        // As the app: a window attached, so its panes' screens come too
+        // (`CONVBENCH_ATTACH`).
+        if std::env::var_os("CONVBENCH_ATTACH").is_some() {
+            let _ = client.list_windows();
         }
         say(serde_json::json!({ "event": "connected" }));
         loop {
@@ -85,6 +98,11 @@ fn main() {
                         _ => unreachable!(),
                     };
                     let bytes = postcard::to_stdvec(&changed.changes).map_or(0, |b| b.len());
+                    if !screens && resume && !shown.contains_key(&changed.pane) {
+                        let mut panes: Vec<u64> = shown.keys().copied().collect();
+                        panes.push(changed.pane);
+                        let _ = client.shown_as_conversations(panes);
+                    }
                     let conversation = shown.entry(changed.pane).or_default();
                     if changed.whole {
                         *conversation = Shown::default();
@@ -114,7 +132,16 @@ fn main() {
                         "agent_text": agent,
                         "users": users,
                         "state": format!("{:?}", conversation.state),
+                        "frames": frames,
                     }));
+                },
+                Ok(Event::Windows(windows)) => {
+                    if let Some(first) = windows.first() {
+                        let _ = client.attach(Some(first.window), true);
+                    }
+                },
+                Ok(Event::Screen { .. }) => {
+                    frames += 1;
                 },
                 Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {},
                 Err(mpsc::RecvTimeoutError::Disconnected) => {

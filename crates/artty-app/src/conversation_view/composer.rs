@@ -533,9 +533,30 @@ impl WindowView {
         shown: &Shown,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
-        if shown.queued.is_empty() {
+        let sending = cx.global::<Shared>().sending.get(&pane).cloned().unwrap_or_default();
+        if shown.queued.is_empty() && sending.is_empty() {
             return None;
         }
+        // Sent, not yet had by its server: being sent, or (no connection)
+        // to be when there's one again.
+        let connected = crate::app_state::connected(crate::ids::server_of(pane), cx);
+        let sending_rows = sending.into_iter().map(move |sending| {
+            let first = sending.text.lines().next().unwrap_or_default().to_owned();
+            let label = if connected { "Sending…" } else { "Sent when connected" };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .bg(ui(0xffffff08))
+                .text_size(px(12.5))
+                .child(div().flex_none().text_color(ui(0x8fb4ffc0)).child(label))
+                .child(
+                    div().flex_1().min_w(px(0.)).truncate().text_color(ui(0xffffff90)).child(first),
+                )
+        });
         let link = |id: String, label: &'static str| {
             div()
                 .id(SharedString::from(id))
@@ -547,7 +568,7 @@ impl WindowView {
                 .cursor_pointer()
                 .child(label)
         };
-        Some(div().flex().flex_col().gap(px(2.)).px(px(10.)).pt(px(6.)).children(
+        Some(div().flex().flex_col().gap(px(2.)).px(px(10.)).pt(px(6.)).children(sending_rows).children(
             shown.queued.iter().map(|queued| {
                 let first = queued.text.lines().next().unwrap_or_default().to_owned();
                 let mut more =
