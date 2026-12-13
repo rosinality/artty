@@ -329,8 +329,8 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
      every server artty reaches; Needs you and notifications in
      artty-code; subagents' conversations.
 7. Codex and Gemini adapters, as they speak v2. (New sessions, below,
-   offer Codex and Antigravity in their terminal UIs until their
-   adapters have been tried here.)
+   offer Codex as a conversation, its adapter's start checked; Antigravity
+   in its terminal UI till its adapter's been tried.)
 
 UI pieces artty-code would share with artty (markdown, colors, the
 terminal view, the server connection, `app_state`'s attach) are modules of
@@ -604,10 +604,15 @@ an adapter's `npx` is all that's missing): a new tab shows the command
 and runs it only once asked (`[y/N]`). The palette selects the agent
 last started.
 
-Only Claude Code has an adapter by default. Codex's
-(`@agentclientprotocol/codex-acp`) and Antigravity's (`agy acp`, said to
-speak ACP v1) haven't been tried with artty yet; `[acp] codex = …` or
-`agy = "agy acp"` makes them conversations for anyone who wants to try.
+Claude Code and Codex have adapters by default (Codex's,
+`@agentclientprotocol/codex-acp@2.12.1`, comes with Codex itself, so it
+needs only Node.js). Asked to start, it agreed to ACP v2 and offers
+titles, images, forks, deleting sessions, its settings and its sign-in's
+state; its ways to sign in are its own (`auth/login`: ChatGPT, ChatGPT
+by a one-time code, an API key from `OPENAI_API_KEY`). Not yet tried in
+a turn. Antigravity's (`agy acp`, said to speak ACP v1) hasn't been tried
+at all; `[acp] agy = "agy acp"` makes it a conversation for anyone who
+wants to. Adapters set in the config add to the built-in ones.
 
 Not done (listed): `session/list` (artty lists past conversations from
 their transcripts), `session/delete`, `session/options`, `session/status`, `providers`,

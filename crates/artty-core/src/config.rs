@@ -437,15 +437,26 @@ impl Default for Config {
             headless_tasks: true,
             acp_in_server: true,
             acp_version: 2,
-            acp: BTreeMap::from([(
-                "claude".to_owned(),
-                "npx -y @agentclientprotocol/claude-agent-acp@0.117.1".to_owned(),
-            )]),
+            acp: BTreeMap::from([
+                (
+                    "claude".to_owned(),
+                    "npx -y @agentclientprotocol/claude-agent-acp@0.117.1".to_owned(),
+                ),
+                // (Codex itself comes with it.)
+                ("codex".to_owned(), "npx -y @agentclientprotocol/codex-acp@2.12.1".to_owned()),
+            ]),
             resume: BTreeMap::from([
                 (
                     "claude-acp".to_owned(),
                     ResumeCommand {
                         session: Some("artty acp claude --resume {session}".to_owned()),
+                        latest: None,
+                    },
+                ),
+                (
+                    "codex-acp".to_owned(),
+                    ResumeCommand {
+                        session: Some("artty acp codex --resume {session}".to_owned()),
                         latest: None,
                     },
                 ),
@@ -559,9 +570,14 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut config: Self = toml::from_str(text)?;
-        // Agents configured by the user add to the built-in ones.
-        for (agent, command) in Self::default().resume {
+        // Agents configured by the user add to the built-in ones (their
+        // adapters too: one set doesn't take the others away).
+        let defaults = Self::default();
+        for (agent, command) in defaults.resume {
             config.resume.entry(agent).or_insert(command);
+        }
+        for (agent, command) in defaults.acp {
+            config.acp.entry(agent).or_insert(command);
         }
         Ok(config)
     }
@@ -665,6 +681,14 @@ mod tests {
             Some("codex resume --last")
         );
         assert!(custom.resume.contains_key("claude"));
+    }
+
+    #[test]
+    fn adapters_set_add_to_the_built_in_ones() {
+        let config = Config::parse("[acp]\nclaude = \"my-adapter\"\nagy = \"agy acp\"").unwrap();
+        assert_eq!(config.acp["claude"], "my-adapter");
+        assert_eq!(config.acp["agy"], "agy acp");
+        assert!(config.acp["codex"].starts_with("npx -y @agentclientprotocol/codex-acp@"));
     }
 
     #[test]
