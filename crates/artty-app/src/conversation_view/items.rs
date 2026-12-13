@@ -1,0 +1,858 @@
+//! The conversation's items: the user's and agent's messages, thoughts,
+//! tool calls (with their diffs and output), subagents (their own
+//! conversations, opened from their rows), plans, notices, compactions,
+//! permission requests, and signing in.
+
+use std::rc::Rc;
+
+use artty_core::conversation::{Input, Item, Shown, ToolStatus};
+
+use super::super::*;
+use super::words::*;
+
+impl WindowView {
+    pub(super) fn conversation_items(
+        &self,
+        pane: PaneId,
+        shown: &Shown,
+        scroll: gpui::ScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (mark, color) = state_mark(shown.state.as_ref());
+        div()
+            .id(("conversation-items", pane as usize))
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(10.))
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            // Scrolled up: left where it's read.
+            .on_scroll_wheel(cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, _| {
+                if event.delta.pixel_delta(px(16.)).y > px(0.) {
+                    this.conversations.left_end.insert(pane);
+                }
+            }))
+            .children(
+                shown
+                    .items
+                    .iter()
+                    .map(|(id, item)| self.conversation_item(pane, id, item, shown, cx)),
+            )
+            .child(div().text_size(px(12.)).text_color(ui(color)).child(mark))
+    }
+
+    /// An item; `root`: the pane's conversation (its subagents' own are in
+    /// it).
+    pub(super) fn conversation_item(
+        &self,
+        pane: PaneId,
+        id: &str,
+        item: &Item,
+        root: &Shown,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        match item {
+            Item::Tool { title, status, input, cancel, child: Some(session), .. } => self
+                .subagent_view(
+                    pane,
+                    id,
+                    title,
+                    *status,
+                    input.as_deref(),
+                    *cancel,
+                    session,
+                    root,
+                    cx,
+                )
+                .into_any_element(),
+            Item::User { text, from } => {
+                let who = from.as_ref().map_or("›".to_owned(), |from| format!("› {from}:"));
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(ui(0xffffff10))
+                    .child(div().text_color(ui(0xffffff60)).child(who))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(text.clone()),
+                    )
+                    .into_any_element()
+            },
+            Item::Agent { text } => div()
+                .min_w(px(0.))
+                .child(self.conversation_markdown(pane, id, text))
+                .into_any_element(),
+            Item::Thought { text } => {
+                self.fold_view(pane, id, "✻", "Thinking", 0xffffff70, text, cx).into_any_element()
+            },
+            Item::SignIn { message, methods } => {
+                self.sign_in_view(pane, message, methods, cx).into_any_element()
+            },
+            Item::Compaction { status, summary } => {
+                let (label, color) = match status.as_str() {
+                    "in_progress" => ("Compacting the context…", 0x8fb4ffff),
+                    "completed" => ("Context compacted", 0xffffff70),
+                    "failed" => ("Compacting the context failed", 0xf7768eff),
+                    _ => ("Context compaction", 0xffffff70),
+                };
+                self.fold_view(pane, id, "⇲", label, color, summary, cx).into_any_element()
+            },
+            Item::Tool { title, kind, status, content, input, cancel, .. } => self
+                .tool_view(
+                    pane,
+                    id,
+                    title,
+                    kind.as_deref(),
+                    *status,
+                    content,
+                    input.as_deref(),
+                    *cancel,
+                    cx,
+                )
+                .into_any_element(),
+            Item::Permission { request, title, options, decided } => {
+                let (said, color) = match decided.as_deref() {
+                    None => ("waits for an answer", 0xe0af68ff),
+                    Some(kind) if kind.starts_with("allow") => ("allowed", 0x9ece6aff),
+                    Some("cancelled") => ("cancelled", 0xffffff60),
+                    Some(_) => ("denied", 0xf7768eff),
+                };
+                let request = *request;
+                let buttons = decided.is_none().then(|| {
+                    div().flex().gap(px(6.)).children(options.iter().map(|option| {
+                        let choice = option.id.clone();
+                        let allow = option.kind.starts_with("allow");
+                        div()
+                            .id(SharedString::from(format!("permission-{pane}-{id}-{}", option.id)))
+                            .px(px(10.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(ui(if allow { 0x9ece6a99 } else { 0xffffff30 }))
+                            .hover(|b| b.bg(ui(0xffffff14)))
+                            .cursor_pointer()
+                            .child(option.label.clone())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let choice = choice.clone();
+                                let input = Input::Decide { request, choice };
+                                crate::app_state::conversation_input(pane, input, cx);
+                                cx.stop_propagation();
+                            }))
+                    }))
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(ui(if decided.is_none() { 0xe0af6899 } else { 0xffffff1a }))
+                    .text_size(px(12.5))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(div().text_color(ui(0xe0af68ff)).child("?"))
+                            .child(div().flex_1().min_w(px(0.)).child(title.clone()))
+                            .child(div().text_color(ui(color)).child(said)),
+                    )
+                    .children(buttons)
+                    .into_any_element()
+            },
+            Item::Plan { entries } => self.plan_view(pane, id, entries).into_any_element(),
+            Item::Question { request, message, fields, url, answered } => self
+                .question_view(
+                    pane,
+                    *request,
+                    message,
+                    fields,
+                    url.as_deref(),
+                    answered.as_ref(),
+                    cx,
+                )
+                .into_any_element(),
+            Item::Notice { text, severity } => {
+                let (mark, color) = match severity.as_deref() {
+                    Some("warning") => ("⚠", 0xe0af68ff),
+                    Some("error") => ("✕", 0xf7768eff),
+                    Some(_) => ("ⓘ", 0xffffff70),
+                    None => ("", 0xffffff60),
+                };
+                let mut lines = text.lines();
+                let first = lines.next().unwrap_or_default().to_owned();
+                let rest = lines.collect::<Vec<_>>().join("\n");
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .children(
+                        (!mark.is_empty())
+                            .then(|| div().flex_none().text_color(ui(color)).child(mark)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_color(ui(color)).child(first))
+                            .children(
+                                (!rest.is_empty())
+                                    .then(|| div().text_color(ui(0xffffff60)).child(rest)),
+                            ),
+                    )
+                    .into_any_element()
+            },
+        }
+    }
+
+    /// A plan: its entries, each by its state (done ones dimmed, the one
+    /// at work marked), or a plan written as markdown, as markdown.
+    pub(super) fn plan_view(
+        &self,
+        pane: PaneId,
+        id: &str,
+        entries: &[artty_core::conversation::PlanEntry],
+    ) -> gpui::Div {
+        let done = entries.iter().filter(|e| e.status == "completed").count();
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(ui(0xffffff14))
+            .text_size(px(12.5));
+        // A markdown plan: one entry, its text the whole plan.
+        if let [entry] = entries
+            && entry.text.contains('\n')
+        {
+            return card
+                .child(div().text_size(px(11.5)).text_color(ui(0xffffff60)).child("Plan"))
+                .child(self.conversation_markdown(pane, id, &entry.text));
+        }
+        card.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(ui(0xffffff60))
+                .child(format!("Plan · {done} of {} done", entries.len())),
+        )
+        .children(entries.iter().map(|entry| {
+            let (mark, ink, mark_ink) = match entry.status.as_str() {
+                "completed" => ("✓", 0xffffff60, 0x9ece6aff),
+                "in_progress" => ("▸", 0xffffffe0, 0x8fb4ffff),
+                _ => ("○", 0xffffffa8, 0xffffff50),
+            };
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(div().flex_none().w(px(12.)).text_color(ui(mark_ink)).child(mark))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_color(ui(ink))
+                        .when(entry.status == "completed", |d| d.line_through())
+                        .child(entry.text.clone()),
+                )
+        }))
+    }
+
+    /// A row that opens to its text (the agent's reasoning, a compaction's
+    /// summary): closed, the text's first line beside it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fold_view(
+        &self,
+        pane: PaneId,
+        id: &str,
+        mark: &'static str,
+        label: &str,
+        color: u32,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let key = (pane, id.to_owned());
+        let open = self.conversations.toggled.contains(&key);
+        let opens = !text.trim().is_empty();
+        let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().to_owned();
+        let row = div()
+            .id(SharedString::from(format!("fold-{pane}-{id}")))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(12.5))
+            .rounded(px(4.))
+            .when(opens, |row| row.cursor_pointer().hover(|r| r.bg(ui(0xffffff08))))
+            .child(div().flex_none().text_color(ui(color)).child(mark))
+            .child(div().flex_none().text_color(ui(color)).child(label.to_owned()))
+            .child(
+                div().flex_1().min_w(px(0.)).truncate().text_color(ui(0xffffff48)).child(if open {
+                    String::new()
+                } else {
+                    first
+                }),
+            )
+            .children(opens.then(|| {
+                div().flex_none().text_color(ui(0xffffff50)).child(if open { "⌄" } else { "›" })
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !opens {
+                    return;
+                }
+                if !this.conversations.toggled.remove(&key) {
+                    this.conversations.toggled.insert(key.clone());
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }));
+        div().flex().flex_col().gap(px(4.)).child(row).children(open.then(|| {
+            div()
+                .ml(px(6.))
+                .pl(px(12.))
+                .border_l_1()
+                .border_color(ui(0xffffff1a))
+                .text_size(px(12.5))
+                .text_color(ui(0xffffff80))
+                .child(text.to_owned())
+        }))
+    }
+
+    /// A subagent: a row (its title, what it was asked to do, its state;
+    /// Stop, if it can be stopped alone) that opens to its own conversation,
+    /// shown as this one is. At work and closed, its last line.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn subagent_view(
+        &self,
+        pane: PaneId,
+        id: &str,
+        title: &str,
+        status: ToolStatus,
+        description: Option<&str>,
+        cancel: bool,
+        session: &str,
+        root: &Shown,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let own = root.children.iter().find(|(s, _)| s == session).map(|(_, shown)| shown);
+        let (word, color) = match status {
+            ToolStatus::Running | ToolStatus::Pending | ToolStatus::Paused => {
+                ("working…", 0x8fb4ffff)
+            },
+            ToolStatus::Done => ("done", 0x9ece6aff),
+            ToolStatus::Failed => ("failed", 0xf7768eff),
+            ToolStatus::Cancelled => ("stopped", 0xffffff60),
+        };
+        let key = (pane, id.to_owned());
+        let open = self.conversations.toggled.contains(&key);
+        let opens = own.is_some_and(|own| !own.items.is_empty());
+        let last = own.filter(|_| !open && status == ToolStatus::Running).and_then(|own| {
+            own.items.iter().rev().find_map(|(_, item)| match item {
+                Item::Agent { text } => {
+                    text.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_owned)
+                },
+                Item::Tool { title, .. } => Some(title.clone()),
+                _ => None,
+            })
+        });
+        let row = div()
+            .id(SharedString::from(format!("subagent-{pane}-{id}")))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(12.5))
+            .rounded(px(4.))
+            .when(opens, |row| row.cursor_pointer().hover(|r| r.bg(ui(0xffffff08))))
+            .child(div().flex_none().text_color(ui(color)).child("↳"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .gap(px(8.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(gpui::relative(0.5))
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui(0xffffffd0))
+                            .child(title.to_owned()),
+                    )
+                    .children(description.map(|d| {
+                        let line = d.lines().next().unwrap_or_default().to_owned();
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(ui(0xffffff60))
+                            .child(line)
+                    })),
+            )
+            .child(div().flex_none().text_size(px(11.5)).text_color(ui(color)).child(word))
+            .children(cancel.then(|| {
+                let item = id.to_owned();
+                div()
+                    .id(SharedString::from(format!("subagent-stop-{pane}-{id}")))
+                    .flex_none()
+                    .px(px(8.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(ui(0xf7768e99))
+                    .text_size(px(11.5))
+                    .text_color(ui(0xf7768eff))
+                    .cursor_pointer()
+                    .child("Stop")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let input = Input::Cancel { item: Some(item.clone()) };
+                        crate::app_state::conversation_input(pane, input, cx);
+                        cx.stop_propagation();
+                    }))
+            }))
+            .children(opens.then(|| {
+                div().flex_none().text_color(ui(0xffffff50)).child(if open { "⌄" } else { "›" })
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !opens {
+                    return;
+                }
+                if !this.conversations.toggled.remove(&key) {
+                    this.conversations.toggled.insert(key.clone());
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }));
+        let mut view = div().flex().flex_col().gap(px(4.)).child(row);
+        if let Some(last) = last {
+            view = view.child(
+                div()
+                    .pl(px(20.))
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(ui(0xffffff60))
+                    .child(last),
+            );
+        }
+        let (Some(own), true) = (own, open) else { return view };
+        // Its own conversation, indented under a line.
+        view.child(
+            div()
+                .ml(px(5.))
+                .pl(px(14.))
+                .border_l_2()
+                .border_color(ui(0x8fb4ff40))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(own.items.iter().map(|(item_id, item)| {
+                    self.conversation_item(pane, &format!("{session}/{item_id}"), item, root, cx)
+                }))
+                .children(own.state.as_ref().map(|state| {
+                    let (mark, color) = state_mark(Some(state));
+                    div().text_size(px(11.5)).text_color(ui(color)).child(mark)
+                })),
+        )
+    }
+
+    /// A tool call: a row (its title, what it was given, its edits' size,
+    /// its exit; Stop, if it can be stopped alone) that opens to its content
+    /// (its edits' diffs, its command's output, what it said).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tool_view(
+        &self,
+        pane: PaneId,
+        id: &str,
+        title: &str,
+        kind: Option<&str>,
+        status: ToolStatus,
+        content: &[artty_core::conversation::ToolContent],
+        input: Option<&str>,
+        cancel: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        use artty_core::conversation::ToolContent;
+        let (mark, color) = match status {
+            ToolStatus::Done => ("⏺", 0x9ece6aff),
+            ToolStatus::Failed => ("✕", 0xf7768eff),
+            ToolStatus::Cancelled => ("✕", 0xffffff60),
+            ToolStatus::Running => ("⏺", 0x8fb4ffff),
+            ToolStatus::Pending | ToolStatus::Paused => ("○", 0xffffff60),
+        };
+        let mark = if kind == Some("subagent") { "↳" } else { mark };
+        let key = (pane, id.to_owned());
+        // (An edit's diff starts open, as Claude Code's own UI shows it.)
+        let edit = content.iter().any(|c| matches!(c, ToolContent::Patch { .. }));
+        let open = edit != self.conversations.toggled.contains(&key);
+        let opens = !content.is_empty() || input.is_some_and(|i| i.len() > 60 || i.contains('\n'));
+        // The row's words: its title, a path in it from the home folder
+        // (`~`); beside it, what it was given, unless the title says it.
+        let (label, beside) = row_words(title, input);
+        // Its edits' size, its command's exit.
+        let (added, removed) = content.iter().fold((0, 0), |(a, r), c| match c {
+            ToolContent::Patch { patch, .. } => {
+                let (pa, pr) = patch_size(patch);
+                (a + pa, r + pr)
+            },
+            _ => (a, r),
+        });
+        let exit = content.iter().find_map(|c| match c {
+            ToolContent::Output { exit: Some(exit), .. } => Some(exit.clone()),
+            _ => None,
+        });
+        // A command at work: its last line.
+        let last = (status == ToolStatus::Running)
+            .then(|| {
+                content.iter().find_map(|c| match c {
+                    ToolContent::Output { text, .. } => plain_output(text)
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .map(str::to_owned),
+                    _ => None,
+                })
+            })
+            .flatten();
+        let mono = self.metrics.font.family.clone();
+        let row = div()
+            .id(SharedString::from(format!("tool-{pane}-{id}")))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(12.5))
+            .when(opens, |row| row.cursor_pointer().hover(|r| r.bg(ui(0xffffff08))))
+            .rounded(px(4.))
+            .child(div().flex_none().text_color(ui(color)).child(mark))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .gap(px(8.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            // (Alone, it fills the row: its width known before
+                            // its text's laid out, to end in "…".)
+                            .when(beside.is_none(), |d| d.flex_1())
+                            .when(beside.is_some(), |d| d.flex_none().max_w(gpui::relative(0.6)))
+                            .truncate()
+                            .text_color(ui(0xffffffb0))
+                            .child(label),
+                    )
+                    .children(beside.map(|beside| {
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(px(11.5))
+                            .text_color(ui(0xffffff60))
+                            .child(beside)
+                    })),
+            )
+            .children((added + removed > 0).then(|| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(4.))
+                    .text_size(px(11.5))
+                    .child(div().text_color(ui(0x9ece6aff)).child(format!("+{added}")))
+                    .child(div().text_color(ui(0xf7768eff)).child(format!("−{removed}")))
+            }))
+            .children(exit.clone().map(|exit| {
+                let ok = exit == "exit 0";
+                div()
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .text_color(ui(if ok { 0xffffff60 } else { 0xf7768eff }))
+                    .child(exit)
+            }))
+            .children(cancel.then(|| {
+                let item = id.to_owned();
+                div()
+                    .id(SharedString::from(format!("tool-stop-{pane}-{id}")))
+                    .flex_none()
+                    .px(px(8.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(ui(0xf7768e99))
+                    .text_size(px(11.5))
+                    .text_color(ui(0xf7768eff))
+                    .cursor_pointer()
+                    .child("Stop")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let input = Input::Cancel { item: Some(item.clone()) };
+                        crate::app_state::conversation_input(pane, input, cx);
+                        cx.stop_propagation();
+                    }))
+            }))
+            .children(opens.then(|| {
+                div().flex_none().text_color(ui(0xffffff50)).child(if open { "⌄" } else { "›" })
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !opens {
+                    return;
+                }
+                if !this.conversations.toggled.remove(&key) {
+                    this.conversations.toggled.insert(key.clone());
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }));
+        let mut view = div().flex().flex_col().gap(px(4.)).child(row);
+        if let Some(last) = last.filter(|_| !open) {
+            view = view.child(
+                div()
+                    .pl(px(20.))
+                    .truncate()
+                    .font_family(mono.clone())
+                    .text_size(px(11.5))
+                    .text_color(ui(0xffffff60))
+                    .child(last),
+            );
+        }
+        if !open {
+            return view;
+        }
+        let block = || {
+            div()
+                .ml(px(20.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(5.))
+                .bg(ui(0x00000033))
+                .font_family(mono.clone())
+                .text_size(px(11.5))
+                .flex()
+                .flex_col()
+        };
+        // (Its file's path: what its diff says already.)
+        let a_path = content
+            .iter()
+            .any(|c| matches!(c, ToolContent::Patch { path, .. } if Some(path.as_str()) == input));
+        if let Some(input) = input.filter(|i| (i.len() > 60 || i.contains('\n')) && !a_path) {
+            // A command, as typed.
+            let shown =
+                if kind == Some("execute") { format!("$ {input}") } else { input.to_owned() };
+            view = view.child(block().text_color(ui(0xffffffa0)).child(shown));
+        }
+        // A diff's path: shown when the row doesn't say which file it is.
+        let patches = content.iter().filter(|c| matches!(c, ToolContent::Patch { .. })).count();
+        for piece in content {
+            match piece {
+                ToolContent::Text(text) => {
+                    view = view.child(
+                        div()
+                            .ml(px(20.))
+                            .text_size(px(12.5))
+                            .text_color(ui(0xffffffb0))
+                            .child(text.clone()),
+                    );
+                },
+                ToolContent::Patch { path, patch } => {
+                    const MOST: usize = 400;
+                    // (Git's headers left out: the path is above, once.)
+                    let lines: Vec<&str> = patch
+                        .lines()
+                        .filter(|l| {
+                            !(l.starts_with("diff --git")
+                                || l.starts_with("--- ")
+                                || l.starts_with("+++ ")
+                                || l.starts_with("index "))
+                        })
+                        .collect();
+                    let named = patches == 1
+                        && (Some(path.as_str()) == input || title.contains(path.as_str()));
+                    let mut shown = block().when(!named, |d| {
+                        d.child(div().text_color(ui(0xffffff60)).child(short_home(path)))
+                    });
+                    for line in lines.iter().take(MOST) {
+                        let (ink, back) = if line.starts_with("+++")
+                            || line.starts_with("---")
+                            || line.starts_with("diff ")
+                            || line.starts_with("index ")
+                        {
+                            (0xffffff50, None)
+                        } else if line.starts_with('+') {
+                            (0x9ece6aff, Some(0x9ece6a1a))
+                        } else if line.starts_with('-') {
+                            (0xf7768eff, Some(0xf7768e1a))
+                        } else if line.starts_with("@@") {
+                            (0x7dcfffff, None)
+                        } else {
+                            (0xffffff90, None)
+                        };
+                        let text =
+                            if line.is_empty() { " ".to_owned() } else { (*line).to_owned() };
+                        shown = shown.child(
+                            div()
+                                .text_color(ui(ink))
+                                .when_some(back, |d, b| d.bg(ui(b)))
+                                .child(text),
+                        );
+                    }
+                    if lines.len() > MOST {
+                        shown = shown.child(
+                            div()
+                                .text_color(ui(0xffffff50))
+                                .child(format!("… {} more lines", lines.len() - MOST)),
+                        );
+                    }
+                    view = view.child(shown);
+                },
+                ToolContent::Output { text, exit, .. } => {
+                    const MOST: usize = 200;
+                    let output = plain_output(text);
+                    let lines: Vec<&str> = output.lines().collect();
+                    let from = lines.len().saturating_sub(MOST);
+                    let mut shown = block().text_color(ui(0xffffffc0));
+                    if from > 0 {
+                        shown = shown.child(
+                            div()
+                                .text_color(ui(0xffffff50))
+                                .child(format!("… {from} lines before")),
+                        );
+                    }
+                    for line in &lines[from..] {
+                        shown = shown.child(if line.is_empty() {
+                            " ".to_owned()
+                        } else {
+                            (*line).to_owned()
+                        });
+                    }
+                    if let Some(exit) = exit {
+                        shown = shown
+                            .child(div().text_color(ui(0xffffff60)).child(format!("— {exit}")));
+                    }
+                    view = view.child(shown);
+                },
+            }
+        }
+        view
+    }
+
+    /// An agent's message, as markdown (parsed once per length it's had).
+    pub(super) fn conversation_markdown(&self, pane: PaneId, id: &str, text: &str) -> gpui::Div {
+        let key = (pane, id.to_owned());
+        let doc = {
+            let mut parsed = self.conversations.parsed.borrow_mut();
+            // (A long-running window: start over now and then.)
+            if parsed.len() > 4000 {
+                parsed.clear();
+            }
+            match parsed.get(&key).filter(|(len, _)| *len == text.len()) {
+                Some((_, doc)) => doc.clone(),
+                None => {
+                    let doc = Rc::new(crate::markdown::parse_doc(text));
+                    parsed.insert(key, (text.len(), doc.clone()));
+                    doc
+                },
+            }
+        };
+        let look = crate::markdown::Look {
+            text: ui(0xffffffe0).into(),
+            dim: ui(0xffffff90).into(),
+            link: ui(0x8fb4ffff).into(),
+            code_bg: ui(0x00000040).into(),
+            rule: ui(0xffffff22).into(),
+            font: ".SystemUIFont".into(),
+            mono: self.metrics.font.family.clone(),
+            selection: ui(0x5c8ae6aa).into(),
+            colors: agents_view::code_color,
+        };
+        let pieces = crate::markdown::Pieces::default();
+        crate::markdown::view(&doc, text, &look, &format!("conv-{pane}-{id}"), &pieces, None)
+    }
+
+    /// The agent asks to be signed in to: its ways, then to start again.
+    pub(super) fn sign_in_view(
+        &self,
+        pane: PaneId,
+        message: &str,
+        methods: &[artty_core::conversation::SignInMethod],
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let button = |id: String, label: String, accent: bool| {
+            div()
+                .id(SharedString::from(id))
+                .px(px(10.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(ui(if accent { 0x8fb4ff99 } else { 0xffffff26 }))
+                .text_size(px(12.5))
+                .text_color(ui(if accent { 0x8fb4ffff } else { 0xffffffc0 }))
+                .hover(|d| d.bg(ui(0xffffff10)))
+                .cursor_pointer()
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(ui(0xe0af6866))
+            .bg(ui(0xe0af680d))
+            .child(div().text_size(px(13.)).text_color(ui(0xe0af68ff)).child("Sign in to go on"))
+            .child(div().text_size(px(12.5)).text_color(ui(0xffffffa0)).child(message.to_owned()))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(methods.iter().map(|method| {
+                        let id = method.id.clone();
+                        let label = if method.terminal {
+                            format!("{} ↗", method.name)
+                        } else {
+                            method.name.clone()
+                        };
+                        button(format!("sign-in-{pane}-{}", method.id), label, true)
+                            .when_some(method.description.clone(), |d, tip| {
+                                d.tooltip(move |_, cx| {
+                                    cx.new(|_| Tooltip(tip.clone().into())).into()
+                                })
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let input = Input::SignIn { method: id.clone() };
+                                crate::app_state::conversation_input(pane, input, cx);
+                                cx.stop_propagation();
+                            }))
+                    }))
+                    .child(
+                        button(
+                            format!("sign-in-again-{pane}"),
+                            "Signed in: start again".into(),
+                            false,
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::app_state::conversation_input(pane, Input::Restart, cx);
+                            cx.stop_propagation();
+                        })),
+                    ),
+            )
+            .children(methods.iter().filter_map(|method| {
+                let runs = method.runs.as_ref()?;
+                Some(div().text_size(px(11.5)).text_color(ui(0xffffff58)).child(format!(
+                    "{} ↗ opens a terminal below, the agent's adapter run with: {runs}",
+                    method.name
+                )))
+            }))
+    }
+}

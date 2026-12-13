@@ -200,7 +200,9 @@ pub fn main() {
         keymap::refresh(cx);
         notify::init();
         app_state::init(PaneSpec { command, ..Default::default() }, cx);
-        cx.activate(true);
+        if !app_state::open_inactive() {
+            cx.activate(true);
+        }
     });
 }
 

@@ -42,7 +42,7 @@ mod ask_sheet;
 mod close_sheet;
 #[path = "compose.rs"]
 mod compose;
-#[path = "conversation_view.rs"]
+#[path = "conversation_view/mod.rs"]
 mod conversation_view;
 #[path = "copy_mode.rs"]
 mod copy_mode;

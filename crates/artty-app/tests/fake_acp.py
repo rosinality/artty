@@ -15,6 +15,8 @@ What a prompt does, by its text:
   which      answers "session: ID", the conversation it was given
   extras     (v2) a thought, a notice, a compaction, usage, and work in
              the background (a tool call, listed); answers "extras said"
+  long...    (v2) everything at its longest (a thought, a plan, a command and
+             its output, an edit, a notice, a subagent, markdown): for looks
   quiet      (v2) its background work done: answers "quiet now"
   files?     (v2) answers what came with it: "got: image MIME Nb, link NAME
              True" (each image's base64 length; whether a link's a file URI)
@@ -322,6 +324,62 @@ def prompt(rid, session, text):
         update(session, {"sessionUpdate": "terminal_update", "terminalId": term, "exitStatus": exit_status})
         update(session, dict(call, sessionUpdate="tool_call_update", status=status))
         say(session, "ran", "m-run")
+    elif text.startswith("long") and v2[0]:
+        # Everything at its longest: for how it's shown, not tested.
+        para = ("The quick brown fox jumps over the lazy dog while the build keeps running in the "
+                "background and the agent keeps writing a sentence that goes on well past any pane's width. ") * 3
+        path = "/Users/someone/Documents/github/a-very-long-repository-name/crates/deeply/nested/module/" \
+               "with/a_file_name_that_is_itself_rather_long_for_a_path.rs"
+        unbroken = "x" * 260
+        update(session, {"sessionUpdate": "agent_thought_chunk", "messageId": f"th-{rid}",
+                         "content": {"type": "text", "text": "Thinking at length. " + para}})
+        update(session, {"sessionUpdate": "plan_update", "plan": {"type": "items", "planId": f"plan-{rid}", "entries": [
+            {"content": "Read " + path + " and every caller of it across the workspace", "status": "completed"},
+            {"content": para[:180], "status": "in_progress"},
+            {"content": "Write the tests", "status": "pending"}]}})
+        call = {"toolCallId": f"call-long-{rid}", "_meta": {"claudeCode": {"toolName": "Bash"}}}
+        cmd = "cargo nextest run --workspace --no-fail-fast -E 'test(a_rather_long_test_filter) | test(another_one)' " \
+              "2>&1 | grep -E 'FAIL|PASS|Summary' | sort -u | head -100"
+        term = f"term-long-{rid}"
+        tool(session, dict(call, title=cmd, kind="execute", status="in_progress", rawInput={"command": cmd},
+                           content=[{"type": "terminal", "terminalId": term}]))
+        update(session, {"sessionUpdate": "terminal_update", "terminalId": term, "command": cmd})
+        out = ("warning: " + path + ":120:5: unused variable `a_long_variable_name_here` " + unbroken + "\r\n"
+               "     Summary [  29.714s] 722 tests run: 722 passed, 5 skipped\r\n")
+        update(session, {"sessionUpdate": "terminal_output_chunk", "terminalId": term,
+                         "data": base64.b64encode(out.encode()).decode()})
+        update(session, {"sessionUpdate": "terminal_update", "terminalId": term, "exitStatus": {"exitCode": 0}})
+        update(session, dict(call, sessionUpdate="tool_call_update", status="completed"))
+        edit = {"toolCallId": f"call-edit-{rid}", "title": "Edit " + path, "kind": "edit", "status": "completed",
+                "rawInput": {"file_path": path},
+                "content": [{"type": "diff", "changes": [{"operation": "modify", "path": path}],
+                             "patch": {"format": "git_patch", "text":
+                                       f"diff --git a{path} b{path}\n--- a{path}\n+++ b{path}\n@@ -1,2 +1,2 @@\n"
+                                       "-    let short = 1;\n+    let a_much_longer_name_for_the_same_thing = "
+                                       "compute_the_value_from(&the_first_argument, &the_second_argument, " + unbroken[:80] + ");\n"
+                                       " fn unchanged() {}\n"}}]}
+        tool(session, edit)
+        update(session, {"sessionUpdate": "notice", "severity": "warning",
+                         "title": "A long notice title that keeps going: " + para[:120],
+                         "description": "Its description, long too: " + para[:200]})
+        child = f"child-long-{rid}"
+        update(session, {"sessionUpdate": "subagent_update", "sessionId": child, "title": "Investigator of long things",
+                         "description": para[:220], "state": {"state": "idle", "stopReason": "end_turn"}})
+        update(child, {"sessionUpdate": "agent_message", "messageId": f"cl-{rid}",
+                       "content": [{"type": "text", "text": "The child's report: " + para + " " + unbroken}]})
+        md = ("## A heading that is itself quite long and should wrap rather than run off the side of the pane\n\n"
+              + para + "\n\n"
+              "A URL with no spaces: https://example.com/" + "segment/" * 30 + "end and inline code "
+              "`" + "inline_code_without_spaces_" * 6 + "` in a sentence.\n\n"
+              "- A list item " + para[:160] + "\n  - nested " + path + "\n\n"
+              "```rust\nfn main() { let x = \"" + unbroken + "\"; println!(\"{x}\"); }\n```\n\n"
+              "| Column | A wide column |\n|---|---|\n| " + path + " | " + para[:150] + " |\n\n"
+              "Unbroken: " + unbroken)
+        if " md" in text:
+            update(session, {"sessionUpdate": "agent_message", "messageId": f"m-{rid}",
+                             "content": [{"type": "text", "text": md}]})
+        else:
+            say(session, "Short reply.", f"m-{rid}")
     elif text == "ask" and v2[0]:
         # A question, as Claude Code's AskUserQuestion asks one.
         state(session, "requires_action")

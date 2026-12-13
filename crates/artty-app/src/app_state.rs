@@ -1195,6 +1195,7 @@ pub fn open_window(
             )),
         }),
         window_background: window_view::background_appearance(&config),
+        focus: !open_inactive(),
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
@@ -2325,6 +2326,13 @@ pub fn restart(cx: &mut App) {
         Ok(_) => cx.quit(),
         Err(err) => log::error!("restarting: {err}"),
     }
+}
+
+/// Opened without taking the keyboard (`ARTTY_OPEN_INACTIVE=1`): for an
+/// artty started by a script (screenshots, a scratch server's), while you
+/// type elsewhere.
+pub fn open_inactive() -> bool {
+    std::env::var_os("ARTTY_OPEN_INACTIVE").is_some_and(|v| v == "1")
 }
 
 #[cfg(test)]

@@ -466,6 +466,31 @@ shown); `idempotencyKey` on `session/prompt`; `session/list`, `delete`,
 `close`; `auth/logout`, `auth/status`, quotas; `cursor_update`; a pasted
 image's file is left in the temporary directory.
 
+### Polish: long things, and where things are
+
+- **Long lines.** Messages, thoughts, plans, notices, diffs and output wrap
+  (an unbroken token too); a row's one line ends in "…". (GPUI kept a
+  row's text measured before its width was known, so it was clipped
+  mid-letter: patched in `vendor/gpui`, see its `ARTTY.md`.)
+- **Rows say each thing once.** A tool call's title with a path in it,
+  shortened from home; what it was given beside it only if the title
+  doesn't say it; a diff's file only if the row doesn't name it; a long
+  command opened as `$ …`, its output under it.
+- **Plans** are a card: "Plan · N of M done", each entry by its state.
+- **The composer.** Files attached sit in the box; lists open over it (the
+  commands matching, a setting's values); under it, the agent's settings
+  at the left, its work in the background and what the conversation uses
+  at the right. A long draft scrolls.
+- **Following.** At its end, a conversation follows what comes; scrolled up
+  to read, it stays, till it's scrolled back to its end (or a message is
+  sent).
+- `fake_acp.py`'s `long` (and `long md`) fill a conversation with
+  everything at its longest, for looking at it; `ARTTY_OPEN_INACTIVE=1`
+  opens artty without taking the keyboard, for a scripted look.
+
+The code: `conversation_view/` (`mod.rs`: state and input; `items.rs`;
+`question.rs`; `composer.rs`; `words.rs`).
+
 The artty-code app stays for now, as a window of conversations alone.
 What's next is polish, in rounds, in artty: layout and type, tool calls
 that open, streaming (pinned to the end unless scrolled up), the box,
