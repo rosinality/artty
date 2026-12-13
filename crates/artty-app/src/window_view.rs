@@ -42,6 +42,8 @@ mod ask_sheet;
 mod close_sheet;
 #[path = "compose.rs"]
 mod compose;
+#[path = "conversation_view.rs"]
+mod conversation_view;
 #[path = "copy_mode.rs"]
 mod copy_mode;
 #[path = "files_drawer.rs"]
@@ -80,6 +82,7 @@ actions!(
         SendTo,
         GroupByAgent,
         ToggleThread,
+        ToggleConversation,
         NextWorkspace,
         PreviousWorkspace,
         SplitRight,
@@ -462,6 +465,9 @@ pub struct WindowView {
     search: Option<Search>,
     /// IME composition in progress, shown at the cursor until committed.
     marked_text: Option<String>,
+    /// Conversation panes shown as their conversations (see
+    /// `conversation_view`).
+    conversations: conversation_view::Conversations,
     /// Focused pane's cursor from the last render, for placing the IME window.
     cursor: Option<FrameCursor>,
     cursor_visible: bool,
@@ -684,6 +690,7 @@ impl WindowView {
             bounds_sent: None,
             search: None,
             marked_text: None,
+            conversations: Default::default(),
             cursor: None,
             cursor_visible: true,
             blink_enabled: false,
@@ -2104,6 +2111,14 @@ impl WindowView {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        if keystroke.modifiers.platform
+            && let Some(pane) = self.conversation_typing(cx)
+            && matches!(keystroke.key.as_str(), "backspace" | "left" | "right")
+            && self.conversation_key(pane, event, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if keystroke.modifiers.platform {
             // Writing to an agent: ⌘⏎, ⌘⌫, ⌘← and ⌘→ are the box's.
             if self.composing().is_some()
@@ -2181,6 +2196,13 @@ impl WindowView {
         if self.panel_typing() {
             // Nothing typed here goes to the terminal.
             if self.panel_key(event, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if let Some(pane) = self.conversation_typing(cx) {
+            // Nothing typed here goes to the terminal: its conversation's.
+            if self.conversation_key(pane, event, cx) {
                 cx.stop_propagation();
             }
             return;
@@ -2577,6 +2599,9 @@ impl WindowView {
             search.query.push_str(text.lines().next().unwrap_or_default());
             self.run_search(true, true, cx);
             return;
+        }
+        if let Some(pane) = self.conversation_typing(cx) {
+            return self.conversation_text(pane, &text, cx);
         }
         if self.in_copy_mode(cx) {
             return;
@@ -4788,7 +4813,13 @@ impl WindowView {
             .iter()
             .map(|&(id, r)| {
                 let state = self.pane_state(id, cx);
-                let title = state.map_or_else(|| "shell".to_owned(), |s| s.info.title.clone());
+                // A conversation's: as its agent named it, else the agent.
+                let conversation = cx.global::<Shared>().conversations.get(&id).map(|shown| {
+                    shown.title.clone().unwrap_or_else(|| shown.agent.clone())
+                });
+                let title = conversation.unwrap_or_else(|| {
+                    state.map_or_else(|| "shell".to_owned(), |s| s.info.title.clone())
+                });
                 let folder = state
                     .and_then(|s| s.info.cwd.as_ref())
                     .map(|cwd| short_folder(cwd, home.as_deref()));
@@ -4797,6 +4828,7 @@ impl WindowView {
                     state.and_then(|s| s.info.process.as_deref()),
                 );
                 let is_focused = focused == Some(id);
+                let has_conversation = cx.global::<Shared>().conversations.contains_key(&id);
                 let group: SharedString = format!("pane-header-{id}").into();
                 // A button's icon, as far from the card's right edge (the
                 // last one's) as the program's icon is from its left and
@@ -4871,6 +4903,17 @@ impl WindowView {
                             .flex_none()
                             .items_center()
                             .gap(px(4.))
+                            // A conversation pane: its conversation, or its
+                            // terminal.
+                            .children(has_conversation.then(|| {
+                                button("pane-conversation", "thread", "Conversation / Terminal  ⇧⌘V")
+                                    .when(self.shows_conversation(id, cx), |b| b.bg(ui(0xffffff14)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.focus_pane(id, cx);
+                                        this.toggle_conversation_of(id, cx);
+                                        cx.stop_propagation();
+                                    }))
+                            }))
                             .child(button("pane-split-right", "split-right", "Split Right  ⌘D").on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.focus_pane(id, cx);
@@ -5235,6 +5278,10 @@ impl Render for WindowView {
             .pane_rects
             .iter()
             .filter_map(|&(id, rect)| {
+                // (One showing its conversation: drawn over, not painted.)
+                if !self.conversations_terminal(id) && shared.conversations.contains_key(&id) {
+                    return None;
+                }
                 let screen = shared.screens.get(&id)?;
                 let link = self
                     .hover_link
@@ -5291,6 +5338,7 @@ impl Render for WindowView {
         // (The thread panel's box takes typing while it has the keyboard.)
         let focused_rect =
             focused_id.and_then(|id| self.rect_of(id)).filter(|_| !self.panel_typing());
+        let cards: Vec<Rect> = self.pane_rects.iter().map(|&(_, r)| r).collect();
         let focus = self.focus.clone();
         let entity = cx.entity();
         // The terminal container starts right of the sidebar, below the title bar.
@@ -5313,6 +5361,9 @@ impl Render for WindowView {
             .on_action(cx.listener(|this, _: &GroupByAgent, _, cx| this.toggle_grouping(cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleThread, window, cx| this.thread_key(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleConversation, _, cx| this.toggle_conversation(cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| this.toggle_files(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
@@ -5545,8 +5596,9 @@ impl Render for WindowView {
                                                     cx,
                                                 );
                                             }
-                                            for view in &views {
-                                                let r = view.rect;
+                                            // (Every pane's card: a conversation's
+                                            // too, though its terminal isn't painted.)
+                                            for &r in &cards {
                                                 let top = if headed { HEADER } else { 0. };
                                                 window.paint_quad(quad(
                                                     bounds(Rect {
@@ -5596,6 +5648,7 @@ impl Render for WindowView {
                                     )
                                     .size_full(),
                                 )
+                                .children(self.conversation_views(container, cx))
                                 .children(self.pane_headers(container, cx))
                                 .children(self.divider_handles(container, cx))
                                 .children(self.search_bar(container, cx))
@@ -5722,6 +5775,10 @@ impl EntityInputHandler for WindowView {
             self.run_search(true, true, cx);
             return;
         }
+        if let Some(pane) = self.conversation_typing(cx) {
+            self.conversation_text(pane, text, cx);
+            return;
+        }
         if self.in_copy_mode(cx) {
             self.copy_mode_text(text, cx);
             return;
@@ -5777,6 +5834,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-s", ShowSessions, None),
         KeyBinding::new("cmd-shift-k", ShowAgents, None),
         KeyBinding::new("cmd-shift-j", ToggleThread, None),
+        KeyBinding::new("cmd-shift-v", ToggleConversation, None),
         KeyBinding::new("cmd-shift-e", ToggleFiles, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-p", GoTo, None),

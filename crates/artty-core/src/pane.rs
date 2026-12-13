@@ -335,6 +335,12 @@ impl Pane {
         title
             .cloned()
             .or_else(|| self.process.foreground.clone())
+            // (A program run in the server has no process to name it: its
+            // agent does.)
+            .or_else(|| {
+                let agent = self.reported_agent.as_deref().filter(|_| self.session.runs_here())?;
+                Some(agent.strip_suffix("-acp").unwrap_or(agent).to_owned())
+            })
             .unwrap_or_else(|| "shell".to_owned())
     }
 

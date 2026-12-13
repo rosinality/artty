@@ -2784,7 +2784,7 @@ pub(super) fn from_label(from: &artty_core::control::AskFrom) -> String {
 }
 
 /// Code's colors, in the app's palette.
-fn code_color(kind: crate::highlight::Kind) -> Hsla {
+pub(super) fn code_color(kind: crate::highlight::Kind) -> Hsla {
     use crate::highlight::Kind;
     ui(match kind {
         Kind::Keyword => 0xbb9af7ff,

@@ -221,6 +221,9 @@ pub struct Shared {
     kinds: HashMap<ServerId, (Vec<String>, u64)>,
     /// Visual bells: when each pane last rang.
     pub flashes: HashMap<PaneId, Instant>,
+    /// Conversation panes' conversations, as their servers send them (pane
+    /// ids tagged): shown in place of their terminals.
+    pub conversations: HashMap<PaneId, artty_core::conversation::Shown>,
     /// Typing shown before its echo comes back, per pane (see `echo`).
     pub echoes: HashMap<PaneId, crate::echo::Echo>,
     /// Views by the server windows they show (a view shows one window of
@@ -342,6 +345,7 @@ pub fn init(spec: PaneSpec, cx: &mut App) {
         next_request: 1,
         replies: HashMap::new(),
         screens: HashMap::new(),
+        conversations: HashMap::new(),
         panes: HashMap::new(),
         statuses: HashMap::new(),
         queues: HashMap::new(),
@@ -467,7 +471,11 @@ fn connect_once(cx: &mut App, may_restart: bool, retries: u32) -> std::io::Resul
     let mut hello = serde_json::to_string(&Hello::Attach {
         version: artty_core::protocol::protocol_version(),
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
-        extensions: ServerExtension::KINDS.iter().map(|&k| k.to_owned()).collect(),
+        extensions: ServerExtension::KINDS
+            .iter()
+            .chain(&[artty_core::protocol::extension::CONVERSATIONS])
+            .map(|&k| k.to_owned())
+            .collect(),
     })?;
     hello.push('\n');
     let mut writer = stream.try_clone()?;
@@ -667,6 +675,7 @@ fn server_lost(cx: &mut App) {
     }
     shared.connections[LOCAL as usize].close();
     shared.screens.retain(|&pane, _| ids::server_of(pane) != LOCAL);
+    shared.conversations.retain(|&pane, _| ids::server_of(pane) != LOCAL);
     shared.panes.retain(|&pane, _| ids::server_of(pane) != LOCAL);
     let views = app_views(cx);
     if views.is_empty() && !cx.global::<Shared>().reconnecting {
@@ -755,14 +764,43 @@ fn handle(server: ServerId, message: ServerMessage, cx: &mut App) {
                 cx.global_mut::<Shared>().sources.insert(server, update.cards);
                 cx.refresh_windows();
             },
-            // (artty doesn't ask for conversations: artty-code does.)
-            Some(ServerExtension::Conversation(_)) | None => {},
+            // (The pane's id is tagged already: see `ids`.)
+            Some(ServerExtension::Conversation(changed)) => {
+                let conversations = &mut cx.global_mut::<Shared>().conversations;
+                if changed
+                    .changes
+                    .iter()
+                    .any(|c| matches!(c, artty_core::conversation::Change::Ended))
+                {
+                    conversations.remove(&changed.pane);
+                } else {
+                    let shown = conversations.entry(changed.pane).or_default();
+                    if changed.whole {
+                        *shown = Default::default();
+                    }
+                    for change in &changed.changes {
+                        shown.apply(change);
+                    }
+                }
+                cx.refresh_windows();
+            },
+            None => {},
         },
         // What the server sends and reads: the app sends it only those.
         ServerMessage::Extensions { kinds } => {
+            let conversations =
+                kinds.iter().any(|k| k == artty_core::protocol::extension::CONVERSATIONS);
             let known = &mut cx.global_mut::<Shared>().kinds;
             let connection = known.get(&server).map_or(0, |(_, n)| n + 1);
             known.insert(server, (kinds, connection));
+            // Its conversations, whole, then as they change (a new
+            // connection: asked again).
+            if conversations {
+                let shared = cx.global_mut::<Shared>();
+                shared.conversations.retain(|&pane, _| ids::server_of(pane) != server);
+                let watch = artty_core::conversation::ToServer::Watch(true).message();
+                deliver(server, watch, cx);
+            }
             // What windows asked of the last connection is asked again.
             cx.refresh_windows();
         },
@@ -938,6 +976,14 @@ pub fn peek(server: ServerId, pane: Option<PaneId>, cx: &App) -> Option<u64> {
     }
     deliver(server, Peek { pane }.message(), cx);
     Some(*connection)
+}
+
+/// Do `input` in conversation pane `pane`'s conversation (its id tagged),
+/// on its server.
+pub fn conversation_input(pane: PaneId, input: artty_core::conversation::Input, cx: &App) {
+    let server = ids::server_of(pane);
+    let pane = ids::local_id(pane);
+    deliver(server, artty_core::conversation::ToServer::Input { pane, input }.message(), cx);
 }
 
 /// `server`'s connection, as `peek` counts them.
@@ -2027,6 +2073,7 @@ fn drop_remote(server: ServerId, cx: &mut App) {
     let shared = cx.global_mut::<Shared>();
     shared.windows.retain(|&window, _| ids::server_of(window) != server);
     shared.screens.retain(|&pane, _| ids::server_of(pane) != server);
+    shared.conversations.retain(|&pane, _| ids::server_of(pane) != server);
     shared.panes.retain(|&pane, _| ids::server_of(pane) != server);
     shared.kinds.remove(&server);
     shared.images.retain(|&image, _| ids::server_of(image) != server);

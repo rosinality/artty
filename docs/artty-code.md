@@ -332,10 +332,20 @@ terminal view, the server connection, `app_state`'s attach) are modules of
 artty's binary now. They move to a library crate when artty-code first
 needs each, not before.
 
-## Open
+## Decided: a view in artty
 
-- **Its own app, or a view in artty?** As designed, artty-code is a
-  separate app. The same conversation view could instead be a way artty
-  shows a conversation pane (a toggle, like the thread panel), with no
-  second app at all, reusing every window, tab and setting artty has.
-  Worth deciding before step 6.
+A conversation pane shows its conversation in artty itself, in place of
+its terminal (`crates/artty-app/src/conversation_view.rs`): in tabs,
+splits and workspaces beside terminals, on any server artty reaches, with
+artty's sidebar, Needs you and notifications. ⇧⌘V (or the pane header's
+button) shows its terminal instead, and back. artty asks each server for
+conversations (`extension::CONVERSATIONS`) and keeps them by pane
+(`Shared::conversations`, ids tagged by server); what's typed in the pane
+goes to the window's input handler, then to its draft; what's sent goes to
+its server (`app_state::conversation_input`).
+
+The artty-code app stays for now, as a window of conversations alone.
+What's next is polish, in rounds, in artty: layout and type, tool calls
+that open, streaming (pinned to the end unless scrolled up), the box,
+permission requests' detail, selection and copy, themes; and the agent's
+settings, questions, and subagents.
