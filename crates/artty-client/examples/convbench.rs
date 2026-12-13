@@ -77,6 +77,26 @@ fn main() {
                         let _ = client.conversation_input(pane, input);
                         say(serde_json::json!({ "event": "sent", "pane": pane, "text": text }));
                     },
+                    // `edit PANE CURSOR TEXT`: TEXT in place of the message
+                    // that fork point CURSOR is before.
+                    (Some("edit"), Some(pane), Some(rest)) => {
+                        let pane = pane.parse().unwrap_or(0);
+                        let (cursor, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                        let input = Input::EditFrom {
+                            cursor: cursor.to_owned(),
+                            text: text.to_owned(),
+                            files: Vec::new(),
+                        };
+                        let _ = client.conversation_input(pane, input);
+                        say(serde_json::json!({ "event": "edited", "pane": pane, "text": text }));
+                    },
+                    // `now PANE ID`: held message ID sent now.
+                    (Some("now"), Some(pane), Some(id)) => {
+                        let pane = pane.parse().unwrap_or(0);
+                        let input = Input::SendNow { id: id.parse().unwrap_or(0) };
+                        let _ = client.conversation_input(pane, input);
+                        say(serde_json::json!({ "event": "sent now", "pane": pane, "id": id }));
+                    },
                     (Some("reconnect"), ..) => {
                         drop(client);
                         drop(events);
@@ -133,6 +153,8 @@ fn main() {
                         "users": users,
                         "state": format!("{:?}", conversation.state),
                         "frames": frames,
+                        // (With CONVBENCH_DETAIL: what's shown, in short.)
+                        "detail": std::env::var_os("CONVBENCH_DETAIL").map(|_| detail(conversation)),
                     }));
                 },
                 Ok(Event::Windows(windows)) => {
@@ -151,4 +173,40 @@ fn main() {
             }
         }
     }
+}
+
+/// A conversation in short: your messages (and the fork point before
+/// each), the agent's last message's end, what's held, its state.
+fn detail(shown: &Shown) -> serde_json::Value {
+    let users: Vec<serde_json::Value> = shown
+        .items
+        .iter()
+        .filter_map(|(id, item)| match item {
+            Item::User { text, .. } => {
+                let before = shown
+                    .fork_points
+                    .iter()
+                    .find(|p| p.item == *id && p.before)
+                    .map(|p| p.cursor.clone());
+                Some(serde_json::json!({ "text": text, "before": before }))
+            },
+            _ => None,
+        })
+        .collect();
+    let last = shown.items.iter().rev().find_map(|(_, item)| match item {
+        Item::Agent { text } => Some(
+            text.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect::<String>(),
+        ),
+        _ => None,
+    });
+    let queued: Vec<(u64, String)> = shown.queued.iter().map(|q| (q.id, q.text.clone())).collect();
+    let notices: Vec<String> = shown
+        .items
+        .iter()
+        .filter_map(|(_, item)| match item {
+            Item::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    serde_json::json!({ "users": users, "last_reply": last, "queued": queued, "notices": notices })
 }
