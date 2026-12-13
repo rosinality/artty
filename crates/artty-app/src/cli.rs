@@ -18,6 +18,7 @@ pub const COMMANDS: &[&str] = &[
     "--build",
     "attach",
     "acp",
+    "acp-guard",
     "list",
     "read",
     "send",
@@ -363,6 +364,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         },
         (Some("remote"), _, _) => return remote(&args[1..]),
         (Some("acp"), _, _) => return crate::acp_host::run(&args[1..]),
+        (Some("acp-guard"), _, _) => return Ok(artty_acp::guard::run(&args[1..])),
         (Some("attach"), _, _) => return attach(&args[1..]),
         (Some("feed"), _, _) => return crate::feed::run(&args[1..]),
         (Some("server"), Some("--stdio"), _) => {

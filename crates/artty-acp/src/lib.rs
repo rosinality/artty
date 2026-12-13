@@ -15,6 +15,7 @@
 
 mod adapter;
 mod conversation;
+pub mod guard;
 pub mod tab;
 
 pub use adapter::Adapter;

@@ -60,6 +60,8 @@ pub struct State {
     pub path: String,
     pub log: PathBuf,
     pub own_group: bool,
+    #[serde(default)]
+    pub guard: Option<PathBuf>,
     /// [`Conversation`]'s, serialized.
     pub conversation: Value,
     pub input: String,
@@ -91,6 +93,9 @@ pub struct Options {
     /// The adapter in a process group of its own, ended with it (run by the
     /// server: no terminal hangs up on it).
     pub own_group: bool,
+    /// Its group led by `artty acp-guard` (this `artty`): ended if the
+    /// server crashes.
+    pub guard: Option<PathBuf>,
     /// Kept up to date with the adapter's process group while it runs (0:
     /// none), for its owner to end it at once if it must (the server,
     /// exiting).
@@ -225,7 +230,7 @@ pub fn run(
     events: Sender<Input>,
     rx: &Receiver<Input>,
 ) -> Result<(), String> {
-    let Options { agent, adapter, setup, env, path, log, own_group, group, artty } = options;
+    let Options { agent, adapter, setup, env, path, log, own_group, guard, group, artty } = options;
     let report = artty.as_ref().map(|(socket, tab)| Reporter::new(socket.clone(), *tab));
     let mut tab = Tab {
         agent,
@@ -234,6 +239,7 @@ pub fn run(
         path,
         log,
         own_group,
+        guard,
         group,
         artty,
         events,
@@ -292,6 +298,7 @@ pub fn resume(
         path: state.path,
         log: state.log,
         own_group: state.own_group,
+        guard: state.guard,
         group,
         artty,
         events,
@@ -355,6 +362,7 @@ struct Tab<'a> {
     path: String,
     log: PathBuf,
     own_group: bool,
+    guard: Option<PathBuf>,
     group: Option<Arc<AtomicI32>>,
     artty: Option<(PathBuf, SessionId)>,
     events: Sender<Input>,
@@ -390,14 +398,22 @@ impl Tab<'_> {
         let cwd = PathBuf::from(&self.conversation_cwd());
         let own_group = self.own_group;
         let log = self.log.clone();
-        let adapter =
-            Adapter::start(&self.command, Some(&cwd), &env, Some(&log), own_group, move |m| {
+        let guard = self.guard.clone();
+        let adapter = Adapter::start(
+            &self.command,
+            Some(&cwd),
+            &env,
+            Some(&log),
+            own_group,
+            guard.as_deref(),
+            move |m| {
                 let input = match m {
                     Some(message) => Input::Rpc(started, message),
                     None => Input::AdapterGone(started),
                 };
                 events.send(input).is_ok()
-            })?;
+            },
+        )?;
         if let Some(group) = &self.group {
             group.store(adapter.group().unwrap_or(0), Ordering::SeqCst);
         }
@@ -496,6 +512,7 @@ impl Tab<'_> {
             path: self.path.clone(),
             log: self.log.clone(),
             own_group: self.own_group,
+            guard: self.guard.clone(),
             conversation,
             input: self.input.clone(),
             unshown: self.unshown.clone(),

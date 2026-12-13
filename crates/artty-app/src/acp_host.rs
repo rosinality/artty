@@ -51,6 +51,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         path: artty_core::tool_path().to_owned(),
         log: std::env::temp_dir().join(format!("artty-acp-{}.log", std::process::id())),
         own_group: false,
+        guard: None,
         group: None,
         artty,
     };

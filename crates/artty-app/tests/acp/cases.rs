@@ -623,3 +623,21 @@ fn a_crash_leaves_no_adapter_behind() {
         || std::process::Command::new("kill").args(["-0", &pid]).status().is_ok_and(|s| s.success());
     wait_for("the old adapter to end", || !alive());
 }
+
+#[test]
+fn a_crash_leaves_nothing_it_started() {
+    // The adapter leaves a process of its own (an agent's): a crash of the
+    // server ends it too, as closing its tab does.
+    let marker = if IN_SERVER { "sleep 4721" } else { "sleep 4722" };
+    let mut scratch = Scratch::with_config(&config(&format!(
+        "[acp]\nclaude = \"{marker} & ARTTY_BIN='{ARTTY}' exec python3 '{ADAPTER}'\"\n"
+    )));
+    let out = scratch.artty(&["new", "--background", "--agent", "claude-acp"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    wait_for("the agent to start", || {
+        stdout(&scratch.artty(&["agents", "--json"])).contains("claude-acp")
+    });
+    assert!(running(marker));
+    scratch.crash();
+    wait_for("what it started to end", || !running(marker));
+}

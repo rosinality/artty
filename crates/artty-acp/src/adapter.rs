@@ -74,21 +74,30 @@ pub struct Adapter {
 
 impl Adapter {
     /// Start `command` (by `sh -c`) in `cwd` with `env` added, in a process
-    /// group of its own if `own_group`. Each message it sends goes to
-    /// `deliver`, from a thread of its own.
+    /// group of its own if `own_group`, led by `guard` (`artty`, run as
+    /// `artty acp-guard`: see `guard`) if given. Each message it sends goes
+    /// to `deliver`, from a thread of its own.
     pub fn start(
         command: &str,
         cwd: Option<&Path>,
         env: &[(String, String)],
         stderr: Option<&Path>,
         own_group: bool,
+        guard: Option<&Path>,
         deliver: impl Fn(Option<Value>) -> bool + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let stderr = stderr
             .and_then(|path| std::fs::File::create(path).ok())
             .map(Stdio::from)
             .unwrap_or_else(Stdio::null);
-        let mut shell = Command::new("sh");
+        let mut shell = match guard.filter(|_| own_group) {
+            Some(guard) => {
+                let mut guarded = Command::new(guard);
+                guarded.args(["acp-guard", "--", "sh"]);
+                guarded
+            },
+            None => Command::new("sh"),
+        };
         shell
             .arg("-c")
             .arg(command)

@@ -257,6 +257,9 @@ fn open(
                         path,
                         log,
                         own_group: true,
+                        // This `artty` leads the adapter's group: it ends it
+                        // if the server crashes.
+                        guard: std::env::current_exe().ok(),
                         group: Some(group),
                         artty,
                     };

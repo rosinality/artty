@@ -248,8 +248,10 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
      permission request waiting is put to it again. One that can't be
      stopped (in ^T, its adapter failed) is resumed instead, its adapter's
      group ended first (`ended`). A hand-over called off thaws them.
-   - A crash: the adapter ends with its stdin; what it started in its
-     group (an agent's own children) may not, as nothing hangs it up.
+   - ~~A crash.~~ The adapter's group is led by `artty acp-guard`, which
+     runs the adapter and, when the adapter ends or the server goes (it's
+     handed to another parent: a takeover keeps the server's pid), ends
+     the rest of the group, as a PTY hanging up ends a terminal's.
    - ~~`acp-in-server` on by default.~~ Smoke-tested first with the real
      `claude-agent-acp` (0.109.0): a conversation started, answered, carried
      across a takeover (the same adapter processes after it, the
