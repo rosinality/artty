@@ -12,6 +12,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -60,6 +62,13 @@ pub struct Options {
     pub path: String,
     /// Where the adapter's own messages go (not onto the terminal).
     pub log: PathBuf,
+    /// The adapter in a process group of its own, ended with it (run by the
+    /// server: no terminal hangs up on it).
+    pub own_group: bool,
+    /// Kept up to date with the adapter's process group while it runs (0:
+    /// none), for its owner to end it at once if it must (the server,
+    /// exiting).
+    pub group: Option<Arc<AtomicI32>>,
     /// The artty server's socket and this tab's id there; none: nothing
     /// told.
     pub artty: Option<(PathBuf, SessionId)>,
@@ -151,7 +160,7 @@ pub fn run(
     events: Sender<Input>,
     rx: &Receiver<Input>,
 ) -> Result<(), String> {
-    let Options { agent, adapter, setup, env, path, log, artty } = options;
+    let Options { agent, adapter, setup, env, path, log, own_group, group, artty } = options;
     let report = artty.as_ref().map(|(socket, tab)| reporter(socket.clone(), *tab));
     let mut tab = Tab {
         agent,
@@ -159,6 +168,8 @@ pub fn run(
         env,
         path,
         log,
+        own_group,
+        group,
         artty,
         events,
         adapter: None,
@@ -178,7 +189,7 @@ pub fn run(
     tab.screen.write(b"\x1b[?2004h");
     tab.start()?;
     tab.main(rx);
-    tab.adapter.take();
+    tab.stop_adapter();
     if tab.failed {
         // Kept open, to be read.
         let text = std::fs::read_to_string(&tab.log).unwrap_or_default();
@@ -212,6 +223,8 @@ struct Tab<'a> {
     env: Vec<(String, String)>,
     path: String,
     log: PathBuf,
+    own_group: bool,
+    group: Option<Arc<AtomicI32>>,
     artty: Option<(PathBuf, SessionId)>,
     events: Sender<Input>,
     adapter: Option<Adapter>,
@@ -244,18 +257,31 @@ impl Tab<'_> {
         env.push((HOST_ENV.to_owned(), "1".to_owned()));
         env.push(("PATH".to_owned(), self.path.clone()));
         let cwd = PathBuf::from(&self.conversation_cwd());
-        let adapter = Adapter::start(&self.command, Some(&cwd), &env, Some(&self.log), move |m| {
-            let input = match m {
-                Some(message) => Input::Rpc(started, message),
-                None => Input::AdapterGone(started),
-            };
-            events.send(input).is_ok()
-        })?;
+        let own_group = self.own_group;
+        let log = self.log.clone();
+        let adapter =
+            Adapter::start(&self.command, Some(&cwd), &env, Some(&log), own_group, move |m| {
+                let input = match m {
+                    Some(message) => Input::Rpc(started, message),
+                    None => Input::AdapterGone(started),
+                };
+                events.send(input).is_ok()
+            })?;
+        if let Some(group) = &self.group {
+            group.store(adapter.group().unwrap_or(0), Ordering::SeqCst);
+        }
         self.adapter = Some(adapter);
         self.conversation.start();
         self.flush();
         self.say(&format!("\x1b[2mstarting {} …\x1b[0m", self.agent));
         Ok(())
+    }
+
+    fn stop_adapter(&mut self) {
+        if let Some(group) = &self.group {
+            group.store(0, Ordering::SeqCst);
+        }
+        self.adapter.take();
     }
 
     fn conversation_cwd(&self) -> String {
@@ -277,7 +303,7 @@ impl Tab<'_> {
                         self.say("\x1b[31mthe agent's adapter exited\x1b[0m");
                         self.conversation.adapter_gone();
                         self.flush();
-                        self.adapter.take();
+                        self.stop_adapter();
                         self.failed = true;
                         self.quit = true;
                     }
@@ -658,7 +684,7 @@ impl Tab<'_> {
         };
         self.say(&format!("\x1b[2mopening it in {} (quit it to come back) …\x1b[0m", command[0]));
         // One at a time: the adapter goes first.
-        self.adapter.take();
+        self.stop_adapter();
         self.screen.write(b"\x1b[?2004l\r\n");
         let mut env = self.env.clone();
         env.push(("PATH".to_owned(), self.path.clone()));

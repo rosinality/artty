@@ -76,7 +76,9 @@ From the apps this follows, and leaves behind:
 ```
 
 The server owns the adapter as it owns a shell: a conversation pane is a
-pane whose program is an adapter, not a PTY. Updates go from the adapter
+pane whose program is an adapter, not a PTY. (This section is where it's
+going; what's there so far is under Order, step 2: the tab still reports
+to the server on its socket, as `artty acp` does.) Updates go from the adapter
 into the pane's log in one step; permission requests reach Needs you
 without a round trip; the server alone decides whether the adapter or the
 agent's terminal UI has the conversation.
@@ -228,7 +230,13 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
    - A new build taking over doesn't carry it: the pane is started again
      as the id it had, resuming the conversation; a turn under way is
      lost.
-   - The adapter's group is killed when it's stopped or dropped.
+   - The adapter runs in a process group of its own (only here: `artty
+     acp`'s stays in its terminal's group, which ends with it). Stopped,
+     its stdin is closed, then what's left of the group killed; its pane
+     ending signals the group at once (the server may exit right after,
+     its last pane closed). ^T's terminal UI is hung up with its pane.
+   - The adapter gets the pane's environment, `artty` first on its PATH,
+     and what a terminal would give it (TERM, the locale).
    - `tests/acp.rs` and `tests/acp_in_server.rs` run the same cases
      (`tests/acp/cases.rs`) on both.
 3. Its life as a pane: carried across a new build taking over (the

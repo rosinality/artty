@@ -49,3 +49,8 @@ pub use state::{
     SavedWorkspace,
 };
 pub use theme::Theme;
+
+/// The locale panes are given (see `locale`).
+pub fn pane_locale() -> Option<(&'static str, String)> {
+    locale::pane_env()
+}

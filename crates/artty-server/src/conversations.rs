@@ -80,6 +80,8 @@ pub struct Start<'a> {
     /// The adapters (`acp`).
     pub adapters: &'a std::collections::BTreeMap<String, String>,
     pub socket: &'a Path,
+    /// Where `artty` is, for the agent (first on its PATH).
+    pub cli_dir: Option<&'a Path>,
 }
 
 /// A conversation pane's terminal, its program started.
@@ -105,8 +107,10 @@ pub fn start(
         .unwrap_or_else(|| PathBuf::from("/"));
     setup.cwd = cwd.display().to_string();
     let shown = Arc::new(Mutex::new((size.columns, size.lines)));
-    // The agent's terminal UI, while it has the pane (^T).
+    // The agent's terminal UI, while it has the pane (^T): its PTY, and its
+    // process (its session's leader).
     let ui: Arc<Mutex<Option<File>>> = Arc::new(Mutex::new(None));
+    let ui_pid: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
     let resize = {
         let (shown, ui) = (shown.clone(), ui.clone());
         Box::new(move |size: TerminalSize| {
@@ -121,30 +125,62 @@ pub fn start(
         .map_err(|err| format!("failed to start: {err}"))?;
     let (events, rx) = mpsc::channel();
     let quit = Mutex::new(events.clone());
+    let hang_up = ui_pid.clone();
+    let group = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let adapter_group = group.clone();
     session.on_end(Box::new(move || {
         let _ = quit.lock().unwrap().send(Input::Quit);
+        // Its adapter told to end now, not only once the conversation's
+        // thread gets to it: the server may be about to exit (its last pane
+        // closed), and nothing else would end what the adapter started.
+        let group = adapter_group.load(std::sync::atomic::Ordering::SeqCst);
+        if group > 0 {
+            // SAFETY: plain syscall, on the adapter's own group.
+            unsafe { libc::killpg(group, libc::SIGTERM) };
+        }
+        // The terminal UI, if it has the pane: hung up, as a terminal
+        // closing would.
+        hang_up_ui(&hang_up);
     }));
-    let options = Options {
-        agent,
-        adapter,
-        setup,
-        env: start.env,
-        path: artty_core::tool_path().to_owned(),
-        log: std::env::temp_dir().join(format!(
-            "artty-acp-{}-{}.log",
-            std::process::id(),
-            start.id
-        )),
-        artty: Some((start.socket.to_path_buf(), start.id)),
-    };
+    // What a terminal gives its programs, as a PTY pane's are given it.
+    let mut env = start.env;
+    env.extend([
+        ("TERM".to_owned(), "xterm-256color".to_owned()),
+        ("COLORTERM".to_owned(), "truecolor".to_owned()),
+        ("TERM_PROGRAM".to_owned(), "artty".to_owned()),
+    ]);
+    if let Some((name, locale)) = artty_core::pane_locale() {
+        env.push((name.to_owned(), locale));
+    }
+    let cli_dir = start.cli_dir.map(Path::to_path_buf);
+    let log =
+        std::env::temp_dir().join(format!("artty-acp-{}-{}.log", std::process::id(), start.id));
+    let artty = Some((start.socket.to_path_buf(), start.id));
     let keys = ends.stream.try_clone().map_err(|err| err.to_string())?;
     read_keys(keys, events.clone(), ui.clone());
     let id = start.id;
     std::thread::Builder::new()
         .name(format!("conversation {id}"))
         .spawn(move || {
+            // (The login shell's PATH may take a shell's start to learn:
+            // here, not on the server's loop.)
+            let path = match &cli_dir {
+                Some(dir) => format!("{}:{}", dir.display(), artty_core::tool_path()),
+                None => artty_core::tool_path().to_owned(),
+            };
+            let options = Options {
+                agent,
+                adapter,
+                setup,
+                env,
+                path,
+                log,
+                own_group: true,
+                group: Some(group),
+                artty,
+            };
             let ended = ends.ended;
-            let mut screen = PaneScreen { stream: ends.stream, ui, shown, cwd };
+            let mut screen = PaneScreen { stream: ends.stream, ui, ui_pid, shown, cwd };
             screen.write(cwd_report(&screen.cwd).as_bytes());
             if let Err(err) = tab::run(options, &mut screen, events, &rx) {
                 screen.write(format!("\x1b[31m{err}\x1b[0m\r\n").as_bytes());
@@ -155,6 +191,14 @@ pub fn start(
         })
         .map_err(|err| err.to_string())?;
     Ok(session)
+}
+
+/// Hang up the terminal UI running in `pid`'s session, if one is.
+fn hang_up_ui(pid: &Mutex<Option<i32>>) {
+    if let Some(pid) = *pid.lock().unwrap() {
+        // SAFETY: plain syscall, on the session it leads (`setsid`).
+        unsafe { libc::killpg(pid, libc::SIGHUP) };
+    }
 }
 
 /// Its directory, told to its terminal (OSC 7), as a shell tells it.
@@ -192,6 +236,7 @@ fn set_size(pty: &File, columns: u16, lines: u16) {
 struct PaneScreen {
     stream: UnixStream,
     ui: Arc<Mutex<Option<File>>>,
+    ui_pid: Arc<Mutex<Option<i32>>>,
     shown: Arc<Mutex<(u16, u16)>>,
     cwd: PathBuf,
 }
@@ -244,6 +289,7 @@ impl Screen for PaneScreen {
             });
         }
         let mut child = command_line.spawn().map_err(|err| err.to_string())?;
+        *self.ui_pid.lock().unwrap() = Some(child.id() as i32);
         drop(follower);
         *self.ui.lock().unwrap() = Some(leader.try_clone().map_err(|err| err.to_string())?);
         let mut reader = leader;
@@ -257,6 +303,7 @@ impl Screen for PaneScreen {
         }
         *self.ui.lock().unwrap() = None;
         let _ = child.wait();
+        *self.ui_pid.lock().unwrap() = None;
         Ok(())
     }
 }
@@ -289,6 +336,7 @@ mod tests {
         let mut screen = PaneScreen {
             stream: theirs,
             ui: ui.clone(),
+            ui_pid: Arc::new(Mutex::new(None)),
             shown: Arc::new(Mutex::new((80, 24))),
             cwd: PathBuf::from("/"),
         };
@@ -317,6 +365,33 @@ mod tests {
         read_till("/dev/tty", &mut terminal);
         assert_eq!(ran.join().unwrap(), Ok(()));
         assert!(ui.lock().unwrap().is_none(), "keys are the conversation's again");
+    }
+
+    /// Its pane closed while it runs: hung up, it ends.
+    #[test]
+    fn a_terminal_ui_hung_up() {
+        let (_terminal, theirs) = UnixStream::pair().unwrap();
+        let pid = Arc::new(Mutex::new(None));
+        let mut screen = PaneScreen {
+            stream: theirs,
+            ui: Arc::new(Mutex::new(None)),
+            ui_pid: pid.clone(),
+            shown: Arc::new(Mutex::new((80, 24))),
+            cwd: PathBuf::from("/"),
+        };
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let command: Vec<String> = ["sleep", "600"].iter().map(|s| s.to_string()).collect();
+            let _ = done.send(screen.terminal_ui(&command, &[]));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pid.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "it didn't start");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        hang_up_ui(&pid);
+        let ran = ended.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(ran, Ok(Ok(())), "it went on running");
     }
 
     #[test]

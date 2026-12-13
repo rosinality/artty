@@ -50,6 +50,8 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         // manager): the app, started from the Dock, has only macOS's.
         path: artty_core::tool_path().to_owned(),
         log: std::env::temp_dir().join(format!("artty-acp-{}.log", std::process::id())),
+        own_group: false,
+        group: None,
         artty,
     };
     let (events, rx) = mpsc::channel();

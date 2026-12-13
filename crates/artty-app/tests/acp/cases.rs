@@ -62,6 +62,10 @@ fn started() -> (Scratch, String) {
         let agents = stdout(&scratch.artty(&["agents", "--json"]));
         agents.contains("claude-acp")
     });
+    if IN_SERVER {
+        // Run by the server: no process in its tab (`artty acp` would be).
+        assert!(tab(&scratch, &pane)["process"].is_null(), "{}", tab(&scratch, &pane));
+    }
     (scratch, pane)
 }
 
@@ -483,13 +487,46 @@ fn a_when_kept_in_a_restart() {
     assert_eq!(stdout(&scratch.artty(&["when", "--list"])), "");
 }
 
-/// A tab's status, as `artty list` has it.
-fn status(scratch: &Scratch, pane: &str) -> String {
+/// A tab, as `artty list` has it.
+fn tab(scratch: &Scratch, pane: &str) -> Value {
     let out = scratch.artty(&["list", "--json"]);
     let list: Value = serde_json::from_str(&stdout(&out)).unwrap_or(Value::Null);
     let tabs = list.as_array().cloned().unwrap_or_default();
     let tab = tabs.iter().find(|t| t["id"] == pane.parse::<u64>().unwrap_or(0));
-    tab.and_then(|t| t["status"].as_str()).unwrap_or_default().to_owned()
+    tab.cloned().unwrap_or(Value::Null)
+}
+
+/// A tab's status, as `artty list` has it.
+fn status(scratch: &Scratch, pane: &str) -> String {
+    tab(scratch, pane)["status"].as_str().unwrap_or_default().to_owned()
+}
+
+/// Whether a process whose command line has `text` runs.
+fn running(text: &str) -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-fx", text])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+#[test]
+fn closed_with_what_it_started() {
+    // The adapter leaves a process of its own (as npx leaves node, and
+    // node the agent): it ends with the tab.
+    let marker = if IN_SERVER { "sleep 4711" } else { "sleep 4712" };
+    let scratch = Scratch::with_config(&config(&format!(
+        "[acp]\nclaude = \"{marker} & ARTTY_BIN='{ARTTY}' exec python3 '{ADAPTER}'\"\n"
+    )));
+    let out = scratch.artty(&["new", "--background", "--agent", "claude-acp"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let pane = stdout(&out);
+    wait_for("the agent to start", || {
+        stdout(&scratch.artty(&["agents", "--json"])).contains("claude-acp")
+    });
+    assert!(running(marker));
+    let out = scratch.artty(&["close", &pane]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    wait_for("what it started to end", || !running(marker));
 }
 
 #[test]

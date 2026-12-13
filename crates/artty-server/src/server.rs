@@ -1334,6 +1334,7 @@ impl Server {
                     env: pane_env,
                     adapters: &self.config.acp,
                     socket: &self.socket,
+                    cli_dir: self.cli_dir.as_deref(),
                 };
                 crate::conversations::start(
                     start,
