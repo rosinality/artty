@@ -949,3 +949,47 @@ fn tool_calls_content_for_apps() {
         })
     });
 }
+
+#[test]
+fn a_subagents_own_conversation_for_apps() {
+    use artty_core::conversation::{Input, Item, ToolStatus};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    let row = |shown: &artty_core::conversation::Shown| {
+        shown.items.iter().rev().find_map(|(item, i)| match i {
+            Item::Tool { child: Some(session), status, cancel, input, title, .. } if title == "Helper" => {
+                Some((item.clone(), session.clone(), *status, *cancel, input.clone()))
+            },
+            _ => None,
+        })
+    };
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "delegate"]);
+    assert_eq!(stdout(&out), "delegated", "{}", stderr(&out));
+    app.until(&pane, |shown| {
+        let Some((_, session, status, _, input)) = row(shown) else { return false };
+        let Some((_, own)) = shown.children.iter().find(|(s, _)| *s == session) else { return false };
+        let task = own.items.iter().any(|(_, i)| matches!(i, Item::User { text, .. } if text == "Look into it"));
+        let tool = own.items.iter().any(|(_, i)| matches!(i, Item::Tool { title, .. } if title == "Read notes"));
+        let words = own.items.iter().any(|(_, i)| matches!(i, Item::Agent { text } if text == "the child's own words"));
+        status == ToolStatus::Done && input.as_deref() == Some("Looks into it") && task && tool && words
+    });
+
+    // One stopped alone: its parent's turn goes on.
+    let ask = no_wait(&scratch, &pane, "delegatelong");
+    let mut item = String::new();
+    app.until(&pane, |shown| {
+        let running = row(shown).filter(|(_, _, status, cancel, _)| *status == ToolStatus::Running && *cancel);
+        if let Some((found, ..)) = &running {
+            item = found.clone();
+        }
+        running.is_some()
+    });
+    app.client.conversation_input(id, Input::Cancel { item: Some(item) }).unwrap();
+    let out = scratch.artty(&["ask", "--result", &ask, "--timeout", "20"]);
+    assert_eq!(stdout(&out), "delegation stopped", "{}", stderr(&out));
+    app.until(&pane, |shown| row(shown).is_some_and(|(_, _, status, cancel, _)| status == ToolStatus::Cancelled && !cancel));
+}

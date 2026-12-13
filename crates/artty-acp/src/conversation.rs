@@ -161,9 +161,34 @@ pub enum Event {
         entries: Vec<(String, String)>,
     },
     /// A subagent (a session of its own), new or changed.
+    /// A subagent: what's changed of it (`None`: not said). Its own
+    /// conversation comes as [`Event::Child`].
     Subagent {
         session: String,
-        title: String,
+        title: Option<String>,
+        description: Option<String>,
+        /// Its state (`running`, `idle`, …) and why it stopped, if idle.
+        state: Option<(String, Option<String>)>,
+        cancel: Option<bool>,
+    },
+    /// Something of a subagent's own conversation (`session`): the events a
+    /// conversation has (its messages, tool calls, plans, …), its
+    /// [`Event::State`] and its [`Event::SessionMessage`]s.
+    Child {
+        session: String,
+        event: Box<Event>,
+    },
+    /// A subagent's own state (`running`, `idle`, …), and why it stopped.
+    State {
+        state: String,
+        stop: Option<String>,
+    },
+    /// A message between sessions: the task a subagent was given, its
+    /// report back (`from`: the session it's from).
+    SessionMessage {
+        id: String,
+        text: String,
+        from: Option<String>,
     },
     /// It asks permission: answered by [`Conversation::decide`] (or
     /// cancelled with the turn).
@@ -298,6 +323,9 @@ pub struct Conversation {
     /// id `elicitation/complete` names them, the question's.
     #[serde(default)]
     opened: Vec<(String, Value)>,
+    /// The subagents' sessions known, and whether each can be stopped alone.
+    #[serde(default)]
+    children: HashMap<String, bool>,
     /// Terminals' output split inside a character: its first bytes, till
     /// the rest comes.
     #[serde(default)]
@@ -333,6 +361,7 @@ impl Conversation {
             questions: Vec::new(),
             opened: Vec::new(),
             split: HashMap::new(),
+            children: HashMap::new(),
             title: None,
             working_on_load: false,
             replayed: None,
@@ -563,11 +592,17 @@ impl Conversation {
             },
             (Some(method), Some(id)) => self.requested(&method, id.clone(), &message["params"]),
             (Some(method), None) if method == "session/update" => {
-                // Another session's (a subagent's): not this conversation's.
+                // Another session's: a subagent's own (else not this one's).
                 let session = message.pointer("/params/sessionId").and_then(Value::as_str);
-                if let (Some(theirs), Some(ours)) = (session, self.session.as_deref())
+                // (Resumed: its id is known before the adapter says it.)
+                let ours = self.session.as_deref().or(self.setup.resume.as_deref());
+                if let (Some(theirs), Some(ours)) = (session, ours)
                     && theirs != ours
                 {
+                    let theirs = theirs.to_owned();
+                    if self.children.contains_key(&theirs) {
+                        self.child(&theirs, &message["params"]["update"]);
+                    }
                     return;
                 }
                 self.update(&message["params"]["update"])
@@ -1057,17 +1092,20 @@ impl Conversation {
     }
 
     /// Stop tool call `id` alone (v2's `tool_call/cancel`, for one that
-    /// said it can be).
-    pub fn cancel_tool(&mut self, id: &str) {
-        if let (Some(session), 2..) = (self.session.clone(), self.version) {
+    /// said it can be), of subagent `child`'s session, or this one's.
+    pub fn cancel_tool(&mut self, child: Option<&str>, id: &str) {
+        let session = child.map(str::to_owned).or(self.session.clone());
+        if let (Some(session), 2..) = (session, self.version) {
             let params = json!({ "sessionId": session, "toolCallId": id });
             self.request("tool_call/cancel", params, Asked::Other);
         }
     }
 
-    /// Stop the agent's terminal `id` (v2's `terminal/cancel`).
-    pub fn cancel_terminal(&mut self, id: &str) {
-        if let (Some(session), 2..) = (self.session.clone(), self.version) {
+    /// Stop the agent's terminal `id` (v2's `terminal/cancel`), of subagent
+    /// `child`'s session, or this one's.
+    pub fn cancel_terminal(&mut self, child: Option<&str>, id: &str) {
+        let session = child.map(str::to_owned).or(self.session.clone());
+        if let (Some(session), 2..) = (session, self.version) {
             let params = json!({ "sessionId": session, "terminalId": id });
             self.request("terminal/cancel", params, Asked::Other);
         }
@@ -1097,12 +1135,124 @@ impl Conversation {
 
     fn subagent(&mut self, update: &Value) {
         let Some(session) = update.get("sessionId").and_then(Value::as_str) else { return };
-        let title = update
-            .get("title")
-            .or_else(|| update.get("description"))
-            .and_then(Value::as_str)
-            .unwrap_or("a subagent");
-        self.events.push(Event::Subagent { session: session.to_owned(), title: title.to_owned() });
+        let text = |key: &str| update.get(key).and_then(Value::as_str).map(str::to_owned);
+        let state = update.get("state").filter(|s| !s.is_null()).and_then(|s| {
+            let state = s.get("state").and_then(Value::as_str)?.to_owned();
+            Some((state, s.get("stopReason").and_then(Value::as_str).map(str::to_owned)))
+        });
+        let cancel =
+            update.get("capabilities").map(|c| c.get("cancel").is_some_and(|c| !c.is_null()));
+        let known = self.children.entry(session.to_owned()).or_insert(false);
+        if let Some(cancel) = cancel {
+            *known = cancel;
+        }
+        self.events.push(Event::Subagent {
+            session: session.to_owned(),
+            title: text("title"),
+            description: text("description"),
+            state,
+            cancel,
+        });
+    }
+
+    /// An update of a subagent's own session: its events, as [`Event::Child`].
+    fn child(&mut self, session: &str, update: &Value) {
+        let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or_default();
+        let text = |key: &str| update.get(key).and_then(Value::as_str).map(str::to_owned);
+        let from = self.events.len();
+        match kind {
+            "agent_message_chunk" => {
+                let chunk = update.pointer("/content/text").and_then(Value::as_str).unwrap_or("");
+                self.events.push(Event::Chunk {
+                    id: text("messageId"),
+                    text: chunk.to_owned(),
+                    new_message: false,
+                });
+            },
+            "agent_message" => {
+                let Some(id) = text("messageId") else { return };
+                let whole = content_text(update.get("content"));
+                self.events.push(Event::Message { id, text: whole, new_message: true });
+            },
+            "tool_call" | "tool_call_update" => {
+                let Some(id) = text("toolCallId") else { return };
+                self.events.push(Event::Tool {
+                    id,
+                    title: text("title").unwrap_or_default(),
+                    kind: text("kind"),
+                    status: text("status"),
+                    input: update.get("rawInput").and_then(input_summary),
+                    content: update.get("content").and_then(Value::as_array).map(|c| pieces(c)),
+                    cancel: update
+                        .get("capabilities")
+                        .map(|c| c.get("cancel").is_some_and(|c| !c.is_null())),
+                });
+            },
+            "tool_call_content_chunk" => {
+                let (Some(id), Some(piece)) =
+                    (text("toolCallId"), update.get("content").and_then(piece))
+                else {
+                    return;
+                };
+                self.events.push(Event::ToolChunk { id, piece });
+            },
+            "terminal_update" => self.terminal(update),
+            "terminal_output_chunk" => {
+                let Some(id) = text("terminalId") else { return };
+                let data = update.get("data").and_then(Value::as_str).unwrap_or_default();
+                let chunk = self.output(&id, data, false);
+                self.events.push(Event::TerminalChunk { id, text: chunk });
+            },
+            "plan" | "plan_update" => self.plan(update),
+            "subagent_update" => self.subagent(update),
+            "session_info_update" => {
+                if let Some(title) = text("title") {
+                    self.events.push(Event::Title(title));
+                }
+            },
+            "state_update" => {
+                let Some(state) = text("state") else { return };
+                self.events.push(Event::State { state, stop: text("stopReason") });
+            },
+            // What it was given: the task, or a message from another session.
+            "session_message" | "user_message" => {
+                let Some(id) = text("messageId") else { return };
+                let body = content_text(update.get("content"));
+                self.events.push(Event::SessionMessage {
+                    id,
+                    text: body,
+                    from: text("senderSessionId"),
+                });
+            },
+            "session_message_chunk" | "user_message_chunk" => {
+                let Some(id) = text("messageId") else { return };
+                let body = update
+                    .pointer("/content/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.events.push(Event::SessionMessage {
+                    id,
+                    text: body,
+                    from: text("senderSessionId"),
+                });
+            },
+            _ => {},
+        }
+        let events: Vec<Event> = self.events.drain(from..).collect();
+        for event in events {
+            // (A subagent's own subagent: its parent's child, as it's known.)
+            let session = session.to_owned();
+            self.events.push(Event::Child { session, event: Box::new(event) });
+        }
+    }
+
+    /// Stop subagent `session` alone (its own `session/cancel`, for one that
+    /// said it can be).
+    pub fn cancel_child(&mut self, session: &str) {
+        if self.version >= 2 && self.children.get(session) == Some(&true) {
+            self.notify("session/cancel", json!({ "sessionId": session }));
+        }
     }
 
     /// The conversation so far, replayed as it's loaded: told for its data
@@ -1455,6 +1605,11 @@ mod tests {
         json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "s1", "update": update } })
     }
 
+    /// `update`, of session `session`.
+    fn update_of(session: &str, body: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": session, "update": body } })
+    }
+
     fn chunk(id: &str, text: &str) -> Value {
         update(json!({
             "sessionUpdate": "agent_message_chunk",
@@ -1718,7 +1873,7 @@ mod tests {
         assert_eq!(out[0].1["params"]["sessionId"], "old");
         assert_eq!(c.phase(), Phase::Loading);
         // The replay: told as such, for its data only.
-        c.receive(&chunk("m1", "said before"));
+        c.receive(&update_of("old", json!({ "sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": { "type": "text", "text": "said before" } })));
         c.receive(&answer(2, Value::Null));
         assert_eq!(
             quiet(c.events()),
@@ -1947,16 +2102,22 @@ mod tests {
         let out = sent(&mut c);
         assert_eq!(out[0].0, "session/resume");
         assert_eq!(out[0].1["params"]["replayFrom"], json!({ "type": "start" }));
-        c.receive(&update(json!({
-            "sessionUpdate": "user_message",
-            "messageId": "u1",
-            "content": [{ "type": "text", "text": "before" }],
-        })));
-        c.receive(&chunk("m1", "said "));
-        c.receive(&chunk("m1", "before"));
-        c.receive(&update(json!({ "sessionUpdate": "replay_complete" })));
+        c.receive(&update_of(
+            "old",
+            json!({
+                "sessionUpdate": "user_message",
+                "messageId": "u1",
+                "content": [{ "type": "text", "text": "before" }],
+            }),
+        ));
+        c.receive(&update_of("old", json!({ "sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": { "type": "text", "text": "said " } })));
+        c.receive(&update_of("old", json!({ "sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": { "type": "text", "text": "before" } })));
+        c.receive(&update_of("old", json!({ "sessionUpdate": "replay_complete" })));
         // Its state now: still at work.
-        c.receive(&state("running", None));
+        c.receive(&update_of(
+            "old",
+            json!({ "sessionUpdate": "state_update", "state": "running" }),
+        ));
         c.receive(&answer(2, json!({})));
         let out = sent(&mut c);
         assert_eq!(out[0].0, "session/set_config_option");
@@ -1995,6 +2156,7 @@ mod tests {
         let mut c = ready_v2();
         c.prompt("delegate".into());
         sent(&mut c);
+        c.events();
         c.receive(&update(json!({
             "sessionUpdate": "subagent_update",
             "sessionId": "child-1",
@@ -2008,9 +2170,80 @@ mod tests {
             }},
         }));
         assert_eq!(c.phase(), Phase::Working(true));
-        let subagent =
-            Event::Subagent { session: "child-1".into(), title: "Test investigator".into() };
-        assert!(quiet(c.events()).contains(&subagent));
+        let events = quiet(c.events());
+        assert_eq!(
+            events[0],
+            Event::Subagent {
+                session: "child-1".into(),
+                title: Some("Test investigator".into()),
+                description: None,
+                state: None,
+                cancel: None,
+            }
+        );
+        // Its own state: its, as a child's event.
+        assert_eq!(
+            events[1],
+            Event::Child {
+                session: "child-1".into(),
+                event: Box::new(Event::State {
+                    state: "idle".into(),
+                    stop: Some("end_turn".into())
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn a_subagents_own_conversation() {
+        let mut c = ready_v2();
+        c.prompt("delegate".into());
+        sent(&mut c);
+        c.events();
+        let child = |update: Value| json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "child-1", "update": update } });
+        c.receive(&update(json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-1",
+            "title": "Helper",
+            "description": "Looks into it",
+            "state": { "state": "running" },
+            "capabilities": { "cancel": {} },
+        })));
+        c.receive(&child(json!({
+            "sessionUpdate": "session_message", "messageId": "m0", "senderSessionId": "s1",
+            "recipientSessionId": "child-1", "content": [{ "type": "text", "text": "Find out why" }],
+        })));
+        c.receive(&child(json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "ct1", "title": "Read a.rs", "status": "completed",
+        })));
+        c.receive(&child(json!({
+            "sessionUpdate": "agent_message_chunk", "messageId": "cm1", "content": { "type": "text", "text": "found it" },
+        })));
+        // Not known as a subagent: not this conversation's at all.
+        c.receive(&json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "other", "update": {
+            "sessionUpdate": "agent_message_chunk", "messageId": "x", "content": { "type": "text", "text": "?" },
+        }}}));
+        let events = quiet(c.events());
+        let inner: Vec<&Event> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Child { session, event } if session == "child-1" => Some(event.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(inner[0], Event::SessionMessage { text, from: Some(_), .. } if text == "Find out why")
+        );
+        assert!(matches!(inner[1], Event::Tool { title, .. } if title == "Read a.rs"));
+        assert!(matches!(inner[2], Event::Chunk { text, .. } if text == "found it"));
+        assert_eq!(events.len(), 4, "{events:?}");
+        // Its stop, alone.
+        c.cancel_child("child-1");
+        assert_eq!(
+            sent(&mut c)[0].1,
+            json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "child-1" } })
+        );
+        assert_eq!(c.phase(), Phase::Working(true));
     }
 
     #[test]
@@ -2263,11 +2496,11 @@ mod tests {
             c.events().into_iter().filter(|e| matches!(e, Event::Tool { .. })).collect();
         assert!(tools.is_empty());
         // Its stop, alone.
-        c.cancel_tool("t1");
+        c.cancel_tool(None, "t1");
         let out = sent(&mut c);
         assert_eq!(out[0].0, "tool_call/cancel");
         assert_eq!(out[0].1["params"], json!({ "sessionId": "s1", "toolCallId": "t1" }));
-        c.cancel_terminal("term-1");
+        c.cancel_terminal(None, "term-1");
         assert_eq!(sent(&mut c)[0].0, "terminal/cancel");
     }
 

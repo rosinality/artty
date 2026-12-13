@@ -378,6 +378,26 @@ them (either may come first), their output sent to apps as it's added
 `tool_call/cancel` or `terminal/cancel`, for what said it can be stopped
 (`capabilities.cancel`).
 
+### Subagents
+
+A subagent is a row (its title, what it was asked to do, its state; Stop,
+if it can be stopped alone) that opens to its own conversation, shown as
+its parent's is (indented, under a line), its tool calls opening as
+theirs do; at work and closed, its last line. The data: `subagent_update`
+(title, description, its state, `capabilities.cancel`: what it leaves out
+stays as it was), and the updates of a known subagent's own session (its
+messages, tool calls and their terminals, plans, its own state, and
+`session_message`: the task it was given, its report), as
+`Event::Child`, told through that child's own `Told`, as
+`Change::Child`, kept within its parent's conversation
+(`Shown::children`, carried across a takeover with it). A session not
+known as a subagent's isn't this conversation's. A resume's replay knows
+the resumed session's id before the adapter says it, so a subagent's
+replayed updates go to it. Stop sends the subagent's own `session/cancel`;
+Stop on a tool call in its conversation, `tool_call/cancel` or
+`terminal/cancel` in its session. A subagent's permission requests and
+questions are shown in its parent's conversation, where they're answered.
+
 The artty-code app stays for now, as a window of conversations alone.
 What's next is polish, in rounds, in artty: layout and type, tool calls
 that open, streaming (pinned to the end unless scrolled up), the box,

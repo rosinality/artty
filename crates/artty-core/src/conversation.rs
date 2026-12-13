@@ -46,6 +46,12 @@ pub enum Change {
     },
     /// The conversation's title, as the agent named it.
     Title(String),
+    /// A change to a subagent's own conversation (`session`, its session's
+    /// id), kept within this one's.
+    Child {
+        session: String,
+        change: Box<Change>,
+    },
     /// A terminal's output, in tool call `id`: added to what it showed, or in
     /// place of it (`whole`); and its exit, once it has.
     Output {
@@ -263,6 +269,10 @@ pub struct Shown {
     pub state: Option<State>,
     /// Its items in order, by id.
     pub items: Vec<(String, Item)>,
+    /// Its subagents' own conversations, by their sessions' ids (each shown
+    /// by the item that started it: a tool call naming it its `child`).
+    #[serde(default)]
+    pub children: Vec<(String, Shown)>,
 }
 
 impl Shown {
@@ -289,6 +299,16 @@ impl Shown {
                 }
             },
             Change::Title(title) => self.title = Some(title.clone()),
+            Change::Child { session, change } => {
+                let at = match self.children.iter().position(|(s, _)| s == session) {
+                    Some(at) => at,
+                    None => {
+                        self.children.push((session.clone(), Shown::default()));
+                        self.children.len() - 1
+                    },
+                };
+                self.children[at].1.apply(change);
+            },
             Change::Output { id, terminal, text, whole, exit } => {
                 let Some((_, Item::Tool { content, .. })) = self.items.iter_mut().find(|(i, _)| i == id)
                 else {
@@ -343,6 +363,14 @@ impl Shown {
             self.items.iter().map(|(id, item)| Change::Item { id: id.clone(), item: item.clone() }),
         );
         changes.extend(self.state.clone().map(Change::State));
+        for (session, child) in &self.children {
+            changes.extend(
+                child
+                    .replay()
+                    .into_iter()
+                    .map(|change| Change::Child { session: session.clone(), change: Box::new(change) }),
+            );
+        }
         changes
     }
 }

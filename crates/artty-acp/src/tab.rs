@@ -694,10 +694,12 @@ impl Tab<'_> {
                     self.status(AgentState::Working, None, None);
                 }
             },
-            E::Subagent { title, .. } => {
+            // A subagent, once: its own conversation is the view's (⇧⌘V).
+            E::Subagent { title: Some(title), .. } => {
                 self.show_reply(true);
                 self.say(&format!("\x1b[2m↳ {title}\x1b[0m"));
             },
+            E::Subagent { .. } | E::Child { .. } | E::State { .. } | E::SessionMessage { .. } => {},
             // Told as data only (see `Event::Replay`).
             E::UserText { .. } | E::Replay(_) | E::Replayed => {},
             E::ToolDone { name, input, title, failed } => {
@@ -884,9 +886,26 @@ impl Tab<'_> {
                 }
             },
             // One tool call (or its terminal) alone.
+            // A subagent alone.
+            I::Cancel { item: Some(item) } if item.starts_with("s:") => {
+                self.conversation.cancel_child(&item[2..]);
+            },
+            // A tool call in a subagent's conversation: `SESSION/ITEM`.
+            I::Cancel { item: Some(item) } if item.contains('/') => {
+                let (session, item) = item.split_once('/').unwrap_or_default();
+                let target =
+                    self.told.children.get(session).and_then(|told| told.cancel_target(item));
+                match target {
+                    Some((true, tool)) => self.conversation.cancel_tool(Some(session), &tool),
+                    Some((false, terminal)) => {
+                        self.conversation.cancel_terminal(Some(session), &terminal)
+                    },
+                    None => {},
+                }
+            },
             I::Cancel { item: Some(item) } => match self.told.cancel_target(&item) {
-                Some((true, tool)) => self.conversation.cancel_tool(&tool),
-                Some((false, terminal)) => self.conversation.cancel_terminal(&terminal),
+                Some((true, tool)) => self.conversation.cancel_tool(None, &tool),
+                Some((false, terminal)) => self.conversation.cancel_terminal(None, &terminal),
                 None => {},
             },
             I::Cancel { item: None } => {
@@ -1094,6 +1113,15 @@ pub struct ToolTold {
     cancel: bool,
 }
 
+/// A subagent, as told (what an update leaves out stays as it was).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubagentTold {
+    title: String,
+    description: Option<String>,
+    status: ToolStatus,
+    cancel: bool,
+}
+
 /// A terminal of the agent's, as told.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TerminalTold {
@@ -1127,6 +1155,12 @@ pub struct Told {
     /// The questions waiting: request, item id, and the item.
     #[serde(default)]
     questions: Vec<(Value, String, Item)>,
+    /// Subagents told of, by session.
+    #[serde(default)]
+    subagents: HashMap<String, SubagentTold>,
+    /// Subagents' own conversations, as told (as this one is).
+    #[serde(default)]
+    children: HashMap<String, Told>,
     /// Tool calls told of: title, kind, status (what an update leaves out
     /// stays as it was).
     #[serde(default)]
@@ -1336,17 +1370,79 @@ impl Told {
                     .collect();
                 vec![self.item(format!("plan:{id}"), Item::Plan { entries })]
             },
-            E::Subagent { session, title } => {
-                let tool = Item::Tool {
-                    title: title.clone(),
-                    kind: Some("subagent".into()),
+            E::Subagent { session, title, description, state, cancel } => {
+                let told = self.subagents.entry(session.clone()).or_insert(SubagentTold {
+                    title: "A subagent".into(),
+                    description: None,
                     status: ToolStatus::Running,
+                    cancel: false,
+                });
+                if let Some(title) = title {
+                    told.title = title.clone();
+                }
+                if description.is_some() {
+                    told.description = description.clone();
+                }
+                if let Some(cancel) = cancel {
+                    told.cancel = *cancel;
+                }
+                if let Some((state, stop)) = state {
+                    told.status = match (state.as_str(), stop.as_deref()) {
+                        ("running" | "requires_action", _) => ToolStatus::Running,
+                        ("idle", Some("cancelled")) => ToolStatus::Cancelled,
+                        ("idle", Some("error" | "refusal")) => ToolStatus::Failed,
+                        ("idle", _) => ToolStatus::Done,
+                        _ => told.status,
+                    };
+                }
+                let tool = Item::Tool {
+                    title: told.title.clone(),
+                    kind: Some("subagent".into()),
+                    status: told.status,
                     content: Vec::new(),
                     child: Some(session.clone()),
-                    input: None,
-                    cancel: false,
+                    input: told.description.clone(),
+                    cancel: told.cancel && told.status == ToolStatus::Running,
                 };
-                vec![self.item(format!("s:{session}"), tool)]
+                let item_id = format!("s:{session}");
+                // (Not `item` but for its first: it's the same row, kept in
+                // its place.)
+                if self.said.contains(&item_id) {
+                    vec![Change::Item { id: item_id, item: tool }]
+                } else {
+                    self.said.insert(item_id.clone());
+                    vec![self.item(item_id, tool)]
+                }
+            },
+            E::Child { session, event } => {
+                let child = self.children.entry(session.clone()).or_default();
+                child
+                    .changes(event)
+                    .into_iter()
+                    .map(|change| Change::Child {
+                        session: session.clone(),
+                        change: Box::new(change),
+                    })
+                    .collect()
+            },
+            E::State { state, stop } => vec![Change::State(match state.as_str() {
+                "running" => Shown::Running,
+                "requires_action" => Shown::NeedsYou,
+                "idle" => Shown::Idle { stop: stop.clone() },
+                _ => Shown::Unknown,
+            })],
+            E::SessionMessage { id, text, from } => {
+                let item_id = format!("m:{id}");
+                let from = Some(match from {
+                    Some(_) => "its task".to_owned(),
+                    None => "given".to_owned(),
+                });
+                if self.said.contains(&item_id) {
+                    // (Its chunks: added to.)
+                    return vec![Change::Chunk { id: item_id, text: text.clone() }];
+                }
+                self.said.insert(item_id.clone());
+                vec![self.item(item_id, Item::User { text: text.clone(), from })]
             },
             E::Permission { id, title, options, .. } => {
                 let item_id = format!("p:{id}");

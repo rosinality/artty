@@ -20,8 +20,11 @@ What a prompt does, by its text:
   runlong    (v2) as run, till its terminal's stopped (terminal/cancel)
   ask        (v2) asks a question (a form: "Which color?"), answers
              "answered: CONTENT" or "no answer: ACTION"
-  delegate   (v2) starts a subagent, whose own session goes idle mid-turn,
-             then answers "delegated"
+  delegate   (v2) starts a subagent ("Helper": its task, a tool call, its
+             own words), whose own session goes idle mid-turn, then
+             answers "delegated"
+  delegatelong  (v2) as delegate, its subagent at work till it's stopped
+             alone (its own session/cancel): "delegation stopped"
   else       answers "echo: TEXT"
 A loaded (v1) or resumed (v2) conversation is replayed first, as the real
 ones do; a forked one (session/fork) isn't: it's a new conversation,
@@ -240,15 +243,29 @@ def prompt(rid, session, text):
             say(session, "answered: " + json.dumps(result.get("content"), sort_keys=True), "m-ask")
         else:
             say(session, "no answer: " + str(result.get("action")), "m-ask")
-    elif text == "delegate":
-        child = "child-of-" + session
-        update(session, {"sessionUpdate": "subagent_update", "sessionId": child, "title": "Helper"})
+    elif text in ("delegate", "delegatelong"):
+        child = f"child-{rid}-of-{session}"
+        update(session, {"sessionUpdate": "subagent_update", "sessionId": child, "title": "Helper",
+                         "description": "Looks into it", "state": {"state": "running"},
+                         "capabilities": {"cancel": {}}})
+        update(child, {"sessionUpdate": "session_message", "messageId": "task", "senderSessionId": session,
+                       "recipientSessionId": child, "content": [{"type": "text", "text": "Look into it"}]})
+        update(child, {"sessionUpdate": "tool_call_update", "toolCallId": "child-tool", "title": "Read notes",
+                       "kind": "read", "status": "completed"})
         update(child, {"sessionUpdate": "agent_message_chunk", "messageId": "c1",
                        "content": {"type": "text", "text": "the child's own words"}})
+        if text == "delegatelong":
+            while child not in stopped and not cancelled.wait(0.1):
+                pass
+            stop = "cancelled"
+        else:
+            stop = "end_turn"
         # The child's idle: not this turn's.
-        state(child, "idle", "end_turn")
+        state(child, "idle", stop)
+        update(session, {"sessionUpdate": "subagent_update", "sessionId": child,
+                         "state": {"state": "idle", "stopReason": stop}})
         time.sleep(0.3)
-        say(session, "delegated", "m-delegate")
+        say(session, "delegated" if stop == "end_turn" else "delegation stopped", "m-delegate")
     elif text == "bg":
         say(session, "started", "m-bg")
 
@@ -326,6 +343,9 @@ for line in sys.stdin:
     elif method == "tool_call/cancel":
         stopped.add(params.get("toolCallId"))
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/cancel" and params.get("sessionId", "").startswith("child-"):
+        # A subagent alone.
+        stopped.add(params["sessionId"])
     elif method == "session/cancel":
         cancelled.set()
         if v2[0]:
