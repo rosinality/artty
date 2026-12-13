@@ -15,37 +15,41 @@ impl WindowView {
         &self,
         pane: PaneId,
         shown: &Shown,
-        scroll: gpui::ScrollHandle,
+        list: gpui::ListState,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let (mark, color) = state_mark(shown.state.as_ref());
-        div()
-            .id(("conversation-items", pane as usize))
+    ) -> gpui::AnyElement {
+        if shown.items.is_empty() {
+            return div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(self.empty_view(shown))
+                .into_any_element();
+        }
+        // Only what's in view drawn: each row as it comes into it.
+        let rows = cx.processor(move |this, at: usize, _, cx| {
+            let Some(shown) = cx.global::<Shared>().conversations.get(&pane).cloned() else {
+                return div().into_any_element();
+            };
+            let row = div().px(px(14.)).pt(px(10.));
+            match shown.items.get(at) {
+                Some((id, item)) => {
+                    row.child(this.conversation_item(pane, id, item, &shown, cx)).into_any_element()
+                },
+                // Last, its state.
+                None => {
+                    let (mark, color) = state_mark(shown.state.as_ref());
+                    row.pb(px(10.))
+                        .child(div().text_size(px(12.)).text_color(ui(color)).child(mark))
+                        .into_any_element()
+                },
+            }
+        });
+        gpui::list(list, move |at, window, cx| rows(at, window, cx))
             .flex_1()
             .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .px(px(14.))
-            .py(px(10.))
-            .overflow_y_scroll()
-            .track_scroll(&scroll)
-            // Scrolled up: left where it's read.
-            .on_scroll_wheel(cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, _| {
-                if event.delta.pixel_delta(px(16.)).y > px(0.) {
-                    this.conversations.left_end.insert(pane);
-                }
-            }))
-            .children(
-                shown
-                    .items
-                    .iter()
-                    .map(|(id, item)| self.conversation_item(pane, id, item, shown, cx)),
-            )
-            .children(shown.items.is_empty().then(|| self.empty_view(shown)))
-            .when(!shown.items.is_empty(), |d| {
-                d.child(div().text_size(px(12.)).text_color(ui(color)).child(mark))
-            })
+            .into_any_element()
     }
 
     /// Nothing said yet: the agent starting, or ready, and how it's used.
@@ -119,7 +123,7 @@ impl WindowView {
                     } else {
                         "A new conversation, in a new tab, with what was said up to this message"
                     };
-                    message_link(format!("fork-{pane}-{id}"), "⑂ Fork here", &group)
+                    message_link(format!("fork-{pane}-{id}"), "⑂ Fork here")
                         .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
                         .on_click(cx.listener(move |_, _, _, cx| {
                             let input = Input::Fork { cursor: cursor.clone() };
@@ -128,12 +132,13 @@ impl WindowView {
                         }))
                 });
                 let copied = text.clone();
-                let copy = message_link(format!("copy-{pane}-{id}"), "⧉ Copy", &group).on_click(
+                let copy = message_link(format!("copy-{pane}-{id}"), "⧉ Copy").on_click(
                     cx.listener(move |_, _, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()));
                         cx.stop_propagation();
                     }),
                 );
+                let hover = group.clone();
                 div()
                     .group(group)
                     .flex()
@@ -150,7 +155,16 @@ impl WindowView {
                             .font_weight(FontWeight::MEDIUM)
                             .child(text.clone()),
                     )
-                    .child(div().flex_none().flex().child(copy).children(fork))
+                    // (Hidden, not only clear: nothing there to click.)
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .invisible()
+                            .group_hover(hover, |d| d.visible())
+                            .child(copy)
+                            .children(fork),
+                    )
                     .into_any_element()
             },
             Item::Agent { text } => {
@@ -158,7 +172,7 @@ impl WindowView {
                 // after it, a new conversation with it.
                 let group = SharedString::from(format!("message-{pane}-{id}"));
                 let copied = text.clone();
-                let copy = message_link(format!("copy-{pane}-{id}"), "⧉ Copy", &group).on_click(
+                let copy = message_link(format!("copy-{pane}-{id}"), "⧉ Copy").on_click(
                     cx.listener(move |_, _, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()));
                         cx.stop_propagation();
@@ -166,7 +180,7 @@ impl WindowView {
                 );
                 let fork = root.fork_points.iter().find(|p| p.item == id).map(|point| {
                     let cursor = point.cursor.clone();
-                    message_link(format!("fork-{pane}-{id}"), "⑂ Fork here", &group)
+                    message_link(format!("fork-{pane}-{id}"), "⑂ Fork here")
                         .tooltip(|_, cx| {
                             let tip =
                                 "A new conversation, in a new tab, with what was said up to here";
@@ -178,14 +192,26 @@ impl WindowView {
                             cx.stop_propagation();
                         }))
                 });
+                // (Over its top right, as it's pointed at: no room kept under
+                // every reply for them.)
+                let links = div()
+                    .absolute()
+                    .top(px(-8.))
+                    .right(px(0.))
+                    .flex()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(6.))
+                    .invisible()
+                    .group_hover(group.clone(), |d| d.visible().bg(ui(0x1e2430f8)))
+                    .child(copy)
+                    .children(fork);
                 div()
                     .group(group)
+                    .relative()
                     .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
                     .child(self.conversation_markdown(pane, id, text))
-                    .child(div().flex().gap(px(2.)).child(copy).children(fork))
+                    .child(links)
                     .into_any_element()
             },
             Item::Thought { text } => {
@@ -1023,21 +1049,16 @@ impl WindowView {
     }
 }
 
-/// A link of a message's (Copy, Fork here): seen while the message (its
-/// group) is pointed at.
-fn message_link(
-    id: String,
-    label: &'static str,
-    group: &SharedString,
-) -> gpui::Stateful<gpui::Div> {
+/// A link of a message's (Copy, Fork here): in a row shown while the
+/// message (its group) is pointed at.
+fn message_link(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
         .flex_none()
         .px(px(6.))
         .rounded(px(4.))
         .text_size(px(11.5))
-        .text_color(ui(0x00000000))
-        .group_hover(group.clone(), |d| d.text_color(ui(0xffffff60)))
+        .text_color(ui(0xffffff60))
         .hover(|d| d.text_color(ui(0xffffffc0)).bg(ui(0xffffff10)))
         .cursor_pointer()
         .child(label)

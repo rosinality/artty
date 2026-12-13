@@ -60,13 +60,115 @@ pub(super) struct Conversations {
     /// Tool calls opened or closed by a click (an edit starts open, the
     /// rest closed), by pane and item.
     toggled: HashSet<(PaneId, String)>,
-    scrolls: HashMap<PaneId, gpui::ScrollHandle>,
-    /// Conversations scrolled up from their ends, to read: left where they
-    /// are as more comes (the others follow it, at their ends).
-    left_end: HashSet<PaneId>,
+    /// Each conversation's items as a list that draws only what's in view
+    /// (a long conversation's thousands of lines, laid out every frame,
+    /// cost a frame hundreds of milliseconds and the app hundreds of
+    /// megabytes). At its end, it follows what comes; scrolled up, it stays.
+    lists: HashMap<PaneId, ItemsList>,
     /// Agents' messages parsed as markdown: by pane and item, with the
     /// length they were parsed at.
     parsed: std::cell::RefCell<Parsed>,
+}
+
+/// A conversation's list: its rows (the items, then its state's mark)
+/// as they were last measured, and when.
+/// (From its top: a short one starts there, not at the bottom.)
+struct ItemsList {
+    state: gpui::ListState,
+    ids: Vec<String>,
+    seen: u64,
+    width: Pixels,
+    /// Following its end; left when it's scrolled up from there.
+    pinned: bool,
+    /// Scrolled since it was last drawn (by the wheel, or a page).
+    scrolled: Rc<std::cell::Cell<bool>>,
+}
+
+impl ItemsList {
+    fn new(ids: Vec<String>, seen: u64, width: Pixels) -> Self {
+        let state = gpui::ListState::new(ids.len() + 1, gpui::ListAlignment::Top, px(600.));
+        let scrolled = Rc::new(std::cell::Cell::new(false));
+        let noted = scrolled.clone();
+        state.set_scroll_handler(move |_, _, _| noted.set(true));
+        let list = ItemsList { state, ids, seen, width, pinned: true, scrolled };
+        list.follow();
+        list
+    }
+
+    /// Whether it was at its end as last drawn.
+    fn drawn_at_end(&self) -> bool {
+        let max = self.state.max_offset_for_scrollbar().height;
+        -self.state.scroll_px_offset_for_scrollbar().y >= max - px(4.)
+    }
+
+    fn follow(&self) {
+        let end = self.state.item_count();
+        self.state.scroll_to(gpui::ListOffset { item_ix: end, offset_in_item: px(0.) });
+    }
+
+    /// To its end, to follow what comes.
+    fn go_to_end(&mut self) {
+        self.pinned = true;
+        self.follow();
+    }
+
+    /// To `item`'s top, left there.
+    fn go_to_item(&mut self, item: usize) {
+        self.pinned = false;
+        self.state.scroll_to(gpui::ListOffset { item_ix: item, offset_in_item: px(0.) });
+    }
+
+    /// Up to date with `shown`: what changed measured again (what's in
+    /// view is each frame anyway), what came added.
+    fn sync(
+        &mut self,
+        shown: &artty_core::conversation::Shown,
+        touched: Option<&crate::app_state::Touched>,
+        now: u64,
+        width: Pixels,
+    ) {
+        // Scrolled: following its end again if it's there, else left.
+        if self.scrolled.take() {
+            self.pinned = self.drawn_at_end();
+        }
+        let ids: Vec<String> = shown.items.iter().map(|(id, _)| id.clone()).collect();
+        let whole = touched.is_some_and(|t| t.whole > self.seen);
+        let added = ids.len() >= self.ids.len() && ids[..self.ids.len()] == self.ids[..];
+        if whole || !added || width != self.width {
+            // All of it measured again, where it was left (at its end,
+            // there still).
+            let top = (!self.pinned).then(|| self.state.logical_scroll_top());
+            self.state.reset(ids.len() + 1);
+            if let Some(top) = top {
+                self.state.scroll_to(top);
+            }
+        } else {
+            if let Some(touched) = touched {
+                let changed: HashSet<&str> = touched
+                    .items
+                    .iter()
+                    .filter(|&(_, &at)| at > self.seen)
+                    .map(|(id, _)| id.as_str())
+                    .collect();
+                if !changed.is_empty() {
+                    for (at, id) in self.ids.iter().enumerate() {
+                        if changed.contains(id.as_str()) {
+                            self.state.splice(at..at + 1, 1);
+                        }
+                    }
+                }
+            }
+            // The new, and the mark after them.
+            let old = self.ids.len();
+            self.state.splice(old..old + 1, ids.len() - old + 1);
+        }
+        self.ids = ids;
+        self.seen = now;
+        self.width = width;
+        if self.pinned {
+            self.follow();
+        }
+    }
 }
 
 impl WindowView {
@@ -197,7 +299,9 @@ impl WindowView {
                     let files = self.conversations.attachments.remove(&pane).unwrap_or_default();
                     crate::app_state::conversation_input(pane, Input::Send { text, files }, cx);
                     // (Sent: to its end, to follow what comes.)
-                    self.conversations.left_end.remove(&pane);
+                    if let Some(list) = self.conversations.lists.get_mut(&pane) {
+                        list.go_to_end();
+                    }
                 }
             },
             "backspace" if modifiers.platform => draft.delete_line_start(),
@@ -259,6 +363,7 @@ impl WindowView {
     /// the last, to the end (following it again).
     fn jump_to_message(&mut self, pane: PaneId, next: bool, cx: &mut Context<Self>) -> bool {
         let Some(shown) = cx.global::<Shared>().conversations.get(&pane) else { return false };
+        let Some(list) = self.conversations.lists.get_mut(&pane) else { return false };
         let mine: Vec<usize> = shown
             .items
             .iter()
@@ -266,8 +371,8 @@ impl WindowView {
             .filter(|(_, (_, item))| matches!(item, artty_core::conversation::Item::User { .. }))
             .map(|(at, _)| at)
             .collect();
-        let scroll = self.conversations.scrolls.entry(pane).or_default().clone();
-        let (top, into) = scroll.logical_scroll_top();
+        let gpui::ListOffset { item_ix: top, offset_in_item: into } =
+            list.state.logical_scroll_top();
         let target = if next {
             mine.iter().copied().find(|&at| at > top)
         } else {
@@ -275,18 +380,9 @@ impl WindowView {
             mine.iter().copied().rev().find(|&at| at < top || at == top && into > px(1.))
         };
         match target {
-            Some(at) => {
-                scroll.scroll_to_top_of_item(at);
-                self.conversations.left_end.insert(pane);
-            },
-            None if next => {
-                scroll.scroll_to_bottom();
-                self.conversations.left_end.remove(&pane);
-            },
-            None => {
-                scroll.set_offset(point(px(0.), px(0.)));
-                self.conversations.left_end.insert(pane);
-            },
+            Some(at) => list.go_to_item(at),
+            None if next => list.go_to_end(),
+            None => list.go_to_item(0),
         }
         cx.notify();
         true
@@ -294,18 +390,11 @@ impl WindowView {
 
     /// A page up or down (`down`).
     fn page(&mut self, pane: PaneId, down: bool, cx: &mut Context<Self>) -> bool {
-        let scroll = self.conversations.scrolls.entry(pane).or_default().clone();
-        let page = scroll.bounds().size.height * 0.85;
-        let offset = scroll.offset();
-        let lowest = -scroll.max_offset().height;
-        let y = if down { offset.y - page } else { offset.y + page };
-        let y = y.clamp(lowest, px(0.));
-        scroll.set_offset(point(offset.x, y));
-        if y <= lowest + px(4.) {
-            self.conversations.left_end.remove(&pane);
-        } else {
-            self.conversations.left_end.insert(pane);
-        }
+        let Some(list) = self.conversations.lists.get(&pane) else { return false };
+        let page = list.state.viewport_bounds().size.height * 0.85;
+        list.state.scroll_by(if down { page } else { -page });
+        // (Down to its end: following it again.)
+        list.scrolled.set(true);
         cx.notify();
         true
     }
@@ -324,6 +413,8 @@ impl WindowView {
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let typing = self.conversation_typing(cx);
+        let shared = cx.global::<Shared>();
+        self.conversations.lists.retain(|pane, _| shared.conversations.contains_key(pane));
         let rects: Vec<(PaneId, Rect)> = self
             .pane_rects
             .iter()
@@ -333,17 +424,24 @@ impl WindowView {
         rects
             .into_iter()
             .filter_map(|(id, r)| {
-                let shown = cx.global::<Shared>().conversations.get(&id)?.clone();
-                // At its end, it follows what comes; scrolled up, it stays
-                // (till it's scrolled back down to its end).
-                let scroll = self.conversations.scrolls.entry(id).or_default().clone();
-                let at_end = scroll.offset().y <= -scroll.max_offset().height + px(4.);
-                if at_end {
-                    self.conversations.left_end.remove(&id);
-                }
-                if !self.conversations.left_end.contains(&id) {
-                    scroll.scroll_to_bottom();
-                }
+                let shared = cx.global::<Shared>();
+                let shown = shared.conversations.get(&id)?.clone();
+                let (touched, now) = (shared.touched.get(&id), shared.conversation_changes);
+                let width = px(r.width);
+                let list = match self.conversations.lists.get_mut(&id) {
+                    Some(list) => {
+                        list.sync(&shown, touched, now, width);
+                        list
+                    },
+                    None => {
+                        let ids = shown.items.iter().map(|(id, _)| id.clone()).collect();
+                        self.conversations
+                            .lists
+                            .entry(id)
+                            .or_insert(ItemsList::new(ids, now, width))
+                    },
+                };
+                let list = list.state.clone();
                 Some(
                     div()
                         .id(("conversation", id as usize))
@@ -366,7 +464,7 @@ impl WindowView {
                             }),
                         )
                         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                        .child(self.conversation_items(id, &shown, scroll, cx))
+                        .child(self.conversation_items(id, &shown, list, cx))
                         .child(self.conversation_box(id, &shown, typing == Some(id), cx))
                         .into_any_element(),
                 )

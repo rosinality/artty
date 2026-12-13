@@ -344,6 +344,41 @@ def prompt(rid, session, text):
         update(session, {"sessionUpdate": "terminal_update", "terminalId": term, "exitStatus": exit_status})
         update(session, dict(call, sessionUpdate="tool_call_update", status=status))
         say(session, "ran", "m-run")
+    elif text.startswith("stream ") and v2[0]:
+        # A reply as a model writes it: chunks, every 30 ms (for how it's shown, not tested).
+        for i in range(int(text.split()[1])):
+            say(session, f"word{i} " + ("\n\n" if i % 40 == 39 else ""), f"m-{rid}")
+            time.sleep(0.03)
+    elif text.startswith("huge") and v2[0]:
+        # A long session's worth, at once: for how it's shown at scale, not tested.
+        rounds = int(text.split()[1]) if len(text.split()) > 1 else 100
+        for i in range(rounds):
+            update(session, {"sessionUpdate": "agent_thought_chunk", "messageId": f"th-{rid}-{i}",
+                             "content": {"type": "text", "text": f"Thinking about step {i}. " * 20}})
+            term = f"term-huge-{rid}-{i}"
+            call = {"toolCallId": f"call-huge-{rid}-{i}", "_meta": {"claudeCode": {"toolName": "Bash"}}}
+            tool(session, dict(call, title=f"cargo test step_{i}", kind="execute", status="in_progress",
+                               rawInput={"command": f"cargo test step_{i}"},
+                               content=[{"type": "terminal", "terminalId": term}]))
+            update(session, {"sessionUpdate": "terminal_update", "terminalId": term, "command": f"cargo test step_{i}"})
+            out = "".join(f"test module_{i}::case_{j} ... ok\r\n" for j in range(300))
+            update(session, {"sessionUpdate": "terminal_output_chunk", "terminalId": term,
+                             "data": base64.b64encode(out.encode()).decode()})
+            update(session, {"sessionUpdate": "terminal_update", "terminalId": term, "exitStatus": {"exitCode": 0}})
+            update(session, dict(call, sessionUpdate="tool_call_update", status="completed"))
+            path = f"/src/module_{i}.rs"
+            patch = f"diff --git a{path} b{path}\n--- a{path}\n+++ b{path}\n@@ -1,60 +1,60 @@\n" + "".join(
+                f"-    let old_{j} = {j};\n+    let new_{j} = compute({j});\n" for j in range(60))
+            tool(session, {"toolCallId": f"call-edit-huge-{rid}-{i}", "title": "Edit " + path, "kind": "edit",
+                           "status": "completed", "rawInput": {"file_path": path},
+                           "content": [{"type": "diff", "changes": [{"operation": "modify", "path": path}],
+                                        "patch": {"format": "git_patch", "text": patch}}]})
+            md = (f"## Step {i}\n\nI changed `module_{i}` so the tests pass. " + "More words here. " * 30 +
+                  "\n\n```rust\n" + "".join(f"fn f_{j}() -> u32 {{ {j} }}\n" for j in range(15)) + "```\n\n"
+                  "- one\n- two\n- three\n")
+            update(session, {"sessionUpdate": "agent_message", "messageId": f"m-{rid}-{i}",
+                             "content": [{"type": "text", "text": md}]})
+        say(session, "done with all of it", f"m-{rid}")
     elif text.startswith("long") and v2[0]:
         # Everything at its longest: for how it's shown, not tested.
         para = ("The quick brown fox jumps over the lazy dog while the build keeps running in the "
