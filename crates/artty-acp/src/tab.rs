@@ -340,6 +340,9 @@ pub fn resume(
     for waiting in tab.conversation.permissions_waiting() {
         tab.happened(waiting);
     }
+    for waiting in tab.conversation.questions_waiting() {
+        tab.happened(waiting);
+    }
     tab.prompt_line();
     finish(tab, rx);
     Ok(())
@@ -664,6 +667,31 @@ impl Tab<'_> {
                     self.say(&format!("\x1b[2m{mark} {text}\x1b[0m"));
                 }
             },
+            E::Question { message, fields, url, .. } => {
+                self.show_reply(true);
+                self.say(&format!("\x1b[33m? {message}\x1b[0m"));
+                for field in &fields {
+                    let title = field.title.as_deref().or(field.description.as_deref());
+                    if let artty_core::conversation::FieldKind::Choice { options, .. } = &field.kind
+                    {
+                        let titles: Vec<&str> = options.iter().map(|o| o.1.as_str()).collect();
+                        let title = title.map(|t| format!("{t}: ")).unwrap_or_default();
+                        self.say(&format!("\x1b[2m  {title}{}\x1b[0m", titles.join(" / ")));
+                    }
+                }
+                if let Some(url) = &url {
+                    self.say(&format!("\x1b[2m  {url}\x1b[0m"));
+                }
+                self.say("\x1b[2m  (answer it in artty's conversation view, ⇧⌘V; Esc stops the turn)\x1b[0m");
+                let first = message.lines().next().unwrap_or_default().to_owned();
+                self.status(AgentState::Waiting, Some(format!("Asks: {first}")), None);
+            },
+            E::QuestionAnswered { said, .. } => {
+                self.say(&format!("\x1b[2m  — {said}\x1b[0m"));
+                if matches!(self.conversation.phase(), Phase::Working(_)) {
+                    self.status(AgentState::Working, None, None);
+                }
+            },
             E::Subagent { title, .. } => {
                 self.show_reply(true);
                 self.say(&format!("\x1b[2m↳ {title}\x1b[0m"));
@@ -862,8 +890,12 @@ impl Tab<'_> {
                 self.conversation.decide_option(&Value::from(request), &choice)
             },
             I::SetOption { id, value } => self.conversation.set(&id, &value),
-            // (Not yet: questions; the terminal UI is ^T in its tab.)
-            I::Answer { .. } | I::HandOff => {},
+            I::Answer { request, action, content } => {
+                let content = content.and_then(|c| serde_json::from_str(&c).ok());
+                self.conversation.answer(&Value::from(request), &action, content);
+            },
+            // (The terminal UI is ^T in its tab.)
+            I::HandOff => {},
         }
         self.flush();
     }
@@ -1063,6 +1095,9 @@ pub struct Told {
     /// The permission requests waiting: request, item id, title.
     #[serde(default)]
     permissions: Vec<(Value, String, String)>,
+    /// The questions waiting: request, item id, and the item.
+    #[serde(default)]
+    questions: Vec<(Value, String, Item)>,
     /// Tool calls told of: title, kind, status (what an update leaves out
     /// stays as it was).
     #[serde(default)]
@@ -1224,6 +1259,33 @@ impl Told {
                 let mut changes = self.permission_decided(None, "cancelled");
                 changes.push(Change::State(Shown::Idle { stop: Some(how.clone()) }));
                 changes
+            },
+            E::Question { id, message, fields, url } => {
+                let item_id = format!("q:{id}");
+                let item = Item::Question {
+                    request: id.as_u64().unwrap_or(0),
+                    message: message.clone(),
+                    fields: fields.clone(),
+                    url: url.clone(),
+                    answered: None,
+                };
+                self.questions.push((id.clone(), item_id.clone(), item.clone()));
+                vec![self.item(item_id, item), Change::State(Shown::NeedsYou)]
+            },
+            E::QuestionAnswered { id, action, said } => {
+                let Some(at) = self.questions.iter().position(|(q, _, _)| q == id) else {
+                    return Vec::new();
+                };
+                let (_, item_id, mut item) = self.questions.remove(at);
+                if let Item::Question { answered, .. } = &mut item {
+                    *answered = Some((action.clone(), said.clone()));
+                }
+                // (A page opened: kept, till its work's done.)
+                if action == "accept" && matches!(&item, Item::Question { url: Some(_), .. }) {
+                    self.questions.push((id.clone(), item_id.clone(), item.clone()));
+                }
+                // (Not `item`: it changes one told before, not the last.)
+                vec![Change::Item { id: item_id, item }]
             },
             E::Title(title) => vec![Change::Title(title.clone())],
             E::Replay(event) => self.changes(event),

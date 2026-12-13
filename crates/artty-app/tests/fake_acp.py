@@ -15,6 +15,8 @@ What a prompt does, by its text:
   which      answers "session: ID", the conversation it was given
   pid        answers "pid: PID", its process's
   later      answers "echo: later", two seconds after "echo: "
+  ask        (v2) asks a question (a form: "Which color?"), answers
+             "answered: CONTENT" or "no answer: ACTION"
   delegate   (v2) starts a subagent, whose own session goes idle mid-turn,
              then answers "delegated"
   else       answers "echo: TEXT"
@@ -187,6 +189,21 @@ def prompt(rid, session, text):
         say(session, "echo: ", "m-later")
         time.sleep(2)
         say(session, "later", "m-later")
+    elif text == "ask" and v2[0]:
+        # A question, as Claude Code's AskUserQuestion asks one.
+        state(session, "requires_action")
+        schema = {"type": "object", "properties": {
+            "question_0": {"type": "string", "title": "Color", "oneOf": [
+                {"const": "red", "title": "red"}, {"const": "blue", "title": "blue"}]},
+            "question_0_custom": {"type": "string", "title": "Other"}}}
+        answer = ask("elicitation/create", {"sessionId": session, "mode": "form",
+                                            "message": "Which color?", "requestedSchema": schema})
+        result = (answer or {}).get("result") or {}
+        state(session, "running")
+        if result.get("action") == "accept":
+            say(session, "answered: " + json.dumps(result.get("content"), sort_keys=True), "m-ask")
+        else:
+            say(session, "no answer: " + str(result.get("action")), "m-ask")
     elif text == "delegate":
         child = "child-of-" + session
         update(session, {"sessionUpdate": "subagent_update", "sessionId": child, "title": "Helper"})

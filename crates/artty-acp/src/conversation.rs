@@ -47,6 +47,11 @@ pub struct Setup {
     /// agree to less.
     #[serde(default)]
     pub version: u8,
+    /// Its owner shows the agent's questions (v2 elicitations: forms, pages
+    /// to open) and answers them: said so, the agent asks them (Claude
+    /// Code's AskUserQuestion is left out otherwise).
+    #[serde(default)]
+    pub questions: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +167,22 @@ pub enum Event {
     Interrupted {
         how: String,
     },
+    /// A question of the agent's (an elicitation): a form (`fields`), or a
+    /// page to open (`url`). Answered by [`Conversation::answer`].
+    Question {
+        id: Value,
+        message: String,
+        fields: Vec<artty_core::conversation::Field>,
+        url: Option<String>,
+    },
+    /// A question answered (`accept`, `decline`, `cancel`: by the user, or
+    /// withdrawn by the agent), or its page's work done (`completed`), and
+    /// what was answered, as it's shown.
+    QuestionAnswered {
+        id: Value,
+        action: String,
+        said: String,
+    },
     /// The conversation's title, as the agent named it.
     Title(String),
     /// What the conversation said before, replayed as it's resumed: for
@@ -197,6 +218,17 @@ fn one() -> u8 {
     1
 }
 
+/// A question waiting (see [`Event::Question`]).
+#[derive(Clone, Serialize, Deserialize)]
+struct Question {
+    id: Value,
+    message: String,
+    fields: Vec<artty_core::conversation::Field>,
+    url: Option<String>,
+    /// A page's: what `elicitation/complete` names it by.
+    elicitation: Option<String>,
+}
+
 /// It's all its state: serialized, it carries on in another process (a
 /// new server build taking over), what to send and what happened aside
 /// (taken by then).
@@ -220,6 +252,13 @@ pub struct Conversation {
     /// The permission requests waiting, oldest first.
     #[serde(default)]
     permissions: Vec<Permission>,
+    /// The questions waiting, oldest first.
+    #[serde(default)]
+    questions: Vec<Question>,
+    /// Pages opened (questions accepted) whose work isn't done yet: by the
+    /// id `elicitation/complete` names them, the question's.
+    #[serde(default)]
+    opened: Vec<(String, Value)>,
     title: Option<String>,
     /// v2: it said it's at work while it was being loaded (resumed mid-turn).
     #[serde(default)]
@@ -248,6 +287,8 @@ impl Conversation {
             doing: None,
             tools: HashMap::new(),
             permissions: Vec::new(),
+            questions: Vec::new(),
+            opened: Vec::new(),
             title: None,
             working_on_load: false,
             replayed: None,
@@ -298,6 +339,48 @@ impl Conversation {
         !self.permissions.is_empty()
     }
 
+    /// The questions waiting, as [`Event::Question`] told them.
+    pub fn questions_waiting(&self) -> Vec<Event> {
+        self.questions
+            .iter()
+            .map(|q| Event::Question {
+                id: q.id.clone(),
+                message: q.message.clone(),
+                fields: q.fields.clone(),
+                url: q.url.clone(),
+            })
+            .collect()
+    }
+
+    /// Answer the question `id` (if it still waits): `accept` with
+    /// `content` (its fields' values), `decline`, or `cancel`.
+    pub fn answer(&mut self, id: &Value, action: &str, content: Option<Value>) {
+        let Some(at) = self.questions.iter().position(|q| &q.id == id) else { return };
+        let question = self.questions.remove(at);
+        let action = match action {
+            "accept" | "decline" => action,
+            _ => "cancel",
+        };
+        let mut result = json!({ "action": action });
+        if let (Some(content), "accept") = (&content, action)
+            && question.url.is_none()
+        {
+            result["content"] = content.clone();
+        }
+        self.reply(&question.id, result);
+        if action == "accept"
+            && let Some(elicitation) = question.elicitation.clone()
+        {
+            self.opened.push((elicitation, question.id.clone()));
+        }
+        let said = match (action, &question.url, &content) {
+            ("accept", Some(url), _) => format!("opened {url}"),
+            ("accept", None, Some(content)) => said(&question.fields, content),
+            (action, ..) => action.to_owned(),
+        };
+        self.events.push(Event::QuestionAnswered { id: question.id, action: action.into(), said });
+    }
+
     /// The permission requests waiting, as [`Event::Permission`] told them.
     pub fn permissions_waiting(&self) -> Vec<Event> {
         self.permissions
@@ -321,13 +404,20 @@ impl Conversation {
         self.asked.clear();
         self.phase = Phase::Starting;
         self.permissions.clear();
+        self.questions.clear();
+        self.opened.clear();
         self.initialize(self.setup.version.max(1));
     }
 
     fn initialize(&mut self, version: u8) {
         let params = if version >= 2 {
             let info = json!({ "name": "artty", "version": env!("CARGO_PKG_VERSION") });
-            json!({ "protocolVersion": 2, "info": info, "capabilities": {} })
+            let capabilities = if self.setup.questions {
+                json!({ "elicitation": { "form": {}, "url": {} } })
+            } else {
+                json!({})
+            };
+            json!({ "protocolVersion": 2, "info": info, "capabilities": capabilities })
         } else {
             let capabilities = json!({
                 "fs": { "readTextFile": false, "writeTextFile": false },
@@ -440,8 +530,23 @@ impl Conversation {
             },
             // A request of the agent's withdrawn (v2): a permission request
             // no longer needed.
+            (Some(method), None) if method == "elicitation/complete" => {
+                let elicitation = message.pointer("/params/elicitationId").and_then(Value::as_str);
+                if let Some(at) =
+                    self.opened.iter().position(|(e, _)| Some(e.as_str()) == elicitation)
+                {
+                    let (_, id) = self.opened.remove(at);
+                    let (action, said) = ("completed".to_owned(), "done".to_owned());
+                    self.events.push(Event::QuestionAnswered { id, action, said });
+                }
+            },
             (Some(method), None) if method == "$/cancel_request" => {
                 let id = &message["params"]["requestId"];
+                // A question no longer needed: dismissed, answered `cancel`.
+                if self.questions.iter().any(|q| &q.id == id) {
+                    let id = id.clone();
+                    return self.answer(&id, "cancel", None);
+                }
                 if let Some(at) = self.permissions.iter().position(|p| &p.id == id) {
                     let permission = self.permissions.remove(at);
                     self.events.push(Event::PermissionAnswered {
@@ -469,7 +574,7 @@ impl Conversation {
         self.outgoing.push(json!({ "jsonrpc": "2.0", "method": method, "params": params }));
     }
 
-    fn answer(&mut self, id: &Value, result: Value) {
+    fn reply(&mut self, id: &Value, result: Value) {
         self.outgoing.push(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     }
 
@@ -584,6 +689,46 @@ impl Conversation {
         }
     }
 
+    /// An elicitation: a form (its schema, read into fields) or a page.
+    fn asked(&mut self, id: Value, params: &Value) {
+        let text = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
+        let message = text("message").unwrap_or_default();
+        let (fields, url, elicitation) = match params.get("mode").and_then(Value::as_str) {
+            Some("form") => match form(&params["requestedSchema"]) {
+                Ok(fields) => (fields, None, None),
+                Err(why) => {
+                    // (It can't be shown: so said, not answered for the user.)
+                    let error = json!({ "code": -32602, "message": why });
+                    self.outgoing.push(json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+                    return;
+                },
+            },
+            Some("url") => {
+                let Some(url) =
+                    text("url").filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                else {
+                    let error = json!({ "code": -32602, "message": "no URL to open" });
+                    self.outgoing.push(json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+                    return;
+                };
+                (Vec::new(), Some(url), text("elicitationId"))
+            },
+            _ => {
+                let error = json!({ "code": -32602, "message": "a mode artty doesn't show" });
+                self.outgoing.push(json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+                return;
+            },
+        };
+        self.questions.push(Question {
+            id: id.clone(),
+            message: message.clone(),
+            fields: fields.clone(),
+            url: url.clone(),
+            elicitation,
+        });
+        self.events.push(Event::Question { id, message, fields, url });
+    }
+
     fn set_option(&mut self, session: &str, config: &str, value: &str) {
         let (method, params) = match (self.version, config) {
             (2.., _) => (
@@ -600,6 +745,9 @@ impl Conversation {
     }
 
     fn requested(&mut self, method: &str, id: Value, params: &Value) {
+        if method == "elicitation/create" && self.setup.questions {
+            return self.asked(id, params);
+        }
         if method != "session/request_permission" {
             self.refuse(&id, "not supported by artty");
             return;
@@ -663,7 +811,7 @@ impl Conversation {
             Some(option) => json!({ "outcome": "selected", "optionId": option }),
             None => json!({ "outcome": "cancelled" }),
         };
-        self.answer(&permission.id, json!({ "outcome": outcome }));
+        self.reply(&permission.id, json!({ "outcome": outcome }));
         self.events.push(Event::PermissionAnswered {
             id: permission.id,
             title: permission.title,
@@ -936,6 +1084,122 @@ impl Conversation {
             self.send_prompt(text);
         }
     }
+}
+
+/// A choice's option: its value, title, description.
+type Choice = (String, String, Option<String>);
+
+/// A form's schema (a flat object's properties) as fields; an error if it
+/// can't be shown (a required field of a kind not known, a choice with both
+/// `enum` and `oneOf`, a `required` naming no field).
+fn form(schema: &Value) -> Result<Vec<artty_core::conversation::Field>, String> {
+    use artty_core::conversation::{Field, FieldKind};
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let properties = schema.get("properties").and_then(Value::as_object);
+    if let Some(missing) = required.iter().find(|r| properties.is_none_or(|p| !p.contains_key(**r)))
+    {
+        return Err(format!("{missing} is required but not in the form"));
+    }
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
+    // A choice's options: `enum` values, or titled `oneOf` / `anyOf` ones.
+    let options = |v: &Value| -> Result<Option<Vec<Choice>>, String> {
+        match (
+            v.get("enum").and_then(Value::as_array),
+            v.get("oneOf").or(v.get("anyOf")).and_then(Value::as_array),
+        ) {
+            (Some(_), Some(_)) if v.get("type").is_some() && v.get("oneOf").is_some() => {
+                Err("a choice with both enum and oneOf".into())
+            },
+            (_, Some(titled)) => Ok(Some(
+                titled
+                    .iter()
+                    .filter_map(|o| {
+                        let value = o.get("const").and_then(Value::as_str)?.to_owned();
+                        let title = text(o, "title").unwrap_or_else(|| value.clone());
+                        Some((value, title, text(o, "description")))
+                    })
+                    .collect(),
+            )),
+            (Some(values), None) => Ok(Some(
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|v| (v.to_owned(), v.to_owned(), None))
+                    .collect(),
+            )),
+            (None, None) => Ok(None),
+        }
+    };
+    let mut fields = Vec::new();
+    for (key, property) in properties.into_iter().flatten() {
+        let is_required = required.contains(&key.as_str());
+        let kind = match property.get("type").and_then(Value::as_str) {
+            Some("string") => match options(property)? {
+                Some(options) => {
+                    let default = text(property, "default").into_iter().collect();
+                    FieldKind::Choice { options, multi: false, default }
+                },
+                None => FieldKind::Text { default: text(property, "default") },
+            },
+            Some("array") => match options(&property["items"])? {
+                Some(options) => {
+                    let default = property
+                        .get("default")
+                        .and_then(Value::as_array)
+                        .map(|d| d.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                        .unwrap_or_default();
+                    FieldKind::Choice { options, multi: true, default }
+                },
+                None if is_required => return Err(format!("{key}: a list of what?")),
+                None => continue,
+            },
+            Some(kind @ ("number" | "integer")) => FieldKind::Number {
+                integer: kind == "integer",
+                default: property.get("default").and_then(Value::as_f64),
+            },
+            Some("boolean") => {
+                FieldKind::Boolean { default: property.get("default").and_then(Value::as_bool) }
+            },
+            // A kind not known: left out, unless it's required.
+            _ if is_required => return Err(format!("{key}: a kind of field artty doesn't show")),
+            _ => continue,
+        };
+        fields.push(Field {
+            key: key.clone(),
+            title: text(property, "title"),
+            description: text(property, "description"),
+            required: is_required,
+            kind,
+        });
+    }
+    Ok(fields)
+}
+
+/// What was answered, as it's shown: each field answered, titled.
+fn said(fields: &[artty_core::conversation::Field], content: &Value) -> String {
+    let shown = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+        },
+        other => other.to_string(),
+    };
+    let said: Vec<String> = fields
+        .iter()
+        .filter_map(|field| {
+            let value = content.get(&field.key)?;
+            let value = shown(value);
+            (!value.is_empty()).then(|| match &field.title {
+                Some(title) => format!("{title}: {value}"),
+                None => value,
+            })
+        })
+        .collect();
+    if said.is_empty() { "answered".to_owned() } else { said.join(" · ") }
 }
 
 /// A permission request's options: id, name, kind.
@@ -1561,5 +1825,192 @@ mod tests {
         assert_eq!(out[0].0, "initialize");
         assert_eq!(out[0].1["params"]["protocolVersion"], 1);
         assert!(quiet(c.events()).is_empty());
+    }
+
+    // --- Questions (v2 elicitations) ----------------------------------------
+
+    /// Started on v2, showing questions, on `s1`.
+    fn asking() -> Conversation {
+        let mut c = Conversation::new(Setup { version: 2, questions: true, ..setup() });
+        c.start();
+        let out = sent(&mut c);
+        assert_eq!(
+            out[0].1["params"]["capabilities"]["elicitation"],
+            json!({ "form": {}, "url": {} })
+        );
+        c.receive(&answer(1, json!({ "protocolVersion": 2 })));
+        sent(&mut c);
+        c.receive(&answer(2, json!({ "sessionId": "s1" })));
+        c.events();
+        c
+    }
+
+    fn elicit(id: u64, params: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": params })
+    }
+
+    #[test]
+    fn a_question_asked_and_answered() {
+        use artty_core::conversation::FieldKind;
+        let mut c = asking();
+        c.receive(&elicit(
+            9,
+            json!({
+                "sessionId": "s1",
+                "mode": "form",
+                "message": "Which color?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "question_0": { "type": "string", "title": "Color", "oneOf": [
+                            { "const": "red", "title": "Red", "description": "warm" },
+                            { "const": "blue", "title": "Blue" },
+                        ]},
+                        "question_0_custom": { "type": "string", "title": "Other" },
+                        "count": { "type": "integer", "title": "How many" },
+                        "tags": { "type": "array", "items": { "anyOf": [
+                            { "const": "a", "title": "A" }, { "const": "b", "title": "B" },
+                        ]}},
+                        "sure": { "type": "boolean", "default": true },
+                    },
+                    "required": ["count"],
+                },
+            }),
+        ));
+        let events = quiet(c.events());
+        let Event::Question { id, message, fields, url } = &events[0] else { panic!("{events:?}") };
+        assert_eq!((id, message.as_str(), url), (&json!(9), "Which color?", &None));
+        let kinds: Vec<(&str, bool)> = fields
+            .iter()
+            .map(|f| {
+                let kind = match &f.kind {
+                    FieldKind::Choice { multi: false, .. } => "one",
+                    FieldKind::Choice { multi: true, .. } => "some",
+                    FieldKind::Text { .. } => "text",
+                    FieldKind::Number { integer: true, .. } => "integer",
+                    FieldKind::Number { .. } => "number",
+                    FieldKind::Boolean { .. } => "yes/no",
+                };
+                (kind, f.required)
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("one", false),
+                ("text", false),
+                ("integer", true),
+                ("some", false),
+                ("yes/no", false)
+            ]
+        );
+        let FieldKind::Choice { options, .. } = &fields[0].kind else { panic!() };
+        assert_eq!(options[0], ("red".into(), "Red".into(), Some("warm".into())));
+        assert!(c.questions_waiting().len() == 1);
+
+        c.answer(&json!(9), "accept", Some(json!({ "question_0": "red", "count": 2 })));
+        let out = c.outgoing();
+        assert_eq!(out[0]["id"], 9);
+        assert_eq!(
+            out[0]["result"],
+            json!({ "action": "accept", "content": { "question_0": "red", "count": 2 } })
+        );
+        assert_eq!(
+            quiet(c.events()),
+            [Event::QuestionAnswered {
+                id: json!(9),
+                action: "accept".into(),
+                said: "Color: red · How many: 2".into()
+            }]
+        );
+        assert!(c.questions_waiting().is_empty());
+    }
+
+    #[test]
+    fn forms_that_cant_be_shown_refused() {
+        let mut c = asking();
+        let schemas = [
+            json!({ "type": "object", "properties": {}, "required": ["nothing"] }),
+            json!({ "type": "object", "properties": { "x": { "type": "map" } }, "required": ["x"] }),
+            json!({ "type": "object", "properties": {
+                "x": { "type": "string", "enum": ["a"], "oneOf": [{ "const": "a", "title": "A" }] },
+            }}),
+        ];
+        for (n, schema) in schemas.into_iter().enumerate() {
+            let id = 20 + n as u64;
+            c.receive(&elicit(id, json!({ "sessionId": "s1", "mode": "form", "message": "?", "requestedSchema": schema })));
+            let out = c.outgoing();
+            assert_eq!(out[0]["error"]["code"], -32602, "{n}: {out:?}");
+        }
+        assert!(quiet(c.events()).is_empty());
+        // An optional field of a kind not known: left out, the rest shown.
+        c.receive(&elicit(30, json!({ "sessionId": "s1", "mode": "form", "message": "?", "requestedSchema": {
+            "type": "object", "properties": { "x": { "type": "map" }, "y": { "type": "string" } },
+        }})));
+        let events = quiet(c.events());
+        assert!(matches!(&events[..], [Event::Question { fields, .. }] if fields.len() == 1));
+    }
+
+    #[test]
+    fn a_question_withdrawn() {
+        let mut c = asking();
+        c.receive(&elicit(
+            9,
+            json!({ "sessionId": "s1", "mode": "form", "message": "?", "requestedSchema": {
+                "type": "object", "properties": { "y": { "type": "string" } },
+            }}),
+        ));
+        c.events();
+        c.receive(&json!({ "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "requestId": 9 } }));
+        let out = c.outgoing();
+        assert_eq!(out[0]["result"], json!({ "action": "cancel" }));
+        assert_eq!(
+            quiet(c.events()),
+            [Event::QuestionAnswered {
+                id: json!(9),
+                action: "cancel".into(),
+                said: "cancel".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_page_opened_and_done() {
+        let mut c = asking();
+        c.receive(&elicit(
+            9,
+            json!({
+                "sessionId": "s1", "mode": "url", "message": "Sign in", "elicitationId": "e1",
+                "url": "https://example.com/login",
+            }),
+        ));
+        assert!(matches!(&quiet(c.events())[..], [Event::Question { url: Some(_), .. }]));
+        c.answer(&json!(9), "accept", Some(json!({ "ignored": true })));
+        assert_eq!(c.outgoing()[0]["result"], json!({ "action": "accept" }));
+        c.events();
+        c.receive(&json!({ "jsonrpc": "2.0", "method": "elicitation/complete", "params": { "elicitationId": "e1" } }));
+        assert_eq!(
+            quiet(c.events()),
+            [Event::QuestionAnswered {
+                id: json!(9),
+                action: "completed".into(),
+                said: "done".into()
+            }]
+        );
+        // A page not to be trusted isn't one to open.
+        c.receive(&elicit(10, json!({ "sessionId": "s1", "mode": "url", "message": "?", "url": "file:///etc/passwd", "elicitationId": "e2" })));
+        assert_eq!(c.outgoing()[0]["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn questions_refused_unless_shown() {
+        let mut c = ready_v2();
+        c.receive(&elicit(
+            9,
+            json!({ "sessionId": "s1", "mode": "form", "message": "?", "requestedSchema": {
+                "type": "object", "properties": {},
+            }}),
+        ));
+        assert_eq!(c.outgoing()[0]["error"]["code"], -32601);
     }
 }

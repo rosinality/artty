@@ -826,3 +826,62 @@ fn written_to_and_answered_from_an_app() {
         matches!(&shown.state, Some(State::Idle { stop: Some(stop) }) if stop == "interrupted")
     });
 }
+
+#[test]
+fn a_question_answered_from_an_app() {
+    use artty_core::conversation::{Input, Item, State};
+    if !IN_SERVER {
+        // (`artty acp` shows no forms: the agent isn't told it may ask.)
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    let ask = no_wait(&scratch, &pane, "ask");
+    let mut request = None;
+    app.until(&pane, |shown| {
+        request = shown.items.iter().find_map(|(_, i)| match i {
+            Item::Question { request, message, fields, answered: None, .. } if message == "Which color?" => {
+                (fields.len() == 2).then_some(*request)
+            },
+            _ => None,
+        });
+        request.is_some() && matches!(shown.state, Some(State::NeedsYou))
+    });
+    // Waiting for it, as for a permission request: in artty too.
+    wait_for("it to be waiting", || stdout(&scratch.artty(&["agents", "--json"])).contains("\"waiting\""));
+    let content = Some(r#"{"question_0":"blue"}"#.to_owned());
+    let input = Input::Answer { request: request.unwrap(), action: "accept".into(), content };
+    app.client.conversation_input(id, input).unwrap();
+    let out = scratch.artty(&["ask", "--result", &ask, "--timeout", "20"]);
+    assert_eq!(stdout(&out), r#"answered: {"question_0": "blue"}"#, "{}", stderr(&out));
+    app.until(&pane, |shown| {
+        shown.items.iter().any(|(_, i)| {
+            matches!(i, Item::Question { answered: Some((action, said)), .. } if action == "accept" && said == "Color: blue")
+        })
+    });
+
+    // Declined.
+    let ask = no_wait(&scratch, &pane, "ask");
+    let mut request = None;
+    app.until(&pane, |shown| {
+        request = shown.items.iter().rev().find_map(|(_, i)| match i {
+            Item::Question { request, answered: None, .. } => Some(*request),
+            _ => None,
+        });
+        request.is_some()
+    });
+    let input = Input::Answer { request: request.unwrap(), action: "decline".into(), content: None };
+    app.client.conversation_input(id, input).unwrap();
+    let out = scratch.artty(&["ask", "--result", &ask, "--timeout", "20"]);
+    assert_eq!(stdout(&out), "no answer: decline", "{}", stderr(&out));
+
+    // Withdrawn, its turn stopped: dismissed.
+    no_wait(&scratch, &pane, "ask");
+    app.until(&pane, |shown| matches!(shown.state, Some(State::NeedsYou)));
+    app.client.conversation_input(id, Input::Cancel { item: None }).unwrap();
+    app.until(&pane, |shown| {
+        let waiting = shown.items.iter().any(|(_, i)| matches!(i, Item::Question { answered: None, .. }));
+        !waiting && matches!(shown.state, Some(State::Idle { .. }))
+    });
+}

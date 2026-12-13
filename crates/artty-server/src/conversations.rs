@@ -151,6 +151,8 @@ pub fn start(
         .unwrap_or_else(|| PathBuf::from("/"));
     setup.cwd = cwd.display().to_string();
     setup.version = start.version;
+    // (Shown and answered in the app's conversation view.)
+    setup.questions = true;
     // What a terminal gives its programs, as a PTY pane's are given it.
     let mut env = start.env;
     env.extend([

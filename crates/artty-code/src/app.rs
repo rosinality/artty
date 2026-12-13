@@ -600,11 +600,17 @@ fn item_view(item: &Item) -> Div {
         Item::Plan { entries } => div().flex().flex_col().children(
             entries.iter().map(|entry| dim(format!("{} {}", plan_mark(&entry.status), entry.text))),
         ),
-        Item::Question { text, answer, .. } => div()
-            .flex()
-            .flex_col()
-            .child(div().text_color(rgb(WAITING)).child(format!("? {text}")))
-            .children(answer.clone().map(|answer| dim(format!("  {answer}")))),
+        Item::Question { message, answered, .. } => {
+            let said = match answered {
+                Some((_, said)) => said.clone(),
+                None => "waits for an answer (in artty's conversation view)".to_owned(),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .child(div().text_color(rgb(WAITING)).child(format!("? {message}")))
+                .child(dim(format!("  {said}")))
+        },
         Item::Notice { text } => dim(text.clone()).text_size(px(12.)),
     }
 }

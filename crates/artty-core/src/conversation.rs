@@ -104,13 +104,16 @@ pub enum Item {
         options: Vec<Choice>,
         decided: Option<String>,
     },
-    /// A question of the agent's (an ACP elicitation, AskUserQuestion);
-    /// `answer` once it's answered.
+    /// A question of the agent's (an ACP elicitation: Claude Code's
+    /// AskUserQuestion, an MCP server's form): a form to fill in, or a page to
+    /// open (`url`). `answered` once it is: `accept`, `decline`, `cancel`, or
+    /// `completed` (a page's work done), with what was answered.
     Question {
         request: u64,
-        text: String,
-        options: Vec<String>,
-        answer: Option<String>,
+        message: String,
+        fields: Vec<Field>,
+        url: Option<String>,
+        answered: Option<(String, String)>,
     },
     /// Something the adapter said about the session (compacted, resumed, …).
     Notice {
@@ -140,6 +143,37 @@ pub enum ToolContent {
     Output {
         terminal: String,
         text: String,
+    },
+}
+
+/// A question's field (a property of its form).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Field {
+    /// Its name in the answer.
+    pub key: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub required: bool,
+    pub kind: FieldKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FieldKind {
+    Text {
+        default: Option<String>,
+    },
+    /// One of `options` (or several, `multi`): value, title, description.
+    Choice {
+        options: Vec<(String, String, Option<String>)>,
+        multi: bool,
+        default: Vec<String>,
+    },
+    Number {
+        integer: bool,
+        default: Option<f64>,
+    },
+    Boolean {
+        default: Option<bool>,
     },
 }
 
@@ -184,9 +218,13 @@ pub enum Input {
         request: u64,
         choice: String,
     },
+    /// Answer the question `request`: `accept` (with `content`, its fields'
+    /// values as a JSON object), `decline`, or `cancel`.
     Answer {
         request: u64,
-        text: String,
+        action: String,
+        /// JSON (as text: what this is carried in doesn't take JSON values).
+        content: Option<String>,
     },
     SetOption {
         id: String,

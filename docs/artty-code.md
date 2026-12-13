@@ -344,6 +344,22 @@ conversations (`extension::CONVERSATIONS`) and keeps them by pane
 goes to the window's input handler, then to its draft; what's sent goes to
 its server (`app_state::conversation_input`).
 
+### Questions
+
+The agent's questions (v2 `elicitation/create`: Claude Code's
+AskUserQuestion, MCP servers' forms and pages) are shown and answered in
+the conversation view. The server route says it shows forms and pages (the
+adapter leaves AskUserQuestion out otherwise); `artty acp` in a terminal
+doesn't. A form is read into fields (`conversation::Field`: text, a choice
+of one or several with their descriptions, a number, yes or no; titles,
+descriptions, defaults, required), in the order the agent wrote them; one
+that can't be shown is refused (`-32602`), not answered for the user.
+Answered with Submit (its fields' values), Decline or Dismiss; a page is
+opened (its host shown first) on consent, and its `elicitation/complete`
+noted. A question the agent withdraws (`$/cancel_request`) is dismissed.
+The pane's terminal shows the question and points to the view, and the
+pane waits in Needs you ("Asks: …").
+
 The artty-code app stays for now, as a window of conversations alone.
 What's next is polish, in rounds, in artty: layout and type, tool calls
 that open, streaming (pinned to the end unless scrolled up), the box,
