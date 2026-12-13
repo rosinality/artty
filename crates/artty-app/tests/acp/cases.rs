@@ -15,7 +15,7 @@ const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp.py");
 /// A scratch server's config, with conversations run by the server if
 /// that's what's tested.
 fn config(config: &str) -> String {
-    if IN_SERVER { format!("acp-in-server = true\n{config}") } else { config.to_owned() }
+    format!("acp-in-server = {IN_SERVER}\n{config}")
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -65,6 +65,8 @@ fn started() -> (Scratch, String) {
     if IN_SERVER {
         // Run by the server: no process in its tab (`artty acp` would be).
         assert!(tab(&scratch, &pane)["process"].is_null(), "{}", tab(&scratch, &pane));
+    } else {
+        wait_for("`artty acp` in its tab", || tab(&scratch, &pane)["process"] == "artty");
     }
     (scratch, pane)
 }

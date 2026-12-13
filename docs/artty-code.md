@@ -214,8 +214,8 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
 ## Order
 
 1. ~~The ACP client apart from the tab (`artty-acp`), `artty acp` on it.~~
-2. ~~A conversation pane in the server, behind `acp-in-server` (off by
-   default).~~ What's there:
+2. ~~A conversation pane in the server, behind `acp-in-server`.~~ What's
+   there:
    - `artty-acp::tab` is the tab, for any terminal: `artty acp` runs it
      on its own terminal, the server on a pane's (`Session::remote`, no
      PTY), in a thread of its own (`artty-server/src/conversations.rs`).
@@ -250,8 +250,10 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
      group ended first (`ended`). A hand-over called off thaws them.
    - A crash: the adapter ends with its stdin; what it started in its
      group (an agent's own children) may not, as nothing hangs it up.
-   - `acp-in-server` on by default, once the real `claude-agent-acp` has
-     run this way.
+   - ~~`acp-in-server` on by default.~~ Smoke-tested first with the real
+     `claude-agent-acp` (0.109.0): a conversation started, answered, carried
+     across a takeover (the same adapter processes after it, the
+     conversation remembered), and nothing left once the server stopped.
    - `artty acp` stays, for `acp-in-server = false`.
 4. `conversation.1` down to apps, read-only, and artty-code showing it as
    messages and tool titles; status and permission requests told to the
