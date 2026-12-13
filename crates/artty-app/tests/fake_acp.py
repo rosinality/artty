@@ -110,6 +110,13 @@ def prompt(rid, session, text):
         subprocess.run([os.environ["ARTTY_BIN"], "status", "done", "--hook", "--agent", "claude"],
                        input=event, text=True)
         say(session, "echo: hook", "m-hook")
+    elif text == "pid":
+        say(session, "pid: " + str(os.getpid()), "m-pid")
+    elif text == "later":
+        # A turn that outlasts a server handing over to a new build.
+        say(session, "echo: ", "m-later")
+        time.sleep(2)
+        say(session, "later", "m-later")
     elif text == "which":
         say(session, "session: " + session, "m-which")
     elif text == "bg":

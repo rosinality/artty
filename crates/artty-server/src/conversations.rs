@@ -20,6 +20,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -84,6 +85,40 @@ pub struct Start<'a> {
     pub cli_dir: Option<&'a Path>,
 }
 
+/// What the server keeps of a conversation pane, to hand it over.
+#[derive(Clone)]
+pub struct Handle {
+    events: Sender<Input>,
+    group: Arc<AtomicI32>,
+    pub cwd: PathBuf,
+}
+
+impl Handle {
+    /// Its conversation stopped where it can be carried on from (see
+    /// `Input::Freeze`); none if it can't be now.
+    pub fn freeze(&self) -> Option<tab::State> {
+        let (reply, state) = mpsc::channel();
+        self.events.send(Input::Freeze(reply)).ok()?;
+        state.recv_timeout(std::time::Duration::from_secs(3)).ok().flatten()
+    }
+
+    /// Carry on after `freeze` (the hand-over called off).
+    pub fn thaw(&self) {
+        let _ = self.events.send(Input::Thaw);
+    }
+
+    /// Its adapter's process group (0: none).
+    pub fn group(&self) -> i32 {
+        self.group.load(Ordering::SeqCst)
+    }
+}
+
+/// How its conversation begins.
+enum Begin {
+    New { agent: String, adapter: String, setup: artty_acp::Setup, env: Vec<(String, String)> },
+    Handed(Box<tab::State>),
+}
+
 /// A conversation pane's terminal, its program started.
 pub fn start(
     start: Start,
@@ -91,7 +126,7 @@ pub fn start(
     size: TerminalSize,
     theme: Arc<Theme>,
     sink: Arc<dyn Fn(PaneId, Event) + Send + Sync>,
-) -> Result<Session, String> {
+) -> Result<(Session, Handle), String> {
     let Some((agent, mut setup)) = tab::parse(start.args)? else {
         return Err("acp: --help isn't a conversation".into());
     };
@@ -106,6 +141,59 @@ pub fn start(
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("/"));
     setup.cwd = cwd.display().to_string();
+    // What a terminal gives its programs, as a PTY pane's are given it.
+    let mut env = start.env;
+    env.extend([
+        ("TERM".to_owned(), "xterm-256color".to_owned()),
+        ("COLORTERM".to_owned(), "truecolor".to_owned()),
+        ("TERM_PROGRAM".to_owned(), "artty".to_owned()),
+    ]);
+    if let Some((name, locale)) = artty_core::pane_locale() {
+        env.push((name.to_owned(), locale));
+    }
+    let begin = Begin::New { agent, adapter, setup, env };
+    let opened = Open { id: start.id, cwd, socket: start.socket, cli_dir: start.cli_dir };
+    open(opened, begin, options, size, theme, sink)
+}
+
+/// A conversation pane an earlier build handed over (`Handle::freeze`): its
+/// terminal as it was (`options.snapshot`), its conversation carried on.
+pub fn adopt(
+    handed: Adopt,
+    options: SessionOptions,
+    size: TerminalSize,
+    theme: Arc<Theme>,
+    sink: Arc<dyn Fn(PaneId, Event) + Send + Sync>,
+) -> Result<(Session, Handle), String> {
+    let Adopt { id, state, cwd, socket } = handed;
+    let opened = Open { id, cwd, socket, cli_dir: None };
+    open(opened, Begin::Handed(Box::new(state)), options, size, theme, sink)
+}
+
+/// What [`adopt`] carries on with.
+pub struct Adopt<'a> {
+    pub id: PaneId,
+    pub state: tab::State,
+    pub cwd: PathBuf,
+    pub socket: &'a Path,
+}
+
+struct Open<'a> {
+    id: PaneId,
+    cwd: PathBuf,
+    socket: &'a Path,
+    cli_dir: Option<&'a Path>,
+}
+
+fn open(
+    opened: Open,
+    begin: Begin,
+    options: SessionOptions,
+    size: TerminalSize,
+    theme: Arc<Theme>,
+    sink: Arc<dyn Fn(PaneId, Event) + Send + Sync>,
+) -> Result<(Session, Handle), String> {
+    let Open { id, cwd, socket, cli_dir } = opened;
     let shown = Arc::new(Mutex::new((size.columns, size.lines)));
     // The agent's terminal UI, while it has the pane (^T): its PTY, and its
     // process (its session's leader).
@@ -121,19 +209,19 @@ pub fn start(
             }
         })
     };
-    let (mut session, ends) = Session::remote(start.id, options, size, theme, sink, resize)
+    let (mut session, ends) = Session::remote(id, options, size, theme, sink, resize)
         .map_err(|err| format!("failed to start: {err}"))?;
     let (events, rx) = mpsc::channel();
     let quit = Mutex::new(events.clone());
     let hang_up = ui_pid.clone();
-    let group = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let group = Arc::new(AtomicI32::new(0));
     let adapter_group = group.clone();
     session.on_end(Box::new(move || {
         let _ = quit.lock().unwrap().send(Input::Quit);
         // Its adapter told to end now, not only once the conversation's
         // thread gets to it: the server may be about to exit (its last pane
         // closed), and nothing else would end what the adapter started.
-        let group = adapter_group.load(std::sync::atomic::Ordering::SeqCst);
+        let group = adapter_group.load(Ordering::SeqCst);
         if group > 0 {
             // SAFETY: plain syscall, on the adapter's own group.
             unsafe { libc::killpg(group, libc::SIGTERM) };
@@ -142,47 +230,44 @@ pub fn start(
         // closing would.
         hang_up_ui(&hang_up);
     }));
-    // What a terminal gives its programs, as a PTY pane's are given it.
-    let mut env = start.env;
-    env.extend([
-        ("TERM".to_owned(), "xterm-256color".to_owned()),
-        ("COLORTERM".to_owned(), "truecolor".to_owned()),
-        ("TERM_PROGRAM".to_owned(), "artty".to_owned()),
-    ]);
-    if let Some((name, locale)) = artty_core::pane_locale() {
-        env.push((name.to_owned(), locale));
-    }
-    let cli_dir = start.cli_dir.map(Path::to_path_buf);
-    let log =
-        std::env::temp_dir().join(format!("artty-acp-{}-{}.log", std::process::id(), start.id));
-    let artty = Some((start.socket.to_path_buf(), start.id));
+    let cli_dir = cli_dir.map(Path::to_path_buf);
+    let log = std::env::temp_dir().join(format!("artty-acp-{}-{id}.log", std::process::id()));
+    let artty = Some((socket.to_path_buf(), id));
     let keys = ends.stream.try_clone().map_err(|err| err.to_string())?;
     read_keys(keys, events.clone(), ui.clone());
-    let id = start.id;
+    let handle = Handle { events: events.clone(), group: group.clone(), cwd: cwd.clone() };
     std::thread::Builder::new()
         .name(format!("conversation {id}"))
         .spawn(move || {
-            // (The login shell's PATH may take a shell's start to learn:
-            // here, not on the server's loop.)
-            let path = match &cli_dir {
-                Some(dir) => format!("{}:{}", dir.display(), artty_core::tool_path()),
-                None => artty_core::tool_path().to_owned(),
-            };
-            let options = Options {
-                agent,
-                adapter,
-                setup,
-                env,
-                path,
-                log,
-                own_group: true,
-                group: Some(group),
-                artty,
-            };
             let ended = ends.ended;
             let mut screen = PaneScreen { stream: ends.stream, ui, ui_pid, shown, cwd };
-            screen.write(cwd_report(&screen.cwd).as_bytes());
-            if let Err(err) = tab::run(options, &mut screen, events, &rx) {
+            let ran = match begin {
+                Begin::New { agent, adapter, setup, env } => {
+                    // (The login shell's PATH may take a shell's start to
+                    // learn: here, not on the server's loop.)
+                    let path = match &cli_dir {
+                        Some(dir) => format!("{}:{}", dir.display(), artty_core::tool_path()),
+                        None => artty_core::tool_path().to_owned(),
+                    };
+                    let options = Options {
+                        agent,
+                        adapter,
+                        setup,
+                        env,
+                        path,
+                        log,
+                        own_group: true,
+                        group: Some(group),
+                        artty,
+                    };
+                    screen.write(cwd_report(&screen.cwd).as_bytes());
+                    tab::run(options, &mut screen, events, &rx)
+                },
+                Begin::Handed(state) => {
+                    tab::resume(*state, &mut screen, Some(group), artty, events, &rx)
+                },
+            };
+            if let Err(err) = ran {
                 screen.write(format!("\x1b[31m{err}\x1b[0m\r\n").as_bytes());
                 log::warn!("pane {id}: {err}");
             }
@@ -190,7 +275,7 @@ pub fn start(
             drop(ended);
         })
         .map_err(|err| err.to_string())?;
-    Ok(session)
+    Ok((session, handle))
 }
 
 /// Hang up the terminal UI running in `pid`'s session, if one is.

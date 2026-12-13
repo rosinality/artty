@@ -544,15 +544,80 @@ fn asleep_and_woken_into_its_conversation() {
     assert!(screen.contains("conversation fake-acp-session"), "{screen}");
 }
 
+/// The permission request waiting (for an Edit): its id.
+fn permission_waiting(scratch: &Scratch) -> String {
+    let mut request = String::new();
+    wait_for("the permission request", || {
+        let out = stdout(&scratch.artty(&["approvals", "--json"]));
+        let list: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+        let pending = list
+            .as_array()
+            .and_then(|l| l.iter().find(|a| a["state"] == "pending" && a["tool_name"] == "Edit"));
+        if let Some(found) = pending {
+            request = found["id"].to_string();
+        }
+        pending.is_some()
+    });
+    request
+}
+
 #[test]
 fn a_new_build_taking_over() {
     let (scratch, pane) = started();
-    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "before"]);
-    assert_eq!(stdout(&out), "echo: before", "{}", stderr(&out));
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "pid"]);
+    let before = stdout(&out);
+    assert!(before.starts_with("pid: "), "{before} {}", stderr(&out));
     scratch.hand_over();
-    wait_for("the agent to run again", || {
-        stdout(&scratch.artty(&["agents", "--json"])).contains("claude-acp")
-    });
+    // The same adapter, carried on (not started again).
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "pid"]);
+    assert_eq!(stdout(&out), before, "{}", stderr(&out));
     let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "after"]);
     assert_eq!(stdout(&out), "echo: after", "{}", stderr(&out));
+}
+
+#[test]
+fn a_turn_under_way_carried_across_a_new_build() {
+    let (scratch, pane) = started();
+    let id = no_wait(&scratch, &pane, "later");
+    wait_for("the turn to start", || thread(&scratch, &pane).iter().any(|(k, _)| k == "Prompt"));
+    scratch.hand_over();
+    let out = scratch.artty(&["ask", "--result", &id, "--timeout", "20"]);
+    assert_eq!(stdout(&out), "echo: later", "{}", stderr(&out));
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "next"]);
+    assert_eq!(stdout(&out), "echo: next", "{}", stderr(&out));
+}
+
+#[test]
+fn a_permission_request_carried_across_a_new_build() {
+    if !IN_SERVER {
+        // `artty acp` doesn't: what it put the request to goes with the
+        // earlier build, and it doesn't put it again (only y / n answer it).
+        return;
+    }
+    let (scratch, pane) = started();
+    let file = scratch.dir.join("notes.txt");
+    let id = no_wait(&scratch, &pane, &format!("edit {}", file.display()));
+    permission_waiting(&scratch);
+    scratch.hand_over();
+    // Still asked, and answered from artty.
+    let request = permission_waiting(&scratch);
+    let out = scratch.artty(&["approval", "allow", &request]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = scratch.artty(&["ask", "--result", &id, "--timeout", "20"]);
+    assert_eq!(stdout(&out), "edited", "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited\n");
+}
+
+#[test]
+fn a_crash_leaves_no_adapter_behind() {
+    let (mut scratch, pane) = started();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "pid"]);
+    let pid = stdout(&out).trim_start_matches("pid: ").to_owned();
+    assert!(pid.parse::<u32>().is_ok(), "{pid} {}", stderr(&out));
+    scratch.crash();
+    // Its stdin gone with the server, the adapter ends: a conversation the
+    // new server resumes isn't carried on by two.
+    let alive =
+        || std::process::Command::new("kill").args(["-0", &pid]).status().is_ok_and(|s| s.success());
+    wait_for("the old adapter to end", || !alive());
 }

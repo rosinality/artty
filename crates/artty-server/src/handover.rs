@@ -12,12 +12,21 @@
 //!   pane, its PTY descriptor, shell pid and size;
 //! - a binary snapshot of each pane's terminal. If a build can't read one,
 //!   only that screen is lost: the pane carries on blank and redraws.
+//!
+//! Conversation panes (see `conversations`) have no PTY: theirs is a thread
+//! of this process, which the `exec` ends. Each is stopped where it can be
+//! carried on from, and handed over as its conversation's state with its
+//! adapter's descriptors kept open (`conversations`, an addition older
+//! builds pass over: they bring such panes back by resuming them). One
+//! that can't be stopped is resumed by the new build too, its adapter's
+//! group ended first (`ended`), so one conversation never has two.
 
 use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use artty_core::TerminalSize;
 use artty_core::pane::PaneMeta;
 use artty_core::vt::term::TermSnapshot;
 use artty_core::{SavedState, SessionHandover};
@@ -35,6 +44,20 @@ pub(crate) struct Header {
     /// Layout; panes name their hand-over by id.
     pub state: SavedState,
     pub panes: Vec<HandedPane>,
+    #[serde(default)]
+    pub conversations: Vec<HandedConversation>,
+    /// Adapters' process groups to end (conversations not handed over).
+    #[serde(default)]
+    pub ended: Vec<i32>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct HandedConversation {
+    pub pane: u64,
+    pub state: artty_acp::tab::State,
+    pub meta: PaneMeta,
+    pub size: TerminalSize,
+    pub cwd: PathBuf,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,19 +112,23 @@ pub(crate) fn read(path: &Path) -> io::Result<(Header, HashMap<u64, TermSnapshot
     }
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut snapshots = HashMap::new();
-    for pane in &header.panes {
-        let file = snapshot_path(dir, pane.session.id);
+    let ids = header
+        .panes
+        .iter()
+        .map(|p| p.session.id)
+        .chain(header.conversations.iter().map(|c| c.pane));
+    for id in ids.collect::<Vec<_>>() {
+        let file = snapshot_path(dir, id);
         match std::fs::read(&file)
             .map_err(io::Error::other)
             .and_then(|b| postcard::from_bytes(&b).map_err(io::Error::other))
         {
             Ok(snapshot) => {
-                snapshots.insert(pane.session.id, snapshot);
+                snapshots.insert(id, snapshot);
             },
-            Err(err) => log::warn!(
-                "pane {}: its screen didn't carry over ({err}); it will redraw",
-                pane.session.id
-            ),
+            Err(err) => {
+                log::warn!("pane {id}: its screen didn't carry over ({err}); it will redraw")
+            },
         }
         let _ = std::fs::remove_file(file);
     }

@@ -445,6 +445,11 @@ pub(crate) struct Server {
     adopted: Vec<PaneId>,
     /// Taking over from a previous build (see `adopt`).
     taking_over: bool,
+    /// Conversation panes' handles (see `conversations`), to hand them over.
+    conversations: HashMap<PaneId, crate::conversations::Handle>,
+    /// Conversation panes a previous build handed over, until placed.
+    handed_conversations:
+        HashMap<PaneId, (handover::HandedConversation, Option<artty_core::vt::term::TermSnapshot>)>,
     /// Panes a previous build handed over, until their layout places them.
     handed: HashMap<PaneId, (HandedPane, Option<artty_core::vt::term::TermSnapshot>)>,
     /// Panes whose session sends its events under another id (woken
@@ -761,6 +766,8 @@ impl Server {
             listener_fd,
             handover_to: None,
             taking_over: false,
+            conversations: HashMap::new(),
+            handed_conversations: HashMap::new(),
             handed: HashMap::new(),
             events_of: HashMap::new(),
             adopted: Vec::new(),
@@ -873,6 +880,13 @@ impl Server {
                     }
                     id
                 };
+                if let Some((handed, snapshot)) =
+                    saved.pane.and_then(|id| self.handed_conversations.remove(&id))
+                {
+                    let id = self.adopt_conversation(handed, snapshot, saved)?;
+                    self.adopted.push(id);
+                    return Some(Node::Pane(take_thread(self, id)));
+                }
                 if let Some((handed, snapshot)) = saved.pane.and_then(|id| self.handed.remove(&id))
                 {
                     let id = self.adopt_pane(handed, snapshot, saved)?;
@@ -1324,6 +1338,7 @@ impl Server {
             initial_output,
             cursor_shape: self.cursor.shape(),
             events,
+            snapshot: None,
         };
         let session = match &conversation {
             Some(args) => {
@@ -1336,13 +1351,15 @@ impl Server {
                     socket: &self.socket,
                     cli_dir: self.cli_dir.as_deref(),
                 };
-                crate::conversations::start(
+                let (session, handle) = crate::conversations::start(
                     start,
                     options,
                     size,
                     self.theme.clone(),
                     self.sink.clone(),
-                )?
+                )?;
+                self.conversations.insert(id, handle);
+                session
             },
             None => Session::spawn(id, options, size, self.theme.clone(), self.sink.clone())
                 .map_err(|err| format!("failed to start: {err}"))?,
@@ -6391,6 +6408,29 @@ impl Server {
             let _ = client.tx.send(ServerMessage::Stopping { restart: true });
         }
         std::thread::sleep(Duration::from_millis(150));
+        // Conversation panes first (they write to their terminals): each
+        // stopped where it can be carried on from, else its adapter ended
+        // by the new build (see `handover`).
+        let mut frozen = Vec::new();
+        let mut ended = Vec::new();
+        self.conversations.retain(|id, _| self.panes.contains_key(id));
+        for (&id, handle) in &self.conversations {
+            let Some(pane) = self.panes.get(&id) else { continue };
+            if pane.asleep.is_some() || !pane.session.runs_here() {
+                continue;
+            }
+            match handle.freeze() {
+                Some(state) => frozen.push((id, state)),
+                None if handle.group() > 0 => ended.push(handle.group()),
+                None => {},
+            }
+        }
+        if !frozen.is_empty() {
+            // (What they last wrote, read by their terminals.)
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let thaw: Vec<crate::conversations::Handle> =
+            frozen.iter().filter_map(|(id, _)| self.conversations.get(id).cloned()).collect();
         // Every reader stops with what it read parsed; output waits in the PTY.
         // (Not sleeping ones': their readers have ended.)
         let resumes: Vec<_> = self
@@ -6402,6 +6442,9 @@ impl Server {
         let resume = |err: std::io::Error| {
             for resume in &resumes {
                 let _ = resume.send(());
+            }
+            for handle in &thaw {
+                handle.thaw();
             }
             log::error!("hand-over failed, carrying on: {err}");
             err
@@ -6417,14 +6460,31 @@ impl Server {
                 snapshots.push((id, snapshot));
             }
         }
-        self.keep(Instant::now());
+        let mut handed_conversations = Vec::new();
+        for (id, state) in frozen {
+            let (Some(pane), Some(handle)) = (self.panes.get(&id), self.conversations.get(&id))
+            else {
+                continue;
+            };
+            snapshots.push((id, pane.session.snapshot()));
+            handed_conversations.push(handover::HandedConversation {
+                pane: id,
+                state,
+                meta: pane.meta(),
+                size: pane.session.size(),
+                cwd: handle.cwd.clone(),
+            });
+        }
         let header = handover::Header {
             version: 0,
             listener_fd: self.listener_fd,
             next_pane: self.next_pane,
             state: self.saved_state(true),
             panes,
+            conversations: handed_conversations,
+            ended,
         };
+        self.keep(Instant::now());
         let path = match handover::write(header, &snapshots) {
             Ok(path) => path,
             Err(err) => return resume(err),
@@ -6446,9 +6506,19 @@ impl Server {
     ) {
         self.next_pane = self.next_pane.max(header.next_pane);
         self.taking_over = true;
+        // Adapters of conversations not handed over: ended before those are
+        // resumed (one conversation, one adapter).
+        for group in header.ended {
+            // SAFETY: plain syscall, on a group the previous build started.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
         for pane in header.panes {
             let id = pane.session.id;
             self.handed.insert(id, (pane, snapshots.remove(&id)));
+        }
+        for conversation in header.conversations {
+            let id = conversation.pane;
+            self.handed_conversations.insert(id, (conversation, snapshots.remove(&id)));
         }
         let mut state = header.state;
         let hidden = std::mem::take(&mut state.hidden);
@@ -6467,6 +6537,13 @@ impl Server {
         // Anything the layout didn't place still runs: keep it reachable.
         let left: Vec<PaneId> = self.handed.keys().copied().collect();
         let mut tabs = Vec::new();
+        let conversations: Vec<PaneId> = self.handed_conversations.keys().copied().collect();
+        for id in conversations {
+            let (handed, snapshot) = self.handed_conversations.remove(&id).unwrap();
+            if let Some(pane) = self.adopt_conversation(handed, snapshot, SavedPane::default()) {
+                tabs.push(Tab::new(pane));
+            }
+        }
         for id in left {
             let (handed, snapshot) = self.handed.remove(&id).unwrap();
             if let Some(pane) = self.adopt_pane(handed, snapshot, SavedPane::default()) {
@@ -6478,6 +6555,44 @@ impl Server {
         }
         self.taking_over = false;
         log::warn!("took over {} panes from the previous server", self.panes.len());
+    }
+
+    /// A conversation pane the previous build handed over: carried on.
+    fn adopt_conversation(
+        &mut self,
+        handed: handover::HandedConversation,
+        snapshot: Option<artty_core::vt::term::TermSnapshot>,
+        saved: SavedPane,
+    ) -> Option<PaneId> {
+        let id = handed.pane;
+        let options = SessionOptions {
+            scrollback: Some(self.config.scrollback),
+            cursor_shape: self.cursor.shape(),
+            snapshot,
+            ..Default::default()
+        };
+        let adopt = crate::conversations::Adopt {
+            id,
+            state: handed.state,
+            cwd: handed.cwd,
+            socket: &self.socket,
+        };
+        let (session, handle) = crate::conversations::adopt(
+            adopt,
+            options,
+            handed.size,
+            self.theme.clone(),
+            self.sink.clone(),
+        )
+        .inspect_err(|err| log::error!("taking over conversation pane {id}: {err}"))
+        .ok()?;
+        let mut pane = Pane::new(session, saved.title, saved.command, self.agents.clone());
+        pane.restore_meta(handed.meta);
+        self.panes.insert(id, pane);
+        self.conversations.insert(id, handle);
+        self.next_pane = self.next_pane.max(id + 1);
+        self.had_panes = true;
+        Some(id)
     }
 
     fn adopt_pane(

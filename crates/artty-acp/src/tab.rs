@@ -13,13 +13,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use artty_core::SessionId;
 use artty_core::control::{AgentState, Decision, HookEvent, Request, Response};
 use serde_json::Value;
+
+use serde::{Deserialize, Serialize};
 
 use crate::{Adapter, Conversation, Phase, Setup};
 
@@ -39,6 +41,30 @@ pub enum Input {
     Decided(Value, Option<Decision>),
     /// End it (its pane closed, or put to sleep).
     Quit,
+    /// Hand it over (a new server build taking over): everything it's been
+    /// told so far done, it answers with its [`State`] (none: it can't be,
+    /// now), then waits for [`Input::Thaw`] (the hand-over called off) or
+    /// the `exec`.
+    Freeze(Sender<Option<State>>),
+    Thaw,
+}
+
+/// A conversation handed over, for [`resume`]: everything but its terminal
+/// (the owner's) and its adapter's process (kept running, its descriptors
+/// kept open).
+#[derive(Serialize, Deserialize)]
+pub struct State {
+    pub agent: String,
+    pub adapter_command: String,
+    pub env: Vec<(String, String)>,
+    pub path: String,
+    pub log: PathBuf,
+    pub own_group: bool,
+    /// [`Conversation`]'s, serialized.
+    pub conversation: Value,
+    pub input: String,
+    pub unshown: String,
+    pub adapter: crate::adapter::Handed,
 }
 
 /// The terminal it's shown in.
@@ -125,30 +151,69 @@ fn hook(event: &str) -> HookEvent {
     HookEvent { event: event.to_owned(), ..Default::default() }
 }
 
-/// One request to the server at `socket`, and its answer.
-fn send(socket: &PathBuf, request: &Request, timeout: Duration) -> Result<Response, String> {
+/// One request to the server at `socket`, and its answer; `written` once
+/// it's sent.
+fn send(
+    socket: &PathBuf,
+    request: &Request,
+    timeout: Duration,
+    written: impl FnOnce(),
+) -> Result<Response, String> {
     let mut stream = UnixStream::connect(socket).map_err(|err| err.to_string())?;
     stream.set_read_timeout(Some(timeout)).map_err(|err| err.to_string())?;
     let mut line = serde_json::to_string(request).map_err(|err| err.to_string())?;
     line.push('\n');
-    stream.write_all(line.as_bytes()).map_err(|err| err.to_string())?;
+    let sent = stream.write_all(line.as_bytes());
+    written();
+    sent.map_err(|err| err.to_string())?;
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply).map_err(|err| err.to_string())?;
     serde_json::from_str(&reply).map_err(|err| err.to_string())
 }
 
 /// What's told to the artty server, in order, off the main loop.
-fn reporter(socket: PathBuf, tab: SessionId) -> Sender<Request> {
-    let (tx, rx) = mpsc::channel::<Request>();
-    std::thread::spawn(move || {
-        for mut request in rx {
-            if let Request::Status { tab: t, .. } = &mut request {
-                *t = Some(tab);
+struct Reporter {
+    tx: Sender<Request>,
+    sent: u64,
+    /// How many have been written to the server (answered or not).
+    written: Arc<AtomicU64>,
+}
+
+impl Reporter {
+    fn new(socket: PathBuf, tab: SessionId) -> Self {
+        let (tx, rx) = mpsc::channel::<Request>();
+        let written = Arc::new(AtomicU64::new(0));
+        let count = written.clone();
+        std::thread::spawn(move || {
+            for mut request in rx {
+                if let Request::Status { tab: t, .. } = &mut request {
+                    *t = Some(tab);
+                }
+                let _ = send(&socket, &request, Duration::from_secs(10), || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                });
             }
-            let _ = send(&socket, &request, Duration::from_secs(10));
+        });
+        Self { tx, sent: 0, written }
+    }
+
+    fn send(&mut self, request: Request) {
+        if self.tx.send(request).is_ok() {
+            self.sent += 1;
         }
-    });
-    tx
+    }
+
+    /// Wait (a while) till all it was given is written: a server taking over
+    /// reads what was written before (its listening socket's queue carries
+    /// over), not what wasn't.
+    fn written(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while self.written.load(Ordering::SeqCst) < self.sent
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 /// Run the conversation on `screen` till it's quit (^D, [`Input::Quit`]) or
@@ -161,7 +226,7 @@ pub fn run(
     rx: &Receiver<Input>,
 ) -> Result<(), String> {
     let Options { agent, adapter, setup, env, path, log, own_group, group, artty } = options;
-    let report = artty.as_ref().map(|(socket, tab)| reporter(socket.clone(), *tab));
+    let report = artty.as_ref().map(|(socket, tab)| Reporter::new(socket.clone(), *tab));
     let mut tab = Tab {
         agent,
         command: adapter,
@@ -188,6 +253,73 @@ pub fn run(
     // Pastes (and asks) come bracketed.
     tab.screen.write(b"\x1b[?2004h");
     tab.start()?;
+    finish(tab, rx);
+    Ok(())
+}
+
+/// Carry on with a conversation handed over ([`Input::Freeze`]) by an earlier
+/// build of this process: its adapter still running, its terminal the
+/// owner's again (as it was).
+pub fn resume(
+    state: State,
+    screen: &mut dyn Screen,
+    group: Option<Arc<AtomicI32>>,
+    artty: Option<(PathBuf, SessionId)>,
+    events: Sender<Input>,
+    rx: &Receiver<Input>,
+) -> Result<(), String> {
+    let conversation: Conversation =
+        serde_json::from_value(state.conversation).map_err(|err| err.to_string())?;
+    let report = artty.as_ref().map(|(socket, tab)| Reporter::new(socket.clone(), *tab));
+    let deliver = events.clone();
+    // SAFETY: the earlier build kept these open for exactly this.
+    let adapter = unsafe {
+        Adapter::adopt(state.adapter, move |m| {
+            let input = match m {
+                Some(message) => Input::Rpc(1, message),
+                None => Input::AdapterGone(1),
+            };
+            deliver.send(input).is_ok()
+        })
+    };
+    if let Some(group) = &group {
+        group.store(adapter.group().unwrap_or(0), Ordering::SeqCst);
+    }
+    let mut tab = Tab {
+        agent: state.agent,
+        command: state.adapter_command,
+        env: state.env,
+        path: state.path,
+        log: state.log,
+        own_group: state.own_group,
+        group,
+        artty,
+        events,
+        adapter: Some(adapter),
+        started: 1,
+        conversation,
+        report,
+        input: state.input,
+        paste: None,
+        partial: Vec::new(),
+        unshown: state.unshown,
+        asked: None,
+        quit: false,
+        failed: false,
+        screen,
+    };
+    // A permission request waiting: put to artty again (what it was put to
+    // went with the earlier build).
+    if let Some(waiting) = tab.conversation.permission_waiting() {
+        tab.happened(waiting);
+    }
+    tab.prompt_line();
+    finish(tab, rx);
+    Ok(())
+}
+
+/// Its life, from started (or resumed) to its end.
+fn finish(mut tab: Tab, rx: &Receiver<Input>) {
     tab.main(rx);
     tab.stop_adapter();
     if tab.failed {
@@ -214,7 +346,6 @@ pub fn run(
     drop(tab.report.take());
     std::thread::sleep(Duration::from_millis(200));
     tab.screen.write(b"\x1b[?2004l\r\n");
-    Ok(())
 }
 
 struct Tab<'a> {
@@ -232,7 +363,7 @@ struct Tab<'a> {
     /// what an earlier one said is stale.
     started: u64,
     conversation: Conversation,
-    report: Option<Sender<Request>>,
+    report: Option<Reporter>,
     /// The message being typed, and a paste coming in.
     input: String,
     paste: Option<Vec<u8>>,
@@ -291,6 +422,12 @@ impl Tab<'_> {
     fn main(&mut self, rx: &Receiver<Input>) {
         while !self.quit {
             let Ok(input) = rx.recv() else { break };
+            self.handle(input, rx);
+        }
+    }
+
+    fn handle(&mut self, input: Input, rx: &Receiver<Input>) {
+        {
             match input {
                 Input::Rpc(started, _) | Input::AdapterGone(started) if started != self.started => {
                 },
@@ -311,7 +448,79 @@ impl Tab<'_> {
                 Input::Keys(keys) => self.keys(&keys),
                 Input::Decided(id, decision) => self.decided(id, decision),
                 Input::Quit => self.quit = true,
+                Input::Freeze(reply) => {
+                    let state = self.freeze(rx);
+                    let frozen = state.is_some();
+                    let _ = reply.send(state);
+                    if frozen {
+                        self.frozen(rx);
+                    }
+                },
+                Input::Thaw => {},
             }
+        }
+    }
+
+    /// Stopped where it can be carried on from: the adapter's reader at a
+    /// line's end, all it had read (and all else that had come) done, all
+    /// told to artty written. None if it can't be, now (its adapter gone,
+    /// or quit, or stuck).
+    fn freeze(&mut self, rx: &Receiver<Input>) -> Option<State> {
+        if self.failed || self.quit || !self.adapter.as_mut()?.freeze() {
+            return None;
+        }
+        while let Ok(input) = rx.try_recv() {
+            match input {
+                Input::Freeze(reply) => {
+                    let _ = reply.send(None);
+                },
+                Input::Thaw => {},
+                input => self.handle(input, rx),
+            }
+        }
+        if self.failed || self.quit {
+            if let Some(adapter) = &mut self.adapter {
+                adapter.thaw();
+            }
+            return None;
+        }
+        if let Some(report) = &self.report {
+            report.written();
+        }
+        let conversation = serde_json::to_value(&self.conversation).ok()?;
+        let adapter = self.adapter.as_ref()?.hand()?;
+        Some(State {
+            agent: self.agent.clone(),
+            adapter_command: self.command.clone(),
+            env: self.env.clone(),
+            path: self.path.clone(),
+            log: self.log.clone(),
+            own_group: self.own_group,
+            conversation,
+            input: self.input.clone(),
+            unshown: self.unshown.clone(),
+            adapter,
+        })
+    }
+
+    /// Handed over: nothing more till the `exec` (this thread goes with
+    /// it), or [`Input::Thaw`].
+    fn frozen(&mut self, rx: &Receiver<Input>) {
+        let mut held = Vec::new();
+        while let Ok(input) = rx.recv() {
+            match input {
+                Input::Thaw => break,
+                Input::Freeze(reply) => {
+                    let _ = reply.send(None);
+                },
+                input => held.push(input),
+            }
+        }
+        if let Some(adapter) = &mut self.adapter {
+            adapter.thaw();
+        }
+        for input in held {
+            self.handle(input, rx);
         }
     }
 
@@ -493,13 +702,14 @@ impl Tab<'_> {
 
     // --- Told to artty ----------------------------------------------------
 
-    fn status(&self, state: AgentState, message: Option<String>, hook: Option<HookEvent>) {
-        let Some(report) = &self.report else { return };
-        let _ = report.send(Request::Status {
+    fn status(&mut self, state: AgentState, message: Option<String>, hook: Option<HookEvent>) {
+        let session = self.conversation.session().map(str::to_owned);
+        let Some(report) = &mut self.report else { return };
+        report.send(Request::Status {
             tab: None,
             state,
             message,
-            agent_session: self.conversation.session().map(str::to_owned),
+            agent_session: session,
             agent: Some(reported_name(&self.agent)),
             hook,
         });

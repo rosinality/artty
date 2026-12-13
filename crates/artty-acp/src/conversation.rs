@@ -5,10 +5,11 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// How the conversation starts.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Setup {
     /// The directory it runs in.
     pub cwd: String,
@@ -22,7 +23,7 @@ pub struct Setup {
     pub mode: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     /// Starting the adapter, or its session.
     Starting,
@@ -103,7 +104,7 @@ pub enum Event {
 }
 
 /// What a request to the adapter was, for its answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Asked {
     Initialize,
     NewSession,
@@ -112,12 +113,22 @@ enum Asked {
     Other,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Permission {
     id: Value,
     title: String,
     options: Vec<Value>,
+    /// What it's for, as the request said (to put it to artty again).
+    #[serde(default)]
+    tool_name: String,
+    #[serde(default)]
+    tool_input: Value,
 }
 
+/// It's all its state: serialized, it carries on in another process (a
+/// new server build taking over), what to send and what happened aside
+/// (taken by then).
+#[derive(Serialize, Deserialize)]
 pub struct Conversation {
     setup: Setup,
     session: Option<String>,
@@ -132,7 +143,9 @@ pub struct Conversation {
     tools: HashMap<String, (String, Value, String)>,
     permission: Option<Permission>,
     title: Option<String>,
+    #[serde(skip)]
     outgoing: Vec<Value>,
+    #[serde(skip)]
     events: Vec<Event>,
 }
 
@@ -190,6 +203,17 @@ impl Conversation {
 
     pub fn waits_for_permission(&self) -> bool {
         self.permission.is_some()
+    }
+
+    /// The permission request waiting, as [`Event::Permission`] told it.
+    pub fn permission_waiting(&self) -> Option<Event> {
+        let p = self.permission.as_ref()?;
+        Some(Event::Permission {
+            id: p.id.clone(),
+            title: p.title.clone(),
+            tool_name: p.tool_name.clone(),
+            tool_input: p.tool_input.clone(),
+        })
     }
 
     // --- Its start ----------------------------------------------------------
@@ -406,7 +430,13 @@ impl Conversation {
             .or(known.map(|k| k.2))
             .unwrap_or_else(|| tool_name.clone());
         let options = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
-        self.permission = Some(Permission { id: id.clone(), title: title.clone(), options });
+        self.permission = Some(Permission {
+            id: id.clone(),
+            title: title.clone(),
+            options,
+            tool_name: tool_name.clone(),
+            tool_input: tool_input.clone(),
+        });
         self.events.push(Event::Permission { id, title, tool_name, tool_input });
     }
 

@@ -91,6 +91,9 @@ pub struct SessionOptions {
     /// The id its events are sent under, if not its own: a pane's later
     /// session (woken from sleep), told apart from its earlier one's.
     pub events: Option<SessionId>,
+    /// Its terminal as an earlier build left it (a conversation pane handed
+    /// over): in place of a new one ([`Session::remote`] only).
+    pub snapshot: Option<artty_vt::term::TermSnapshot>,
 }
 
 /// Something the UI should react to, produced by [`Session::handle`].
@@ -699,6 +702,12 @@ impl Session {
         self.ender.is_some()
     }
 
+    /// Its terminal as it is, for a pane with no PTY here to carry across a
+    /// hand-over ([`Session::handover`] carries the others).
+    pub fn snapshot(&self) -> artty_vt::term::TermSnapshot {
+        self.term.lock().snapshot()
+    }
+
     /// Let go of its PTY, its program having ended (a pane asleep): the
     /// reader has already, and this was the last copy kept open, to watch
     /// its processes. Its terminal (the screen) stays.
@@ -998,7 +1007,10 @@ fn new_term(
     }
     config.default_cursor_style.shape = options.cursor_shape;
     let term_config = config.clone();
-    let mut term = Term::new(config, &size, proxy);
+    let mut term = match options.snapshot.clone() {
+        Some(snapshot) => Term::from_snapshot(config, snapshot, proxy),
+        None => Term::new(config, &size, proxy),
+    };
     term.set_cell_size(size.cell_width, size.cell_height);
     if let Some(output) = &options.initial_output {
         artty_vt::ansi::Processor::<artty_vt::ansi::StdSyncHandler>::new()

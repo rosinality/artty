@@ -227,9 +227,6 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
      handlers are unchanged. Telling it in-process comes with step 4.
    - ^T runs the terminal UI on a PTY of its own, bridged to the pane.
    - Sleep stops the adapter (`Session::on_end`); waking resumes it.
-   - A new build taking over doesn't carry it: the pane is started again
-     as the id it had, resuming the conversation; a turn under way is
-     lost.
    - The adapter runs in a process group of its own (only here: `artty
      acp`'s stays in its terminal's group, which ends with it). Stopped,
      its stdin is closed, then what's left of the group killed; its pane
@@ -239,10 +236,23 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
      and what a terminal would give it (TERM, the locale).
    - `tests/acp.rs` and `tests/acp_in_server.rs` run the same cases
      (`tests/acp/cases.rs`) on both.
-3. Its life as a pane: carried across a new build taking over (the
-   adapter's descriptors and the `Conversation`'s state in the handover
-   header); `acp-in-server` on by default; `artty acp` retired once
-   nothing runs it.
+3. Its life as a pane:
+   - ~~Carried across a new build taking over.~~ The tab stops where it
+     can be carried on from (`Input::Freeze`: the adapter's reader at a
+     line's end, everything it had read done, its reports to the server
+     written), and the header carries its `tab::State` (the
+     `Conversation`, serialized; the adapter's pid and descriptors, kept
+     open; what was read past the last line) and its terminal's snapshot,
+     as `conversations`, which older builds pass over. The new build
+     adopts the adapter and carries on: a turn under way finishes, a
+     permission request waiting is put to it again. One that can't be
+     stopped (in ^T, its adapter failed) is resumed instead, its adapter's
+     group ended first (`ended`). A hand-over called off thaws them.
+   - A crash: the adapter ends with its stdin; what it started in its
+     group (an agent's own children) may not, as nothing hangs it up.
+   - `acp-in-server` on by default, once the real `claude-agent-acp` has
+     run this way.
+   - `artty acp` stays, for `acp-in-server = false`.
 4. `conversation.1` down to apps, read-only, and artty-code showing it as
    messages and tool titles; status and permission requests told to the
    server in-process. The kind stays unreleased (a build-local name)

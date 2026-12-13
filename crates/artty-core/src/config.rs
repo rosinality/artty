@@ -96,8 +96,6 @@ pub struct Config {
     pub acp: BTreeMap<String, String>,
     /// Run those agents in the server itself (a conversation pane, see
     /// docs/artty-code.md) rather than by `artty acp` in a terminal.
-    /// Unfinished: a new build taking over resumes their conversations
-    /// rather than carrying a turn under way on.
     pub acp_in_server: bool,
     /// How many agents deep agents may start agents (`artty new --task`
     /// from an agent's pane); 0: no limit.
