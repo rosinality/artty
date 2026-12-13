@@ -668,6 +668,22 @@ a reply's chunks aren't joined while nothing waits; no comparison with a
 terminal agent over the same link yet. The app's resuming and resending
 are tested through the client library, not through the app itself.
 
+### Messages during a turn (steering)
+
+ACP v2 lets a message go in at any time: the agent steers the turn with it,
+or holds it and takes it after, as it does. An agent that says it steers
+(`_meta.steering.supported` in its `initialize` answer, as Codex's adapter
+does) is sent a message written during a turn at once. The others (Claude
+Code's adapter says nothing either way) have it held here, as before, over
+the box ("After this turn"), now with "Send now" beside Edit and ✕
+(`Input::SendNow`): sent during the turn, for the agent to take as it
+works or after. ACP v1 takes one message at a time: there, "Send now"
+says it can't. Two messages may then be on their way at once; the tab
+names them by the agent's ids in the order they were sent (a refused one
+dropped), so fork points stay on the right message. Whether Claude's
+adapter steers with a message or holds it hasn't been tried with a real
+turn.
+
 ### Editing an earlier message
 
 "✎ Edit" on one of your messages (shown with Copy as it's pointed at,
@@ -694,8 +710,8 @@ no fork points on v2, so it offers no Edit yet.
 Not done (listed): `session/list` (artty lists past conversations from
 their transcripts), `session/delete`, `session/options`, `session/status`, `providers`,
 `session/archive`, prompt suggestions (Claude's sent none); a message sent
-during a turn is still held here, not sent for the agent to hold (taking
-one back is ours, then); a sign-in by the agent's own way
+during a turn is held here unless the agent says it steers ("Send now"
+sends one during the turn); a sign-in by the agent's own way
 (`auth/login`) mid-conversation reopens the session over what's shown
 (Claude's ways are terminal ones).
 

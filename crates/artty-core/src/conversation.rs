@@ -440,6 +440,11 @@ pub enum Input {
         #[serde(default)]
         files: Vec<String>,
     },
+    /// Send message `id`, waiting for the turn's end, now: during the turn
+    /// (the agent steers with it, or holds it till the turn's done).
+    SendNow {
+        id: u64,
+    },
     // (New ones last: see `Change`.)
 }
 

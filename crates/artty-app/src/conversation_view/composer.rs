@@ -599,7 +599,7 @@ impl WindowView {
                     1 => more.push_str(" · 1 file"),
                     n => more.push_str(&format!(" · {n} files")),
                 }
-                let (edited, dropped) = (queued.clone(), queued.id);
+                let (edited, dropped, now) = (queued.clone(), queued.id, queued.id);
                 div()
                     .flex()
                     .items_center()
@@ -617,6 +617,19 @@ impl WindowView {
                             .truncate()
                             .text_color(ui(0xffffffc0))
                             .child(format!("{first}{more}")),
+                    )
+                    .child(
+                        link(format!("queued-now-{pane}-{}", queued.id), "Send now")
+                            .tooltip(|_, cx| {
+                                let tip = "Now, during this turn: the agent takes it as it works \
+                                           (or after the turn, if it holds it)";
+                                cx.new(|_| Tooltip(tip.into())).into()
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let input = Input::SendNow { id: now };
+                                crate::app_state::conversation_input(pane, input, cx);
+                                cx.stop_propagation();
+                            })),
                     )
                     .child(
                         link(format!("queued-edit-{pane}-{}", queued.id), "Edit")

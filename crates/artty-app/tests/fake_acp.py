@@ -126,6 +126,8 @@ last_key = [None]
 # Sessions closed (v2: `session/close`, as its pane closes).
 closed = []
 deleted = []
+# Messages received during a turn (`steer: X`), for the turn at work to take.
+steered = []
 
 # A terminal's way to sign in: run as `fake_acp.py --login`, in a pane.
 if "--login" in sys.argv:
@@ -207,6 +209,10 @@ def prompt(rid, session, text):
                          "capabilities": {"fork": {}},
                          "anchor": {"type": "user_message", "messageId": f"u-{rid}", "position": "before"}})
         send({"jsonrpc": "2.0", "id": rid, "result": {"messageId": "u-" + str(rid)}})
+    if text.startswith("steer: ") and v2[0]:
+        # Taken by the turn at work (see `slow`): no turn of its own.
+        steered.append(text[len("steer: "):])
+        return
     if text.startswith("edit "):
         path = text[5:].strip()
         call = {"toolCallId": "call-1", "title": f"Edit {os.path.basename(path)}", "kind": "edit",
@@ -243,7 +249,7 @@ def prompt(rid, session, text):
             say(session, "not allowed", "m-edit")
     elif text == "slow":
         while not cancelled.wait(0.2):
-            say(session, ".", "m-slow")
+            say(session, f" [steered by: {steered.pop(0)}] " if steered else ".", "m-slow")
         end(rid, session, "cancelled")
         return
     elif text == "busy":
@@ -607,7 +613,10 @@ for line in sys.stdin:
                     {"methodId": "fake-login", "name": "Fake login", "type": "agent"},
                     {"methodId": "term-login", "name": "Terminal login", "type": "terminal",
                      "args": ["--login"], "env": [{"name": "FAKE_LOGIN", "value": "1"}]},
-                ]}})
+                ],
+                # (As Codex says it: a message during a turn steers it.)
+                **({"_meta": {"steering": {"supported": True}}} if os.environ.get("FAKE_STEERS") else {}),
+            }})
         else:
             send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
         # (As the real one: the account's status, not for showing.)

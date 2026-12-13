@@ -961,6 +961,12 @@ impl Tab<'_> {
                     self.tell(vec![notice]);
                 }
             },
+            I::SendNow { id } => {
+                if let Err(why) = self.conversation.send_now(id) {
+                    let notice = self.told.notice(format!("Couldn't send it now: {why}"));
+                    self.tell(vec![notice]);
+                }
+            },
             I::Unqueue { id } => {
                 self.conversation.unqueue(id);
             },
@@ -1327,8 +1333,10 @@ pub struct Told {
     /// told before their message was (message, cursor, before, fork).
     #[serde(default)]
     user_items: HashMap<String, String>,
+    /// (Its messages sent, oldest first, till the agent names each: two
+    /// may be on their way, one sent during a turn.)
     #[serde(default)]
-    last_sent: Option<String>,
+    sent_unnamed: std::collections::VecDeque<String>,
     #[serde(default)]
     early_cursors: Vec<(String, String, bool, bool)>,
     /// The agent's messages told of, by item id.
@@ -1418,7 +1426,13 @@ impl Told {
     fn changes(&mut self, event: &crate::Event) -> Vec<Change> {
         use crate::Event as E;
         match event {
-            E::Error { what, text } => vec![self.notice(format!("{what}: {text}"))],
+            E::Error { what, text } => {
+                // A message refused: it'll never be named.
+                if what == "Prompt" {
+                    self.sent_unnamed.pop_front();
+                }
+                vec![self.notice(format!("{what}: {text}"))]
+            },
             E::Failed => vec![Change::State(Shown::Unknown)],
             // (Told in `happened`.)
             E::Replacing => Vec::new(),
@@ -1441,7 +1455,7 @@ impl Told {
             E::PromptSent { text } => {
                 self.reply = None;
                 let id = self.id("u");
-                self.last_sent = Some(id.clone());
+                self.sent_unnamed.push_back(id.clone());
                 let item = self.item(id, Item::User { text: text.clone(), from: None });
                 vec![item, Change::State(Shown::Running)]
             },
@@ -1497,7 +1511,7 @@ impl Told {
                 changes.extend(known);
                 changes
             },
-            E::Accepted { message } => match self.last_sent.take() {
+            E::Accepted { message } => match self.sent_unnamed.pop_front() {
                 Some(item) => self.user_item(message, &item),
                 None => Vec::new(),
             },

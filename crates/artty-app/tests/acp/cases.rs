@@ -1590,3 +1590,68 @@ fn an_earlier_message_edited_from_apps() {
     let agents = stdout(&scratch.artty(&["agents", "--json"]));
     assert!(agents.contains(&format!("fork-of-{first_session}")), "{agents}");
 }
+
+/// The running reply in `shown` has `text` in it.
+fn replying(shown: &artty_core::conversation::Shown, text: &str) -> bool {
+    use artty_core::conversation::Item;
+    shown.items.iter().any(|(_, item)| matches!(item, Item::Agent { text: t } if t.contains(text)))
+}
+
+#[test]
+fn a_held_message_sent_now_steers_the_turn() {
+    use artty_core::conversation::{Input, Item, State};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    let send = |app: &mut Watching, text: &str| {
+        let input = Input::Send { text: text.into(), files: Vec::new() };
+        app.client.conversation_input(id, input).unwrap();
+    };
+    send(&mut app, "slow");
+    app.until(&pane, |shown| matches!(shown.state, Some(State::Running)));
+    // Held for the turn's end (this agent doesn't say it steers)...
+    send(&mut app, "steer: left");
+    app.until(&pane, |shown| shown.queued.len() == 1);
+    // ...sent now: the turn at work takes it.
+    let held = app.shown[&id].queued[0].id;
+    app.client.conversation_input(id, Input::SendNow { id: held }).unwrap();
+    app.until(&pane, |shown| shown.queued.is_empty() && replying(shown, "[steered by: left]"));
+    let shown = &app.shown[&id];
+    assert!(matches!(shown.state, Some(State::Running)), "{:?}", shown.state);
+    assert!(shown.items.iter().any(|(_, i)| matches!(i, Item::User { text, .. } if text == "steer: left")));
+    app.client.conversation_input(id, Input::Cancel { item: None }).unwrap();
+}
+
+#[test]
+fn an_agent_that_steers_gets_a_message_during_its_turn() {
+    use artty_core::conversation::{Input, State};
+    if !IN_SERVER {
+        return;
+    }
+    let scratch = Scratch::with_config(&config(&format!(
+        "[acp]\nclaude = \"FAKE_STEERS=1 ARTTY_BIN='{ARTTY}' python3 '{ADAPTER}'\"\n"
+    )));
+    let out = scratch.artty(&["new", "--background", "--agent", "claude-acp"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let pane = stdout(&out);
+    wait_for("the agent to start", || {
+        let agents = stdout(&scratch.artty(&["agents", "--json"]));
+        agents.contains("claude-acp") && !agents.contains("starting")
+    });
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    let send = |app: &mut Watching, text: &str| {
+        let input = Input::Send { text: text.into(), files: Vec::new() };
+        app.client.conversation_input(id, input).unwrap();
+    };
+    send(&mut app, "slow");
+    app.until(&pane, |shown| matches!(shown.state, Some(State::Running)));
+    // Not held: the turn at work takes it.
+    send(&mut app, "steer: right");
+    app.until(&pane, |shown| replying(shown, "[steered by: right]"));
+    assert!(app.shown[&id].queued.is_empty());
+    app.client.conversation_input(id, Input::Cancel { item: None }).unwrap();
+}

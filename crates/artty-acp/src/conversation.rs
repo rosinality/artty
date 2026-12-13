@@ -458,6 +458,10 @@ pub struct Conversation {
     /// It deletes conversations (`session.delete`).
     #[serde(default)]
     can_delete: bool,
+    /// It takes a message during a turn to steer it (v2, as Codex says:
+    /// `_meta.steering.supported`): sent at once, not held here.
+    #[serde(default)]
+    steers: bool,
     /// An earlier message to be replaced once the turn's stopped (see
     /// [`Conversation::edit_from`]): the point before it, and the text and
     /// files in its place.
@@ -542,6 +546,7 @@ impl Conversation {
             background: None,
             can_title: false,
             can_delete: false,
+            steers: false,
             edit_waiting: None,
             edit_left: None,
             can_image: false,
@@ -710,10 +715,14 @@ impl Conversation {
         self.prompt_with(text, Vec::new());
     }
 
-    /// A message with files (paths here): sent now, or after the turn.
+    /// A message with files (paths here): sent now, or after the turn (sent
+    /// during it to an agent that steers with it).
     pub fn prompt_with(&mut self, text: String, files: Vec<String>) {
         match self.phase {
             Phase::Idle => self.send_prompt(text, files),
+            Phase::Working(_) if self.steers && self.queued.is_empty() => {
+                self.send_prompt(text, files)
+            },
             _ => {
                 self.events.push(Event::Queued { text: with_files(&text, &files) });
                 self.queued_ids += 1;
@@ -721,6 +730,21 @@ impl Conversation {
                 self.queue_changed();
             },
         }
+    }
+
+    /// Queued message `id` sent now, during the turn (v2 lets a message go
+    /// in at any time: the agent steers the turn with it, or holds it and
+    /// takes it after, as it does). `Err`: it can't be, and why.
+    pub fn send_now(&mut self, id: u64) -> Result<(), String> {
+        if self.version < 2 {
+            return Err("this agent takes one message at a time (ACP v1)".into());
+        }
+        if !matches!(self.phase, Phase::Working(_) | Phase::Idle) || self.session.is_none() {
+            return Err("the conversation isn't open".into());
+        }
+        let message = self.unqueue(id).ok_or("it was sent already")?;
+        self.send_prompt(message.text, message.files);
+        Ok(())
     }
 
     /// Take back queued message `id` (to change it, or not send it): its
@@ -1117,6 +1141,9 @@ impl Conversation {
                     |path: &str| caps.and_then(|c| c.pointer(path)).is_some_and(|v| !v.is_null());
                 self.can_title = self.version >= 2 && on("/session/title");
                 self.can_delete = self.version >= 2 && on("/session/delete");
+                self.steers = self.version >= 2
+                    && result.pointer("/_meta/steering/supported").and_then(Value::as_bool)
+                        == Some(true);
                 self.can_image = if self.version >= 2 {
                     on("/session/prompt/image")
                 } else {
@@ -3184,6 +3211,68 @@ mod tests {
         let out = sent(&mut c);
         assert!(out.iter().all(|(m, _)| m != "session/prompt" && m != "session/delete"), "{out:?}");
         assert_eq!(c.session(), Some("s1"));
+    }
+
+    /// On v2 at `s1`, steering with messages during a turn if `steers`;
+    /// a turn at work.
+    fn at_work(steers: bool) -> Conversation {
+        let mut c = Conversation::new(Setup { version: 2, ..setup() });
+        c.start();
+        sent(&mut c);
+        let mut answer_body = json!({ "protocolVersion": 2, "capabilities": { "session": {} } });
+        if steers {
+            answer_body["_meta"] = json!({ "steering": { "supported": true } });
+        }
+        c.receive(&answer(1, answer_body));
+        sent(&mut c);
+        c.receive(&answer(2, json!({ "sessionId": "s1" })));
+        c.prompt("work".into());
+        let id = sent(&mut c)[0].1["id"].as_u64().unwrap();
+        c.receive(&state("running", None));
+        c.receive(&answer(id, json!({ "messageId": "u-1" })));
+        c.events();
+        c
+    }
+
+    #[test]
+    fn a_message_during_a_turn_steers_an_agent_that_steers() {
+        let mut c = at_work(true);
+        c.prompt("left, not right".into());
+        let out = sent(&mut c);
+        assert_eq!(out[0].0, "session/prompt");
+        assert_eq!(out[0].1["params"]["prompt"][0]["text"], "left, not right");
+        assert!(quiet(c.events()).iter().all(|e| !matches!(e, Event::Queue(_))));
+    }
+
+    #[test]
+    fn a_message_held_here_is_sent_now_when_asked() {
+        let mut c = at_work(false);
+        c.prompt("later".into());
+        assert!(sent(&mut c).is_empty());
+        let id = match &quiet(c.events())[..] {
+            [Event::Queued { .. }, Event::Queue(queue)] => queue[0].id,
+            other => panic!("{other:?}"),
+        };
+        // Sent now, during the turn: the queue empty.
+        c.send_now(id).unwrap();
+        let out = sent(&mut c);
+        assert_eq!(out[0].0, "session/prompt");
+        assert_eq!(out[0].1["params"]["prompt"][0]["text"], "later");
+        assert!(quiet(c.events()).contains(&Event::Queue(Vec::new())));
+        assert!(c.send_now(id).is_err());
+    }
+
+    #[test]
+    fn v1_takes_one_message_at_a_time() {
+        let mut c = ready();
+        c.prompt("work".into());
+        sent(&mut c);
+        c.prompt("later".into());
+        let id = match &quiet(c.events())[..] {
+            [.., Event::Queue(queue)] => queue[0].id,
+            other => panic!("{other:?}"),
+        };
+        assert!(c.send_now(id).is_err());
     }
 
     #[test]
