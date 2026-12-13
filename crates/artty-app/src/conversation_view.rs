@@ -37,6 +37,8 @@ pub(super) struct Conversations {
     forms: HashMap<(PaneId, u64), Form>,
     /// A question's field being typed in, by pane: its request and field.
     typing_into: HashMap<PaneId, (u64, String)>,
+    /// A setting's list of values open, by pane: the setting's id.
+    menu: HashMap<PaneId, String>,
     /// Tool calls opened or closed by a click (an edit starts open, the
     /// rest closed), by pane and item.
     toggled: HashSet<(PaneId, String)>,
@@ -274,7 +276,39 @@ impl WindowView {
             "right" if modifiers.platform => draft.cursor = draft.line_end(),
             "left" => draft.left(),
             "right" => draft.right(),
-            "escape" => self.stop_conversation(pane, cx),
+            // A list open: closed first (a setting's; a command's, the
+            // draft's `/` taken back). Else, the agent stopped.
+            "escape" => {
+                if self.conversations.menu.remove(&pane).is_none() {
+                    let commands = cx
+                        .global::<Shared>()
+                        .conversations
+                        .get(&pane)
+                        .map(|shown| shown.commands.clone())
+                        .unwrap_or_default();
+                    let draft = self.conversations.drafts.entry(pane).or_default();
+                    if command_matches(&draft.text, &commands).is_empty() {
+                        self.stop_conversation(pane, cx);
+                    } else {
+                        *draft = Default::default();
+                    }
+                }
+            },
+            // A command being typed: completed (its first match).
+            "tab" => {
+                let commands = cx
+                    .global::<Shared>()
+                    .conversations
+                    .get(&pane)
+                    .map(|shown| shown.commands.clone())
+                    .unwrap_or_default();
+                let draft = self.conversations.drafts.entry(pane).or_default();
+                let Some(first) = command_matches(&draft.text, &commands).into_iter().next() else {
+                    return false;
+                };
+                draft.text = format!("/{} ", first.name);
+                draft.cursor = draft.text.len();
+            },
             _ => return false,
         }
         cx.notify();
@@ -1285,6 +1319,237 @@ impl WindowView {
         crate::markdown::view(&doc, text, &look, &format!("conv-{pane}-{id}"), &pieces, None)
     }
 
+    /// The commands the draft names, to pick (Tab: the first).
+    fn command_list(
+        &self,
+        pane: PaneId,
+        commands: &[artty_core::conversation::Command],
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .mx(px(10.))
+            .mb(px(4.))
+            .p(px(4.))
+            .rounded(px(6.))
+            .bg(ui(0x1f2430f8))
+            .border_1()
+            .border_color(ui(0xffffff1a))
+            .flex()
+            .flex_col()
+            .text_size(px(12.5))
+            .children(commands.iter().enumerate().map(|(n, command)| {
+                let name = command.name.clone();
+                div()
+                    .id(SharedString::from(format!("command-{pane}-{}", command.name)))
+                    .flex()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .when(n == 0, |d| d.bg(ui(0xffffff10)))
+                    .hover(|d| d.bg(ui(0xffffff14)))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(ui(0x8fb4ffff))
+                            .child(format!("/{}", command.name)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(ui(0xffffff90))
+                            .child(command.description.clone()),
+                    )
+                    .children(command.hint.clone().map(|hint| {
+                        div().flex_none().text_color(ui(0xffffff50)).child(format!("‹{hint}›"))
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let draft = this.conversations.drafts.entry(pane).or_default();
+                        draft.text = format!("/{name} ");
+                        draft.cursor = draft.text.len();
+                        this.focus_pane(pane, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }))
+            }))
+    }
+
+    /// The agent's settings, as it offers them: a select's value opens its
+    /// list, a toggle turns on or off. None: none offered.
+    fn settings_row(
+        &self,
+        pane: PaneId,
+        shown: &Shown,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        use artty_core::conversation::OptionKind;
+        if shown.options.is_empty() {
+            return None;
+        }
+        let mut options: Vec<&artty_core::conversation::ConfigOption> =
+            shown.options.iter().collect();
+        options.sort_by_key(|o| setting_order(o.category.as_deref()));
+        let open = self.conversations.menu.get(&pane).cloned();
+        let chip = |id: String, on: bool| {
+            div()
+                .id(SharedString::from(id))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(ui(if on { 0x8fb4ff99 } else { 0xffffff1a }))
+                .when(on, |d| d.bg(ui(0x8fb4ff1f)))
+                .hover(|d| d.bg(ui(0xffffff14)))
+                .cursor_pointer()
+                .text_size(px(12.))
+        };
+        let mut row = div().flex().flex_wrap().gap(px(6.)).px(px(10.)).pt(px(4.));
+        let mut list = None;
+        for option in options {
+            let config = option.id.clone();
+            match &option.kind {
+                OptionKind::Select { value, values } => {
+                    let shown_value = values
+                        .iter()
+                        .find(|v| v.value == *value)
+                        .map_or(value.as_str(), |v| v.name.as_str());
+                    let is_open = open.as_deref() == Some(option.id.as_str());
+                    let toggle = config.clone();
+                    row = row.child(
+                        chip(format!("setting-{pane}-{}", option.id), is_open)
+                            .child(div().text_color(ui(0xffffff70)).child(option.name.clone()))
+                            .child(div().text_color(ui(0xffffffd0)).child(shown_value.to_owned()))
+                            .child(div().text_color(ui(0xffffff50)).child(if is_open {
+                                "⌃"
+                            } else {
+                                "⌄"
+                            }))
+                            .when_some(option.description.clone(), |d, tip| {
+                                d.tooltip(move |_, cx| {
+                                    cx.new(|_| Tooltip(tip.clone().into())).into()
+                                })
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.conversations.menu.get(&pane) == Some(&toggle) {
+                                    this.conversations.menu.remove(&pane);
+                                } else {
+                                    this.conversations.menu.insert(pane, toggle.clone());
+                                }
+                                cx.notify();
+                                cx.stop_propagation();
+                            })),
+                    );
+                    if is_open {
+                        let mut values_list = div()
+                            .mx(px(10.))
+                            .mt(px(4.))
+                            .p(px(4.))
+                            .rounded(px(6.))
+                            .bg(ui(0x1f2430f8))
+                            .border_1()
+                            .border_color(ui(0xffffff1a))
+                            .flex()
+                            .flex_col()
+                            .text_size(px(12.5));
+                        let mut group: Option<&str> = None;
+                        for entry in values {
+                            if entry.group.as_deref() != group {
+                                group = entry.group.as_deref();
+                                if let Some(name) = group {
+                                    values_list = values_list.child(
+                                        div()
+                                            .px(px(8.))
+                                            .pt(px(4.))
+                                            .text_size(px(11.))
+                                            .text_color(ui(0xffffff50))
+                                            .child(name.to_owned()),
+                                    );
+                                }
+                            }
+                            let current = entry.value == *value;
+                            let (config, picked) = (config.clone(), entry.value.clone());
+                            values_list = values_list.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "setting-{pane}-{}-{}",
+                                        option.id, entry.value
+                                    )))
+                                    .flex()
+                                    .gap(px(8.))
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .hover(|d| d.bg(ui(0xffffff14)))
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(10.))
+                                            .text_color(ui(0x8fb4ffff))
+                                            .child(if current { "●" } else { "" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(ui(0xffffffd8))
+                                            .child(entry.name.clone()),
+                                    )
+                                    .children(entry.description.clone().map(|d| {
+                                        div()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_color(ui(0xffffff60))
+                                            .child(d)
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.conversations.menu.remove(&pane);
+                                        let input = Input::SetOption {
+                                            id: config.clone(),
+                                            value: picked.clone(),
+                                        };
+                                        crate::app_state::conversation_input(pane, input, cx);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    })),
+                            );
+                        }
+                        list = Some(values_list);
+                    }
+                },
+                OptionKind::Boolean { value } => {
+                    let to = (!*value).to_string();
+                    row = row.child(
+                        chip(format!("setting-{pane}-{}", option.id), *value)
+                            .child(
+                                div()
+                                    .text_color(ui(if *value { 0x8fb4ffff } else { 0xffffff50 }))
+                                    .child(if *value { "☑" } else { "☐" }),
+                            )
+                            .child(div().text_color(ui(0xffffffc0)).child(option.name.clone()))
+                            .when_some(option.description.clone(), |d, tip| {
+                                d.tooltip(move |_, cx| {
+                                    cx.new(|_| Tooltip(tip.clone().into())).into()
+                                })
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let input =
+                                    Input::SetOption { id: config.clone(), value: to.clone() };
+                                crate::app_state::conversation_input(pane, input, cx);
+                                cx.stop_propagation();
+                            })),
+                    );
+                },
+            }
+        }
+        Some(div().flex().flex_col().children(list).child(row))
+    }
+
     /// Where a message is written, and Stop while it works.
     fn conversation_box(
         &self,
@@ -1300,7 +1565,8 @@ impl WindowView {
         let (before, after) = draft.text.split_at(draft.cursor);
         let empty = draft.text.is_empty() && marked.is_empty();
         let working = matches!(shown.state, Some(State::Running | State::NeedsYou));
-        div()
+        let commands = command_matches(&draft.text, &shown.commands);
+        let row = div()
             .flex()
             .flex_none()
             .items_end()
@@ -1346,7 +1612,38 @@ impl WindowView {
                         this.stop_conversation(pane, cx);
                         cx.stop_propagation();
                     }))
-            }))
+            }));
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .children((!commands.is_empty()).then(|| self.command_list(pane, &commands, cx)))
+            .children(self.settings_row(pane, shown, cx))
+            .child(row)
+    }
+}
+
+/// The commands a draft's start names (`/na…`): those whose name starts so,
+/// while no space is typed after it.
+fn command_matches(
+    draft: &str,
+    commands: &[artty_core::conversation::Command],
+) -> Vec<artty_core::conversation::Command> {
+    let Some(typed) = draft.strip_prefix('/').filter(|t| !t.contains(char::is_whitespace)) else {
+        return Vec::new();
+    };
+    commands.iter().filter(|c| c.name.starts_with(typed)).take(8).cloned().collect()
+}
+
+/// Where a setting's shown: by what it's about (the model first).
+fn setting_order(category: Option<&str>) -> u8 {
+    match category {
+        Some("model") => 0,
+        Some("model_config") => 1,
+        Some("thought_level") => 2,
+        Some("mode") => 3,
+        Some("speed") => 4,
+        _ => 5,
     }
 }
 

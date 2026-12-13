@@ -700,6 +700,8 @@ impl Tab<'_> {
                 self.say(&format!("\x1b[2m↳ {title}\x1b[0m"));
             },
             E::Subagent { .. } | E::Child { .. } | E::State { .. } | E::SessionMessage { .. } => {},
+            // (The view's: ⇧⌘V.)
+            E::Options(_) | E::Commands(_) => {},
             // Told as data only (see `Event::Replay`).
             E::UserText { .. } | E::Replay(_) | E::Replayed => {},
             E::ToolDone { name, input, title, failed } => {
@@ -1504,6 +1506,8 @@ impl Told {
                 vec![Change::Item { id: item_id, item }]
             },
             E::Title(title) => vec![Change::Title(title.clone())],
+            E::Options(options) => vec![Change::Options(options.clone())],
+            E::Commands(commands) => vec![Change::Commands(commands.clone())],
             E::Replay(event) => self.changes(event),
             E::Replayed => vec![Change::Replayed],
         }

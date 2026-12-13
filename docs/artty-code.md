@@ -398,6 +398,25 @@ Stop on a tool call in its conversation, `tool_call/cancel` or
 `terminal/cancel` in its session. A subagent's permission requests and
 questions are shown in its parent's conversation, where they're answered.
 
+### Settings and commands
+
+The agent's settings (its config options: model, mode, effort, fast, …)
+are a row of controls above the message box, shown as the agent offers
+them and never invented: a select's value opens its list (grouped as the
+agent groups it), a boolean is a toggle; the model's first, then its
+settings, effort, mode, speed, the rest. Each setup answer, change answer
+and `config_option_update` replaces the whole list (`Change::Options`,
+kept in `Shown::options`, so a takeover and a resume carry it). A change
+is sent as `session/set_config_option` with the option's own `type`
+(`id` or `boolean`); one the agent doesn't offer isn't sent. Options of a
+kind not known are left out (the agent keeps using them as they are).
+
+The commands it takes (`availableCommands`, `available_commands_update`:
+`Change::Commands`, `Shown::commands`) are offered as `/` is typed at the
+message's start: those whose names start so, with what each does and its
+input's hint; Tab or a click completes one. A command is sent as a
+message (`/name input`), as ACP says.
+
 The artty-code app stays for now, as a window of conversations alone.
 What's next is polish, in rounds, in artty: layout and type, tool calls
 that open, streaming (pinned to the end unless scrolled up), the box,

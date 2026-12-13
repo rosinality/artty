@@ -234,6 +234,11 @@ pub enum Event {
         action: String,
         said: String,
     },
+    /// The agent's settings for the conversation (its config options), all
+    /// of them, as it offers them now.
+    Options(Vec<artty_core::conversation::ConfigOption>),
+    /// The commands it takes, all of them.
+    Commands(Vec<artty_core::conversation::Command>),
     /// The conversation's title, as the agent named it.
     Title(String),
     /// What the conversation said before, replayed as it's resumed: for
@@ -263,6 +268,8 @@ enum Asked {
     NewSession,
     LoadSession,
     Prompt,
+    /// A setting changed: its answer, all the settings as they are now.
+    Config,
     Other,
 }
 
@@ -323,6 +330,9 @@ pub struct Conversation {
     /// id `elicitation/complete` names them, the question's.
     #[serde(default)]
     opened: Vec<(String, Value)>,
+    /// The agent's settings, as last offered (what a change is sent as).
+    #[serde(default)]
+    options: Vec<artty_core::conversation::ConfigOption>,
     /// The subagents' sessions known, and whether each can be stopped alone.
     #[serde(default)]
     children: HashMap<String, bool>,
@@ -362,6 +372,7 @@ impl Conversation {
             opened: Vec::new(),
             split: HashMap::new(),
             children: HashMap::new(),
+            options: Vec::new(),
             title: None,
             working_on_load: false,
             replayed: None,
@@ -677,7 +688,7 @@ impl Conversation {
                 },
                 // (v2: it never went in, and its turn never started.)
                 Asked::Prompt => self.interrupted("failed"),
-                Asked::Other => {},
+                Asked::Config | Asked::Other => {},
             }
             return;
         }
@@ -736,6 +747,7 @@ impl Conversation {
                 if self.replayed.take().is_some() {
                     self.events.push(Event::Replayed);
                 }
+                self.offered(result);
                 if let Some(session) = &session {
                     let model = self.setup.model.clone();
                     let mode = self.setup.mode.clone();
@@ -764,7 +776,20 @@ impl Conversation {
                     self.turn_ended();
                 }
             },
+            Asked::Config => self.offered(result),
             Asked::Other => {},
+        }
+    }
+
+    /// What a setup answer, or a setting's change, says the agent offers: its
+    /// settings, its commands (each said whole, if said at all).
+    fn offered(&mut self, said: &Value) {
+        if let Some(options) = said.get("configOptions").and_then(Value::as_array) {
+            self.options = config_options(options);
+            self.events.push(Event::Options(self.options.clone()));
+        }
+        if let Some(commands) = said.get("availableCommands").and_then(Value::as_array) {
+            self.events.push(Event::Commands(commands_of(commands)));
         }
     }
 
@@ -809,18 +834,31 @@ impl Conversation {
     }
 
     fn set_option(&mut self, session: &str, config: &str, value: &str) {
+        use artty_core::conversation::OptionKind;
+        let known = self.options.iter().find(|o| o.id == config).map(|o| &o.kind);
+        // (Only one it offers, once it's said what it offers: v1's modes are
+        // apart from its options.)
+        if self.version >= 2 && known.is_none() && !self.options.is_empty() {
+            return;
+        }
         let (method, params) = match (self.version, config) {
-            (2.., _) => (
-                "session/set_config_option",
-                json!({ "sessionId": session, "configId": config, "type": "id", "value": value }),
-            ),
+            (2.., _) => {
+                let (kind, value) = match known {
+                    Some(OptionKind::Boolean { .. }) => ("boolean", json!(value == "true")),
+                    _ => ("id", json!(value)),
+                };
+                let params = json!({ "sessionId": session, "configId": config, "type": kind, "value": value });
+                ("session/set_config_option", params)
+            },
             (_, "mode") => ("session/set_mode", json!({ "sessionId": session, "modeId": value })),
             _ => (
                 "session/set_config_option",
                 json!({ "sessionId": session, "configId": config, "value": value }),
             ),
         };
-        self.request(method, params, Asked::Other);
+        let asked =
+            if method == "session/set_config_option" { Asked::Config } else { Asked::Other };
+        self.request(method, params, asked);
     }
 
     fn requested(&mut self, method: &str, id: Value, params: &Value) {
@@ -954,6 +992,7 @@ impl Conversation {
             },
             "plan" | "plan_update" => self.plan(update),
             "subagent_update" => self.subagent(update),
+            "config_option_update" | "available_commands_update" => self.offered(update),
             "session_info_update" => {
                 if let Some(title) = text("title") {
                     self.title = Some(title.clone());
@@ -1317,6 +1356,8 @@ impl Conversation {
                 self.title = Some(title.to_owned());
                 Event::Title(title.to_owned())
             },
+            // (What it offers now: not history.)
+            "config_option_update" | "available_commands_update" => return self.offered(update),
             // v2: the state after the replay (resumed mid-turn, it's at
             // work).
             "state_update" => {
@@ -1555,6 +1596,89 @@ fn piece(item: &Value) -> Option<Piece> {
         },
         _ => None,
     }
+}
+
+/// The agent's config options, as offered: those of a kind not known left
+/// out (it keeps using them as they are).
+fn config_options(options: &[Value]) -> Vec<artty_core::conversation::ConfigOption> {
+    use artty_core::conversation::{ConfigOption, OptionKind};
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
+    options
+        .iter()
+        .filter_map(|option| {
+            let id = text(option, "configId").or_else(|| text(option, "id"))?;
+            let kind = match option.get("type").and_then(Value::as_str) {
+                Some("select") => {
+                    let value = match option.get("currentValue")? {
+                        Value::String(value) => value.clone(),
+                        other => other.to_string(),
+                    };
+                    let mut values = Vec::new();
+                    for entry in
+                        option.get("options").and_then(Value::as_array).into_iter().flatten()
+                    {
+                        // A group: its options, under its name.
+                        if let Some(grouped) = entry.get("options").and_then(Value::as_array) {
+                            let group = text(entry, "name");
+                            for value in grouped {
+                                if let Some(value) = option_value(value, group.clone()) {
+                                    values.push(value);
+                                }
+                            }
+                        } else if let Some(value) = option_value(entry, None) {
+                            values.push(value);
+                        }
+                    }
+                    OptionKind::Select { value, values }
+                },
+                Some("boolean") => {
+                    OptionKind::Boolean { value: option.get("currentValue")?.as_bool()? }
+                },
+                _ => return None,
+            };
+            Some(ConfigOption {
+                name: text(option, "name").unwrap_or_else(|| id.clone()),
+                id,
+                description: text(option, "description"),
+                category: text(option, "category"),
+                kind,
+            })
+        })
+        .collect()
+}
+
+fn option_value(
+    value: &Value,
+    group: Option<String>,
+) -> Option<artty_core::conversation::OptionValue> {
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    let id = text("value")?;
+    Some(artty_core::conversation::OptionValue {
+        name: text("name").unwrap_or_else(|| id.clone()),
+        value: id,
+        description: text("description"),
+        group,
+    })
+}
+
+/// The commands the agent takes, as it lists them (those not of `type:
+/// "command"`, if it says, left out).
+fn commands_of(commands: &[Value]) -> Vec<artty_core::conversation::Command> {
+    commands
+        .iter()
+        .filter(|c| c.get("type").and_then(Value::as_str).is_none_or(|t| t == "command"))
+        .filter_map(|c| {
+            Some(artty_core::conversation::Command {
+                name: c.get("name").and_then(Value::as_str)?.to_owned(),
+                description: c
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                hint: c.pointer("/input/hint").and_then(Value::as_str).map(str::to_owned),
+            })
+        })
+        .collect()
 }
 
 /// A permission request's options: id, name, kind.
@@ -2538,5 +2662,117 @@ mod tests {
                 Piece::Text("done".into()),
             ])
         );
+    }
+
+    // --- Settings and commands ------------------------------------------------
+
+    #[test]
+    fn its_settings_and_commands() {
+        use artty_core::conversation::{OptionKind, OptionValue};
+        let mut c = Conversation::new(Setup { version: 2, ..setup() });
+        c.start();
+        sent(&mut c);
+        c.receive(&answer(1, json!({ "protocolVersion": 2 })));
+        sent(&mut c);
+        c.receive(&answer(2, json!({
+            "sessionId": "s1",
+            "configOptions": [
+                { "configId": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "sonnet",
+                  "options": [{ "groupId": "g", "name": "Recommended", "options": [
+                      { "value": "sonnet", "name": "Sonnet", "description": "Everyday" },
+                      { "value": "opus", "name": "Opus" },
+                  ]}]},
+                { "configId": "fast", "name": "Fast", "category": "speed", "type": "boolean", "currentValue": false },
+                { "configId": "weird", "name": "Weird", "type": "_x.custom", "currentValue": 3 },
+            ],
+            "availableCommands": [{ "type": "command", "name": "review", "description": "Review it", "input": { "type": "text", "hint": "what" } }],
+        })));
+        let events = quiet(c.events());
+        let Some(Event::Options(options)) = events.iter().find(|e| matches!(e, Event::Options(_)))
+        else {
+            panic!("{events:?}")
+        };
+        assert_eq!(options.len(), 2, "a kind not known left out");
+        assert_eq!(
+            options[0].kind,
+            OptionKind::Select {
+                value: "sonnet".into(),
+                values: vec![
+                    OptionValue {
+                        value: "sonnet".into(),
+                        name: "Sonnet".into(),
+                        description: Some("Everyday".into()),
+                        group: Some("Recommended".into())
+                    },
+                    OptionValue {
+                        value: "opus".into(),
+                        name: "Opus".into(),
+                        description: None,
+                        group: Some("Recommended".into())
+                    },
+                ],
+            }
+        );
+        let Some(Event::Commands(commands)) =
+            events.iter().find(|e| matches!(e, Event::Commands(_)))
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (commands[0].name.as_str(), commands[0].hint.as_deref()),
+            ("review", Some("what"))
+        );
+
+        // A boolean, as one.
+        c.set("fast", "true");
+        let out = sent(&mut c);
+        assert_eq!(
+            out[0].1["params"],
+            json!({ "sessionId": "s1", "configId": "fast", "type": "boolean", "value": true })
+        );
+        // Its answer: all of them, as they are now.
+        let id = out[0].1["id"].as_u64().unwrap();
+        c.receive(&answer(
+            id,
+            json!({ "configOptions": [
+                { "configId": "fast", "name": "Fast", "type": "boolean", "currentValue": true },
+            ]}),
+        ));
+        assert!(
+            matches!(&quiet(c.events())[..], [Event::Options(o)] if o[0].kind == OptionKind::Boolean { value: true })
+        );
+        // One it doesn't offer: not sent.
+        c.set("model", "opus");
+        assert!(sent(&mut c).is_empty());
+        // Commands, said again.
+        c.receive(&update(
+            json!({ "sessionUpdate": "available_commands_update", "availableCommands": [] }),
+        ));
+        assert_eq!(quiet(c.events()), [Event::Commands(Vec::new())]);
+    }
+
+    #[test]
+    fn a_subagents_settings_arent_this_ones() {
+        let mut c = ready_v2();
+        c.receive(&update(
+            json!({ "sessionUpdate": "subagent_update", "sessionId": "child-1", "title": "T" }),
+        ));
+        c.events();
+        c.receive(&json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": { "sessionId": "child-1", "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{ "configId": "x", "name": "X", "type": "boolean", "currentValue": true }],
+            }},
+        }));
+        c.receive(&json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": { "sessionId": "child-1", "update": {
+                "sessionUpdate": "available_commands_update", "availableCommands": [],
+            }},
+        }));
+        // (A child's are read-only, and not the parent's.)
+        assert!(quiet(c.events()).is_empty());
+        assert!(c.options.is_empty());
     }
 }

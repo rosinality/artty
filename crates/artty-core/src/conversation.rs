@@ -62,8 +62,11 @@ pub enum Change {
         exit: Option<String>,
     },
     /// The agent's settings for this conversation, as it offers them
-    /// (model, mode, effort, …): shown as offered, never invented.
+    /// (model, mode, effort, …): shown as offered, never invented. Each
+    /// time, all of them.
     Options(Vec<ConfigOption>),
+    /// The commands it takes, all of them.
+    Commands(Vec<Command>),
     /// It replayed the conversation so far; what follows is live.
     Replayed,
     /// The conversation went to the agent's terminal UI (^T), or came back.
@@ -214,13 +217,44 @@ pub struct Choice {
     pub kind: String,
 }
 
+/// One of the agent's settings for a conversation (an ACP config option:
+/// its model, its mode, its effort, …), as the agent offers it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConfigOption {
     pub id: String,
-    pub label: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// What it's about (`model`, `model_config`, `thought_level`, `mode`,
+    /// `speed`, or another), for where it's shown.
+    pub category: Option<String>,
+    pub kind: OptionKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum OptionKind {
+    /// One of `values` (value, name, description; `group`: the group it's
+    /// listed under, if any), `value` the one in use.
+    Select { value: String, values: Vec<OptionValue> },
+    /// On or off.
+    Boolean { value: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OptionValue {
     pub value: String,
-    /// The values it takes (empty: on or off).
-    pub values: Vec<(String, String)>,
+    pub name: String,
+    pub description: Option<String>,
+    pub group: Option<String>,
+}
+
+/// A command the agent takes (a slash command: `/name`, then its input,
+/// as a message).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Command {
+    pub name: String,
+    pub description: String,
+    /// What its input is, if it takes some.
+    pub hint: Option<String>,
 }
 
 /// What an app asks of a conversation, passed by the server to its host.
@@ -273,6 +307,12 @@ pub struct Shown {
     /// by the item that started it: a tool call naming it its `child`).
     #[serde(default)]
     pub children: Vec<(String, Shown)>,
+    /// The agent's settings for it, as offered.
+    #[serde(default)]
+    pub options: Vec<ConfigOption>,
+    /// The commands the agent takes.
+    #[serde(default)]
+    pub commands: Vec<Command>,
 }
 
 impl Shown {
@@ -310,12 +350,15 @@ impl Shown {
                 self.children[at].1.apply(change);
             },
             Change::Output { id, terminal, text, whole, exit } => {
-                let Some((_, Item::Tool { content, .. })) = self.items.iter_mut().find(|(i, _)| i == id)
+                let Some((_, Item::Tool { content, .. })) =
+                    self.items.iter_mut().find(|(i, _)| i == id)
                 else {
                     return;
                 };
                 let output = content.iter_mut().find_map(|c| match c {
-                    ToolContent::Output { terminal: t, text, exit } if t == terminal => Some((text, exit)),
+                    ToolContent::Output { terminal: t, text, exit } if t == terminal => {
+                        Some((text, exit))
+                    },
                     _ => None,
                 });
                 let (shown, ended) = match output {
@@ -326,7 +369,8 @@ impl Shown {
                             terminal: terminal.clone(),
                             text: String::new(),
                         });
-                        let Some(ToolContent::Output { text, exit, .. }) = content.last_mut() else {
+                        let Some(ToolContent::Output { text, exit, .. }) = content.last_mut()
+                        else {
                             return;
                         };
                         (text, exit)
@@ -348,7 +392,9 @@ impl Shown {
                     *ended = exit.clone();
                 }
             },
-            Change::Options(_) | Change::Replayed | Change::HandedOff(_) | Change::Ended => {},
+            Change::Options(options) => self.options = options.clone(),
+            Change::Commands(commands) => self.commands = commands.clone(),
+            Change::Replayed | Change::HandedOff(_) | Change::Ended => {},
         }
     }
 
@@ -363,13 +409,17 @@ impl Shown {
             self.items.iter().map(|(id, item)| Change::Item { id: id.clone(), item: item.clone() }),
         );
         changes.extend(self.state.clone().map(Change::State));
+        if !self.options.is_empty() {
+            changes.push(Change::Options(self.options.clone()));
+        }
+        if !self.commands.is_empty() {
+            changes.push(Change::Commands(self.commands.clone()));
+        }
         for (session, child) in &self.children {
-            changes.extend(
-                child
-                    .replay()
-                    .into_iter()
-                    .map(|change| Change::Child { session: session.clone(), change: Box::new(change) }),
-            );
+            changes.extend(child.replay().into_iter().map(|change| Change::Child {
+                session: session.clone(),
+                change: Box::new(change),
+            }));
         }
         changes
     }

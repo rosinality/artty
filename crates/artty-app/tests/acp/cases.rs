@@ -993,3 +993,44 @@ fn a_subagents_own_conversation_for_apps() {
     assert_eq!(stdout(&out), "delegation stopped", "{}", stderr(&out));
     app.until(&pane, |shown| row(shown).is_some_and(|(_, _, status, cancel, _)| status == ToolStatus::Cancelled && !cancel));
 }
+
+#[test]
+fn its_settings_and_commands_for_apps() {
+    use artty_core::conversation::{Input, OptionKind};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    app.until(&pane, |shown| {
+        let mode = shown.options.iter().find(|o| o.id == "mode");
+        let model = shown.options.iter().find(|o| o.id == "model");
+        matches!(mode.map(|o| &o.kind), Some(OptionKind::Select { value, .. }) if value == "default")
+            && matches!(model.map(|o| &o.kind), Some(OptionKind::Select { values, .. })
+                if values.iter().all(|v| v.group.as_deref() == Some("Recommended")))
+            && shown.commands.iter().any(|c| c.name == "review" && c.hint.as_deref() == Some("what to review"))
+    });
+    // Changed from the app: a select's, a toggle's.
+    app.client.conversation_input(id, Input::SetOption { id: "mode".into(), value: "plan".into() }).unwrap();
+    app.client.conversation_input(id, Input::SetOption { id: "fast".into(), value: "true".into() }).unwrap();
+    app.until(&pane, |shown| {
+        let mode = shown.options.iter().find(|o| o.id == "mode").map(|o| &o.kind);
+        let fast = shown.options.iter().find(|o| o.id == "fast").map(|o| &o.kind);
+        matches!(mode, Some(OptionKind::Select { value, .. }) if value == "plan")
+            && fast == Some(&OptionKind::Boolean { value: true })
+    });
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "mode?"]);
+    assert_eq!(stdout(&out), "mode: plan, fast: true", "{}", stderr(&out));
+    // A command, as a message.
+    app.client.conversation_input(id, Input::Send { text: "/review the diff".into() }).unwrap();
+    app.until(&pane, |shown| says(shown, "reviewing: the diff"));
+    // Kept across a restart: offered again as it's resumed.
+    let mut scratch = scratch;
+    scratch.restart();
+    let mut after = Watching::new(&scratch);
+    after.until(&pane, |shown| {
+        shown.commands.iter().any(|c| c.name == "review")
+            && matches!(shown.options.iter().find(|o| o.id == "mode").map(|o| &o.kind), Some(OptionKind::Select { .. }))
+    });
+}

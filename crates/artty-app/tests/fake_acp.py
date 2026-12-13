@@ -13,6 +13,8 @@ What a prompt does, by its text:
   hook       runs the agent's hooks as Claude Code would (artty status
              --hook: under artty acp, they keep quiet), answers "echo: hook"
   which      answers "session: ID", the conversation it was given
+  mode?      (v2) answers "mode: MODE, fast: FAST", its settings
+  /review X  (v2) a command it offers: answers "reviewing: X"
   pid        answers "pid: PID", its process's
   later      answers "echo: later", two seconds after "echo: "
   run        (v2) runs a command ("make all") in a terminal of its own,
@@ -51,6 +53,28 @@ stopped = set()
 next_id = [1000]
 v2 = [False]
 SESSION = "fake-acp-session"
+# Its settings (v2 config options), as it offers them.
+config = {"mode": "default", "model": "sonnet", "fast": False}
+
+
+def offered():
+    """Its settings and commands, as a setup answer carries them."""
+    return {
+        "configOptions": [
+            {"configId": "mode", "name": "Mode", "category": "mode", "type": "select",
+             "currentValue": config["mode"],
+             "options": [{"value": "default", "name": "Default"}, {"value": "plan", "name": "Plan",
+                                                                   "description": "Plans first"}]},
+            {"configId": "model", "name": "Model", "category": "model", "type": "select",
+             "currentValue": config["model"],
+             "options": [{"groupId": "r", "name": "Recommended", "options": [
+                 {"value": "sonnet", "name": "Sonnet"}, {"value": "opus", "name": "Opus"}]}]},
+            {"configId": "fast", "name": "Fast", "category": "speed", "type": "boolean",
+             "currentValue": config["fast"]},
+        ],
+        "availableCommands": [{"type": "command", "name": "review", "description": "Review the code",
+                               "input": {"type": "text", "hint": "what to review"}}],
+    }
 
 
 def send(msg):
@@ -194,6 +218,10 @@ def prompt(rid, session, text):
         subprocess.run([os.environ["ARTTY_BIN"], "status", "done", "--hook", "--agent", "claude"],
                        input=event, text=True)
         say(session, "echo: hook", "m-hook")
+    elif text == "mode?":
+        say(session, "mode: " + config["mode"] + ", fast: " + str(config["fast"]).lower(), "m-mode")
+    elif text.startswith("/review"):
+        say(session, "reviewing:" + text[len("/review"):], "m-review")
     elif text == "which":
         say(session, "session: " + session, "m-which")
     elif text == "pid":
@@ -320,7 +348,16 @@ for line in sys.stdin:
         # (As the real one: the account's status, not for showing.)
         send({"jsonrpc": "2.0", "method": "auth/status_update", "params": {"state": "authenticated"}})
     elif method == "session/new":
-        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": SESSION}})
+        result = {"sessionId": SESSION}
+        if v2[0]:
+            result.update(offered())
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method == "session/set_config_option" and v2[0]:
+        if params.get("configId") not in config:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown option"}})
+        else:
+            config[params["configId"]] = params["value"]
+            send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": offered()["configOptions"]}})
     elif method == "session/fork":
         send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "fork-of-" + params["sessionId"]}})
     elif method == "session/load" and not v2[0]:
@@ -333,7 +370,7 @@ for line in sys.stdin:
             update(session, {"sessionUpdate": "replay_complete"})
         # Its state now, after the replay.
         state(session, "idle")
-        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        send({"jsonrpc": "2.0", "id": rid, "result": offered()})
     elif method == "session/prompt":
         text = "".join(p.get("text", "") for p in params.get("prompt", []))
         threading.Thread(target=prompt, args=(rid, params["sessionId"], text), daemon=True).start()
