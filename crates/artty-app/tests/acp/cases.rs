@@ -788,7 +788,7 @@ fn written_to_and_answered_from_an_app() {
     app.until(&pane, |shown| matches!(shown.state, Some(State::Idle { .. })));
 
     // A message, as typed in the app.
-    app.client.conversation_input(id, Input::Send { text: "from the app".into() }).unwrap();
+    app.client.conversation_input(id, Input::Send { text: "from the app".into(), files: Vec::new() }).unwrap();
     app.until(&pane, |shown| says(shown, "echo: from the app"));
     // As any turn: in its thread too.
     wait_for("its thread", || {
@@ -798,7 +798,7 @@ fn written_to_and_answered_from_an_app() {
     // A permission request, answered in the app with one of its options.
     let file = scratch.dir.join("notes.txt");
     let text = format!("edit {}", file.display());
-    app.client.conversation_input(id, Input::Send { text }).unwrap();
+    app.client.conversation_input(id, Input::Send { text, files: Vec::new() }).unwrap();
     let mut request = None;
     app.until(&pane, |shown| {
         request = shown.items.iter().find_map(|(_, i)| match i {
@@ -819,7 +819,7 @@ fn written_to_and_answered_from_an_app() {
     });
 
     // A turn stopped from the app.
-    app.client.conversation_input(id, Input::Send { text: "slow".into() }).unwrap();
+    app.client.conversation_input(id, Input::Send { text: "slow".into(), files: Vec::new() }).unwrap();
     app.until(&pane, |shown| matches!(shown.state, Some(State::Running)));
     app.client.conversation_input(id, Input::Cancel { item: None }).unwrap();
     app.until(&pane, |shown| {
@@ -1023,7 +1023,7 @@ fn its_settings_and_commands_for_apps() {
     let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "mode?"]);
     assert_eq!(stdout(&out), "mode: plan, fast: true", "{}", stderr(&out));
     // A command, as a message.
-    app.client.conversation_input(id, Input::Send { text: "/review the diff".into() }).unwrap();
+    app.client.conversation_input(id, Input::Send { text: "/review the diff".into(), files: Vec::new() }).unwrap();
     app.until(&pane, |shown| says(shown, "reviewing: the diff"));
     // Kept across a restart: offered again as it's resumed.
     let mut scratch = scratch;
@@ -1069,4 +1069,83 @@ fn its_thoughts_notices_compactions_usage_and_background_for_apps() {
         shown.items.iter().any(|(_, i)| matches!(i, Item::Thought { text } if text == "an old thought"))
             && shown.usage.used == Some(1000)
     });
+}
+
+#[test]
+fn renamed_and_given_files_from_apps() {
+    use artty_core::conversation::Input;
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    // Renamed in artty: the agent told, its title kept.
+    let out = scratch.artty(&["rename", "--tab", &pane, "Fix the build"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    app.until(&pane, |shown| shown.title.as_deref() == Some("Fix the build"));
+    // Files with a message: an image as one, the rest as links.
+    let image = scratch.dir.join("shot.png");
+    std::fs::write(&image, [0x89, b'P', b'N', b'G', 0, 0, 0, 0]).unwrap();
+    let notes = scratch.dir.join("notes.txt");
+    std::fs::write(&notes, "notes").unwrap();
+    let files = vec![image.to_string_lossy().into_owned(), notes.to_string_lossy().into_owned()];
+    app.client.conversation_input(id, Input::Send { text: "files?".into(), files }).unwrap();
+    app.until(&pane, |shown| says(shown, "got: image image/png 12b, link notes.txt True"));
+    // Shown with the message: its files by name.
+    app.until(&pane, |shown| {
+        shown.items.iter().any(|(_, item)| matches!(item,
+            artty_core::conversation::Item::User { text, .. } if text == "files?\n📎 shot.png\n📎 notes.txt"))
+    });
+}
+
+#[test]
+fn signed_in_from_apps() {
+    use artty_core::conversation::{Input, Item, State};
+    if !IN_SERVER {
+        return;
+    }
+    let scratch = Scratch::with_config(&config(&format!(
+        "[acp]\nclaude = \"ARTTY_BIN='{ARTTY}' python3 '{ADAPTER}'\"\n"
+    )));
+    let mut app = Watching::new(&scratch);
+    let opened = |name: &str| {
+        let work = scratch.dir.join(name);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("needs-login"), "").unwrap();
+        let cwd = work.to_string_lossy().into_owned();
+        let out = scratch.artty(&["new", "--background", "--cwd", &cwd, "--agent", "claude-acp"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        (stdout(&out), work)
+    };
+    let asks = |shown: &artty_core::conversation::Shown| {
+        shown.items.iter().any(|(_, item)| matches!(item, Item::SignIn { methods, .. }
+            if methods.len() == 2 && !methods[0].terminal && methods[1].terminal))
+            && shown.state == Some(State::NeedsYou)
+    };
+    let signed_in = |shown: &artty_core::conversation::Shown| {
+        shown.items.iter().any(|(_, item)| matches!(item, Item::Notice { text, .. } if text == "Signed in."))
+            && matches!(shown.state, Some(State::Idle { .. }))
+    };
+    // The agent's own way: signed in, the conversation opened.
+    let (pane, _) = opened("by-agent");
+    app.until(&pane, asks);
+    let id: u64 = pane.parse().unwrap();
+    app.client.conversation_input(id, Input::SignIn { method: "fake-login".into() }).unwrap();
+    app.until(&pane, signed_in);
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "hello"]);
+    assert_eq!(stdout(&out), "echo: hello", "{}", stderr(&out));
+
+    // A terminal's: a pane below runs the adapter to sign in; then started
+    // again.
+    let (pane, work) = opened("by-terminal");
+    app.until(&pane, asks);
+    let id: u64 = pane.parse().unwrap();
+    let panes = || stdout(&scratch.artty(&["list"])).lines().count();
+    let before = panes();
+    app.client.conversation_input(id, Input::SignIn { method: "term-login".into() }).unwrap();
+    wait_for("the sign-in pane, signed in", || !work.join("needs-login").exists());
+    assert!(panes() > before || !work.join("needs-login").exists());
+    app.client.conversation_input(id, Input::Restart).unwrap();
+    app.until(&pane, signed_in);
 }

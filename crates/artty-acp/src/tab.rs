@@ -604,6 +604,19 @@ impl Tab<'_> {
                 self.failed = true;
                 self.quit = true;
             },
+            E::SignIn { message, methods } => {
+                // (The agent, told to artty: waiting for you.)
+                self.status(AgentState::Waiting, Some("Sign in to go on".into()), None);
+                self.show_reply(true);
+                self.say(&format!("\x1b[33m{message}\x1b[0m"));
+                for method in methods {
+                    let how = if method.terminal { "a terminal" } else { "the agent" };
+                    self.say(&format!(
+                        "\x1b[2m  sign in: {} (in {how}; ⇧⌘V: from the conversation)\x1b[0m",
+                        method.name
+                    ));
+                }
+            },
             E::Ready { session, resumed } => {
                 let source = if resumed { "resume" } else { "startup" };
                 self.status(
@@ -702,6 +715,7 @@ impl Tab<'_> {
             E::Subagent { .. } | E::Child { .. } | E::State { .. } | E::SessionMessage { .. } => {},
             // (The view's: ⇧⌘V.)
             E::Options(_)
+            | E::PlanRemoved { .. }
             | E::Commands(_)
             | E::Thought { .. }
             | E::Compaction { .. }
@@ -892,10 +906,31 @@ impl Tab<'_> {
     fn app(&mut self, input: artty_core::conversation::Input) {
         use artty_core::conversation::Input as I;
         match input {
-            I::Send { text } => {
+            I::Send { text, files } => {
                 let text = text.trim().to_owned();
-                if !text.is_empty() {
-                    self.conversation.prompt(text);
+                if !text.is_empty() || !files.is_empty() {
+                    self.conversation.prompt_with(text, files);
+                }
+            },
+            I::SetTitle { title } => self.conversation.set_title(&title),
+            I::SignIn { method } => {
+                if let Some((args, env)) = self.conversation.sign_in(&method) {
+                    self.sign_in_pane(&args, &env);
+                }
+            },
+            // Signed in (in a terminal): the adapter started again, as ACP
+            // asks (the one running may not see the new sign-in), and the
+            // conversation opened. (Only while it asks to be signed in to.)
+            I::Restart => {
+                if self.told.said.contains("sign-in") {
+                    self.stop_adapter();
+                    if let Err(err) = self.start() {
+                        self.say(&format!("\x1b[31m{err}\x1b[0m"));
+                        self.failed = true;
+                        self.quit = true;
+                    }
+                    // (Told again from its start: still to say it's signed in.)
+                    self.told.said.insert("sign-in".into());
                 }
             },
             // One tool call (or its terminal) alone.
@@ -943,6 +978,42 @@ impl Tab<'_> {
     fn cancel(&mut self) {
         self.conversation.cancel();
         self.flush();
+    }
+
+    /// A terminal's way to sign in: the adapter run with its arguments, in a
+    /// pane below this one, for the user to sign in there.
+    fn sign_in_pane(&mut self, args: &[String], env: &[(String, String)]) {
+        let Some((socket, tab)) = self.artty.clone() else { return };
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let mut script = String::new();
+        // (The agent's variables already left out if they'd change how
+        // programs are found: `safe_env`. PATH is the adapter's own.)
+        for (name, value) in env.iter().chain([("PATH".to_owned(), self.path.clone())].iter()) {
+            script.push_str(&format!("export {name}={}; ", quote(value)));
+        }
+        // (Not `exec`: the command may start by setting variables.)
+        script.push_str(&self.command);
+        for arg in args {
+            script.push(' ');
+            script.push_str(&quote(arg));
+        }
+        let request = Request::New {
+            cwd: Some(PathBuf::from(self.conversation_cwd())),
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+            title: Some(format!("Sign in to {}", self.agent)),
+            focus: true,
+            split: Some(artty_core::control::SplitDirection::Down),
+            target: Some(tab),
+            workspace: None,
+            worktree: None,
+            task: None,
+            thread: None,
+            back: false,
+            fork: None,
+        };
+        std::thread::spawn(move || {
+            let _ = send(&socket, &request, Duration::from_secs(10), || {});
+        });
     }
 
     // --- Keys -------------------------------------------------------------
@@ -1209,7 +1280,22 @@ impl Told {
         match event {
             E::Error { what, text } => vec![self.notice(format!("{what}: {text}"))],
             E::Failed => vec![Change::State(Shown::Unknown)],
-            E::Ready { .. } => vec![Change::State(Shown::Idle { stop: None })],
+            E::Ready { .. } => {
+                let mut changes = Vec::new();
+                // Signed in, since it asked.
+                if self.said.remove("sign-in") {
+                    let item =
+                        Item::Notice { text: "Signed in.".into(), severity: Some("info".into()) };
+                    changes.push(self.item("sign-in".into(), item));
+                }
+                changes.push(Change::State(Shown::Idle { stop: None }));
+                changes
+            },
+            E::SignIn { message, methods } => {
+                self.said.insert("sign-in".into());
+                let item = Item::SignIn { message: message.clone(), methods: methods.clone() };
+                vec![self.item("sign-in".into(), item), Change::State(Shown::NeedsYou)]
+            },
             E::PromptSent { text } => {
                 self.reply = None;
                 let id = self.id("u");
@@ -1376,7 +1462,17 @@ impl Told {
                     exit: None,
                 }]
             },
+            E::PlanRemoved { id } => {
+                // (One not known: nothing.)
+                let item = format!("plan:{id}");
+                if !self.said.remove(&item) {
+                    return Vec::new();
+                }
+                let notice = Item::Notice { text: "(plan withdrawn)".into(), severity: None };
+                vec![Change::Item { id: item, item: notice }]
+            },
             E::Plan { id, entries } => {
+                self.said.insert(format!("plan:{id}"));
                 let entries = entries
                     .iter()
                     .map(|(text, status)| artty_core::conversation::PlanEntry {

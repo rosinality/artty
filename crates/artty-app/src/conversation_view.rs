@@ -39,6 +39,9 @@ pub(super) struct Conversations {
     typing_into: HashMap<PaneId, (u64, String)>,
     /// A setting's list of values open, by pane: the setting's id.
     menu: HashMap<PaneId, String>,
+    /// Files to go with the next message, by pane: their paths where the
+    /// pane is.
+    attachments: HashMap<PaneId, Vec<String>>,
     /// Tool calls opened or closed by a click (an edit starts open, the
     /// rest closed), by pane and item.
     toggled: HashSet<(PaneId, String)>,
@@ -263,10 +266,15 @@ impl WindowView {
         match event.keystroke.key.as_str() {
             "enter" if modifiers.shift || modifiers.alt => draft.insert("\n"),
             "enter" if !modifiers.platform => {
-                let text = std::mem::take(&mut draft.text);
-                draft.cursor = 0;
-                if !text.trim().is_empty() {
-                    crate::app_state::conversation_input(pane, Input::Send { text }, cx);
+                let attached =
+                    self.conversations.attachments.get(&pane).is_some_and(|a| !a.is_empty());
+                if draft.text.trim().is_empty() && !attached {
+                    *draft = Default::default();
+                } else {
+                    let text = std::mem::take(&mut draft.text);
+                    draft.cursor = 0;
+                    let files = self.conversations.attachments.remove(&pane).unwrap_or_default();
+                    crate::app_state::conversation_input(pane, Input::Send { text, files }, cx);
                     self.conversations.scrolls.entry(pane).or_default().scroll_to_bottom();
                 }
             },
@@ -453,6 +461,9 @@ impl WindowView {
                 .into_any_element(),
             Item::Thought { text } => {
                 self.fold_view(pane, id, "✻", "Thinking", 0xffffff70, text, cx).into_any_element()
+            },
+            Item::SignIn { message, methods } => {
+                self.sign_in_view(pane, message, methods, cx).into_any_element()
             },
             Item::Compaction { status, summary } => {
                 let (label, color) = match status.as_str() {
@@ -1414,6 +1425,173 @@ impl WindowView {
         crate::markdown::view(&doc, text, &look, &format!("conv-{pane}-{id}"), &pieces, None)
     }
 
+    /// Files attached to a conversation's next message.
+    pub(super) fn attach(
+        &mut self,
+        pane: PaneId,
+        paths: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let attached = self.conversations.attachments.entry(pane).or_default();
+        for path in paths {
+            let path = path.to_string_lossy().into_owned();
+            if !attached.contains(&path) {
+                attached.push(path);
+            }
+        }
+        cx.notify();
+    }
+
+    /// A pasted image: saved as a file, then attached as one.
+    pub(super) fn paste_image(
+        &mut self,
+        pane: PaneId,
+        image: &gpui::Image,
+        cx: &mut Context<Self>,
+    ) {
+        let extension = match image.format {
+            gpui::ImageFormat::Png => "png",
+            gpui::ImageFormat::Jpeg => "jpg",
+            gpui::ImageFormat::Webp => "webp",
+            gpui::ImageFormat::Gif => "gif",
+            _ => {
+                self.show_toast("Only PNG, JPEG, WebP and GIF images can be attached.", cx);
+                return;
+            },
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let path = std::env::temp_dir().join(format!("artty-pasted-{stamp}.{extension}"));
+        if let Err(err) = std::fs::write(&path, &image.bytes) {
+            self.show_toast(format!("Couldn't keep the image: {err}"), cx);
+            return;
+        }
+        self.deliver_paths(pane, vec![path], cx);
+    }
+
+    /// The files attached to the next message: each, by name, to take off.
+    fn attachments_row(&self, pane: PaneId, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let attached = self.conversations.attachments.get(&pane).filter(|a| !a.is_empty())?;
+        Some(div().flex().flex_wrap().gap(px(6.)).px(px(10.)).pt(px(4.)).children(
+            attached.iter().map(|path| {
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+                let gone = path.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .bg(ui(0xffffff0c))
+                    .border_1()
+                    .border_color(ui(0xffffff1a))
+                    .text_size(px(12.))
+                    .child(div().text_color(ui(0xffffff70)).child("📎"))
+                    .child(div().text_color(ui(0xffffffd0)).child(name))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("unattach-{pane}-{path}")))
+                            .px(px(2.))
+                            .text_color(ui(0xffffff60))
+                            .hover(|d| d.text_color(ui(0xffffffd0)))
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(attached) =
+                                    this.conversations.attachments.get_mut(&pane)
+                                {
+                                    attached.retain(|p| *p != gone);
+                                }
+                                cx.notify();
+                                cx.stop_propagation();
+                            })),
+                    )
+            }),
+        ))
+    }
+
+    /// The agent asks to be signed in to: its ways, then to start again.
+    fn sign_in_view(
+        &self,
+        pane: PaneId,
+        message: &str,
+        methods: &[artty_core::conversation::SignInMethod],
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let button = |id: String, label: String, accent: bool| {
+            div()
+                .id(SharedString::from(id))
+                .px(px(10.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(ui(if accent { 0x8fb4ff99 } else { 0xffffff26 }))
+                .text_size(px(12.5))
+                .text_color(ui(if accent { 0x8fb4ffff } else { 0xffffffc0 }))
+                .hover(|d| d.bg(ui(0xffffff10)))
+                .cursor_pointer()
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(ui(0xe0af6866))
+            .bg(ui(0xe0af680d))
+            .child(div().text_size(px(13.)).text_color(ui(0xe0af68ff)).child("Sign in to go on"))
+            .child(div().text_size(px(12.5)).text_color(ui(0xffffffa0)).child(message.to_owned()))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(methods.iter().map(|method| {
+                        let id = method.id.clone();
+                        let label = if method.terminal {
+                            format!("{} ↗", method.name)
+                        } else {
+                            method.name.clone()
+                        };
+                        button(format!("sign-in-{pane}-{}", method.id), label, true)
+                            .when_some(method.description.clone(), |d, tip| {
+                                d.tooltip(move |_, cx| {
+                                    cx.new(|_| Tooltip(tip.clone().into())).into()
+                                })
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let input = Input::SignIn { method: id.clone() };
+                                crate::app_state::conversation_input(pane, input, cx);
+                                cx.stop_propagation();
+                            }))
+                    }))
+                    .child(
+                        button(
+                            format!("sign-in-again-{pane}"),
+                            "Signed in: start again".into(),
+                            false,
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::app_state::conversation_input(pane, Input::Restart, cx);
+                            cx.stop_propagation();
+                        })),
+                    ),
+            )
+            .children(methods.iter().filter_map(|method| {
+                let runs = method.runs.as_ref()?;
+                Some(div().text_size(px(11.5)).text_color(ui(0xffffff58)).child(format!(
+                    "{} ↗ opens a terminal below, the agent's adapter run with: {runs}",
+                    method.name
+                )))
+            }))
+    }
+
     /// The commands the draft names, to pick (Tab: the first).
     fn command_list(
         &self,
@@ -1739,7 +1917,12 @@ impl WindowView {
         let cursor = if typing { "▏" } else { "" };
         let (before, after) = draft.text.split_at(draft.cursor);
         let empty = draft.text.is_empty() && marked.is_empty();
-        let working = matches!(shown.state, Some(State::Running | State::NeedsYou));
+        // (Asked to be signed in to: no turn to stop.)
+        let signing_in = shown
+            .items
+            .iter()
+            .any(|(id, item)| id == "sign-in" && matches!(item, Item::SignIn { .. }));
+        let working = matches!(shown.state, Some(State::Running | State::NeedsYou)) && !signing_in;
         let commands = command_matches(&draft.text, &shown.commands);
         let row = div()
             .flex()
@@ -1794,6 +1977,7 @@ impl WindowView {
             .flex_col()
             .children((!commands.is_empty()).then(|| self.command_list(pane, &commands, cx)))
             .children(self.settings_row(pane, shown, cx))
+            .children(self.attachments_row(pane, cx))
             .child(row)
     }
 }

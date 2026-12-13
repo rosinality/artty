@@ -2588,6 +2588,18 @@ impl WindowView {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        // An image alone, into a conversation: attached (as a file).
+        if let Some(pane) = self.conversation_typing(cx)
+            && cx.read_from_clipboard().and_then(|item| item.text()).is_none()
+            && let Some(image) = cx.read_from_clipboard().and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    gpui::ClipboardEntry::Image(image) => Some(image.clone()),
+                    _ => None,
+                })
+            })
+        {
+            return self.paste_image(pane, &image, cx);
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
         if self.palette.is_some() {
             return self.palette_text(text.lines().next().unwrap_or_default(), cx);

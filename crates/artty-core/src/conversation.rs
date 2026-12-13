@@ -150,12 +150,32 @@ pub enum Item {
         #[serde(default)]
         severity: Option<String>,
     },
+    /// The agent can't go on until it's signed in to: the ways it offers
+    /// (`Input::SignIn`), then `Input::Restart`.
+    SignIn {
+        message: String,
+        methods: Vec<SignInMethod>,
+    },
     /// The agent's context compacted (`status`: `in_progress`,
     /// `completed`, `failed`, …), with what it kept, as said so far.
     Compaction {
         status: String,
         summary: String,
     },
+}
+
+/// A way to sign in to the agent: by the agent itself, or in a terminal
+/// (`terminal`: its adapter run to sign in, in a pane of its own).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SignInMethod {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub terminal: bool,
+    /// A terminal's: what the adapter's run with (its arguments, its
+    /// environment), shown before it is.
+    #[serde(default)]
+    pub runs: Option<String>,
 }
 
 /// What the conversation uses, as the agent last said: tokens in its
@@ -294,7 +314,21 @@ pub enum Input {
     /// A message, sent now or held for the turn's end, as the agent does.
     Send {
         text: String,
+        /// Files sent with it, by their paths on the agent's machine (an
+        /// image, as one, if the agent takes images; else a link to it).
+        #[serde(default)]
+        files: Vec<String>,
     },
+    /// Rename the conversation (if the agent can be told).
+    SetTitle {
+        title: String,
+    },
+    /// Sign in to the agent, by one of the ways it offers (`Item::SignIn`).
+    SignIn {
+        method: String,
+    },
+    /// Try again to open the conversation (after signing in).
+    Restart,
     /// Stop the turn (or one item of it).
     Cancel {
         item: Option<String>,

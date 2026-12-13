@@ -436,6 +436,36 @@ message (`/name input`), as ACP says.
   terminal's command, a subagent's title). Told when the list changes; a
   state update without it makes it not known (no chip), as ACP says.
 
+### Titles, files, signing in
+
+- **Titles.** A conversation pane renamed in artty (`artty rename`, or the
+  tab's own rename) renames the agent's session too, by
+  `session/set_title`, if the agent says it can be (`session.title`); the
+  title it keeps comes back as the conversation's.
+- **Files.** Files dropped on a conversation pane, or an image pasted into
+  it, go with the next message (chips above the box, each to take off). On
+  another machine, they're sent there first, as a drop on a terminal pane
+  is. Each goes as an image (if the agent takes images, `prompt.image`; up
+  to 5 MB) or as a `resource_link` to its file, which every ACP agent
+  takes. A message is shown with its files' names after it.
+- **Signing in.** A session refused for want of signing in (`-32000`,
+  with `authMethods` offered) is a card of the ways offered, the pane
+  waiting for you. The agent's own way (`agent`) is `auth/login`, then the
+  session opened again. A terminal's (`terminal`, as Claude's are) runs the
+  adapter with its arguments in a pane below, for you to sign in there
+  (what it's run with shown on the card first; the agent's variables that
+  would change how programs are found, loaded or trusted, as `PATH`,
+  `LD_*`, `NODE_OPTIONS` or a proxy, not set); then "start again" starts
+  the adapter again and opens the session, as ACP asks (the adapter running
+  may not see the new sign-in). Ways of a kind not known are left out.
+- **Plans withdrawn** (`plan_removed`): the plan's row becomes "(plan
+  withdrawn)"; one not known, nothing.
+
+Not yet: a subagent's own notices, compactions and usage (its thoughts are
+shown); `idempotencyKey` on `session/prompt`; `session/list`, `delete`,
+`close`; `auth/logout`, `auth/status`, quotas; `cursor_update`; a pasted
+image's file is left in the temporary directory.
+
 The artty-code app stays for now, as a window of conversations alone.
 What's next is polish, in rounds, in artty: layout and type, tool calls
 that open, streaming (pinned to the end unless scrolled up), the box,

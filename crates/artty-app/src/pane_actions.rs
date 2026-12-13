@@ -151,9 +151,20 @@ impl WindowView {
         if paths.is_empty() {
             return;
         }
+        self.deliver_paths(pane, paths, cx);
+    }
+
+    /// Files for pane `pane`, from this Mac: there (sent first, if it's on
+    /// another machine), typed as paths, or a conversation's, attached.
+    pub(super) fn deliver_paths(
+        &mut self,
+        pane: PaneId,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let server = crate::ids::server_of(pane);
         if server == crate::ids::LOCAL {
-            return self.type_paths(pane, &paths, cx);
+            return self.paths_arrived(pane, &paths, cx);
         }
         // On another machine: send them there first.
         let name = app_state::server_name(server, cx);
@@ -165,7 +176,7 @@ impl WindowView {
             let _ = this.update(cx, |this, cx| match sent {
                 Ok(there) => {
                     this.toast = None;
-                    this.type_paths(pane, &there, cx);
+                    this.paths_arrived(pane, &there, cx);
                 },
                 Err(err) => this.show_toast(format!("Couldn't send: {err}"), cx),
             });
@@ -176,6 +187,20 @@ impl WindowView {
     /// Paths into a pane, quoted for a shell, as a paste (bracketed if the
     /// program asked): as other terminals drop files, and how Claude Code
     /// tells a dropped image from typing, to attach it.
+    /// Files where pane `pane` is: a conversation's, attached to its next
+    /// message; else, typed.
+    fn paths_arrived(
+        &mut self,
+        pane: PaneId,
+        paths: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        if self.shows_conversation(pane, cx) {
+            return self.attach(pane, paths, cx);
+        }
+        self.type_paths(pane, paths, cx);
+    }
+
     fn type_paths(&mut self, pane: PaneId, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
         let mut text = paths
             .iter()

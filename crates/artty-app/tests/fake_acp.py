@@ -16,6 +16,11 @@ What a prompt does, by its text:
   extras     (v2) a thought, a notice, a compaction, usage, and work in
              the background (a tool call, listed); answers "extras said"
   quiet      (v2) its background work done: answers "quiet now"
+  files?     (v2) answers what came with it: "got: image MIME Nb, link NAME
+             True" (each image's base64 length; whether a link's a file URI)
+A working directory holding `needs-login` (v2): no session until signed in,
+by "Fake login" (the agent's own) or "Terminal login" (`--login`, run in a
+terminal, removes the file).
   mode?      (v2) answers "mode: MODE, fast: FAST", its settings
   /review X  (v2) a command it offers: answers "reviewing: X"
   pid        answers "pid: PID", its process's
@@ -93,6 +98,28 @@ def update(session, body):
 def say(session, text, message):
     update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}, "messageId": message})
 
+
+# Signed in (by the agent's own way); the last message's blocks.
+signed_in = [False]
+# Signed out, as it found itself first (as a real one: a sign-in in a
+# terminal isn't seen until it's started again).
+found_signed_out = [None]
+
+
+def signed_out(cwd):
+    if found_signed_out[0] is None:
+        found_signed_out[0] = os.path.exists(os.path.join(cwd, "needs-login"))
+    return found_signed_out[0]
+
+last_prompt = [[]]
+
+# A terminal's way to sign in: run as `fake_acp.py --login`, in a pane.
+if "--login" in sys.argv:
+    marker = os.path.join(os.getcwd(), "needs-login")
+    if os.environ.get("FAKE_LOGIN") == "1" and os.path.exists(marker):
+        os.remove(marker)
+    print("Signed in.", flush=True)
+    sys.exit(0)
 
 # Its work apart from the turn, once it's said any (on every state update
 # after, as ACP asks).
@@ -249,6 +276,14 @@ def prompt(rid, session, text):
     elif text == "quiet" and v2[0]:
         background[0] = []
         say(session, "quiet now", f"m-{rid}")
+    elif text.startswith("files?"):
+        got = []
+        for block in last_prompt[0]:
+            if block.get("type") == "image":
+                got.append(f"image {block.get('mimeType')} {len(block.get('data', ''))}b")
+            elif block.get("type") == "resource_link":
+                got.append(f"link {block.get('name')} {block.get('uri', '').startswith('file:///')}")
+        say(session, "got: " + ", ".join(got), f"m-{rid}")
     elif text == "mode?":
         say(session, "mode: " + config["mode"] + ", fast: " + str(config["fast"]).lower(), "m-mode")
     elif text.startswith("/review"):
@@ -376,11 +411,25 @@ for line in sys.stdin:
             v2[0] = True
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "protocolVersion": 2, "info": {"name": "fake", "version": "0"},
-                "capabilities": {"session": {}}}})
+                "capabilities": {"session": {"title": {}, "prompt": {"image": {}}}},
+                "authMethods": [
+                    {"methodId": "fake-login", "name": "Fake login", "type": "agent"},
+                    {"methodId": "term-login", "name": "Terminal login", "type": "terminal",
+                     "args": ["--login"], "env": [{"name": "FAKE_LOGIN", "value": "1"}]},
+                ]}})
         else:
             send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
         # (As the real one: the account's status, not for showing.)
         send({"jsonrpc": "2.0", "method": "auth/status_update", "params": {"state": "authenticated"}})
+    elif method == "session/new" and v2[0] and not signed_in[0] and signed_out(params.get("cwd", "")):
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Authentication required"}})
+    elif method == "auth/login" and v2[0]:
+        signed_in[0] = params.get("methodId") == "fake-login"
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/set_title" and v2[0]:
+        title = params["title"].strip()
+        update(params["sessionId"], {"sessionUpdate": "session_info_update", "title": title})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"title": title}})
     elif method == "session/new":
         result = {"sessionId": SESSION}
         if v2[0]:
@@ -407,6 +456,7 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": offered()})
     elif method == "session/prompt":
         text = "".join(p.get("text", "") for p in params.get("prompt", []))
+        last_prompt[0] = params.get("prompt", [])
         threading.Thread(target=prompt, args=(rid, params["sessionId"], text), daemon=True).start()
     elif method == "terminal/cancel":
         stopped.add(params.get("terminalId"))

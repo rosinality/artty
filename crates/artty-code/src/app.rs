@@ -229,7 +229,7 @@ impl Code {
         let Some(pane) = self.chosen else { return };
         let text = self.draft.take();
         if !text.trim().is_empty() {
-            self.input(pane, Input::Send { text });
+            self.input(pane, Input::Send { text, files: Vec::new() });
             self.scroll.scroll_to_bottom();
         }
         cx.notify();
@@ -612,6 +612,9 @@ fn item_view(item: &Item) -> Div {
                 .child(dim(format!("  {said}")))
         },
         Item::Notice { text, .. } => dim(text.clone()).text_size(px(12.)),
+        Item::SignIn { message, .. } => {
+            dim(format!("{message} (sign in from artty)")).text_size(px(12.))
+        },
         Item::Compaction { status, .. } => {
             dim(format!("context compacted ({status})")).text_size(px(12.))
         },

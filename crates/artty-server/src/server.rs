@@ -2601,6 +2601,15 @@ impl Server {
                     self.workspaces.get_mut(&workspace).and_then(|w| w.tabs.get_mut(tab))
                 {
                     tab.title = title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+                    // A conversation's: the agent told too (if it can be).
+                    if let Some(title) = tab.title.clone() {
+                        for pane in tab.root.panes() {
+                            if let Some(handle) = self.conversations.get(&pane) {
+                                let title = title.clone();
+                                handle.input(artty_core::conversation::Input::SetTitle { title });
+                            }
+                        }
+                    }
                 }
             },
             ClientMessage::ToggleZoom { window } => {
@@ -4870,6 +4879,11 @@ impl Server {
                 let title = title.trim();
                 self.workspaces.get_mut(&workspace).unwrap().tabs[tab].title =
                     (!title.is_empty()).then(|| title.to_owned());
+                // A conversation's: the agent told too (if it can be).
+                if let Some(handle) = self.conversations.get(&id) {
+                    let title = title.to_owned();
+                    handle.input(artty_core::conversation::Input::SetTitle { title });
+                }
                 Response::Ok
             },
             Request::Run { .. }

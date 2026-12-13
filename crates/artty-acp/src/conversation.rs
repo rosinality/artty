@@ -66,6 +66,18 @@ pub enum Phase {
     Working(bool),
 }
 
+/// A terminal's way to sign in: the adapter's arguments, and environment.
+pub type TerminalSignIn = (Vec<String>, Vec<(String, String)>);
+
+/// A message waiting for the turn to end: its text (as kept before files
+/// were), or its text and files.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Queued {
+    Text(String),
+    With { text: String, files: Vec<String> },
+}
+
 /// What happened, for the owner to show and report, in order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -260,6 +272,15 @@ pub enum Event {
     },
     /// What it uses, all of it as it is now.
     Usage(artty_core::conversation::Usage),
+    /// A plan withdrawn.
+    PlanRemoved {
+        id: String,
+    },
+    /// It can't open the conversation until it's signed in to: how.
+    SignIn {
+        message: String,
+        methods: Vec<artty_core::conversation::SignInMethod>,
+    },
     /// Its work apart from the turn, all of it (None: not said).
     Background(Option<Vec<artty_core::conversation::Background>>),
     /// The conversation's title, as the agent named it.
@@ -293,6 +314,10 @@ enum Asked {
     Prompt,
     /// A setting changed: its answer, all the settings as they are now.
     Config,
+    /// Renamed: its answer, the title kept.
+    Title,
+    /// Signed in (by the agent): the session opened again.
+    Login,
     Other,
 }
 
@@ -337,7 +362,7 @@ pub struct Conversation {
     phase: Phase,
     next_id: u64,
     asked: HashMap<u64, Asked>,
-    queued: VecDeque<String>,
+    queued: VecDeque<Queued>,
     /// The turn's last message: its id, its text.
     reply: (Option<String>, String),
     doing: Option<String>,
@@ -365,6 +390,15 @@ pub struct Conversation {
     /// Its work apart from the turn, as last said.
     #[serde(default)]
     background: Option<Vec<artty_core::conversation::Background>>,
+    /// The agent can be told a new title (`session.title`).
+    #[serde(default)]
+    can_title: bool,
+    /// It takes images in messages.
+    #[serde(default)]
+    can_image: bool,
+    /// The ways to sign in it offers, as it says them.
+    #[serde(default)]
+    auth_methods: Vec<Value>,
     /// The subagents' sessions known, and whether each can be stopped alone.
     #[serde(default)]
     children: HashMap<String, bool>,
@@ -408,6 +442,9 @@ impl Conversation {
             usage: Default::default(),
             compactions: HashMap::new(),
             background: None,
+            can_title: false,
+            can_image: false,
+            auth_methods: Vec::new(),
             title: None,
             working_on_load: false,
             replayed: None,
@@ -559,12 +596,57 @@ impl Conversation {
 
     /// A message: sent now, or after the turn.
     pub fn prompt(&mut self, text: String) {
+        self.prompt_with(text, Vec::new());
+    }
+
+    /// A message with files (paths here): sent now, or after the turn.
+    pub fn prompt_with(&mut self, text: String, files: Vec<String>) {
         match self.phase {
-            Phase::Idle => self.send_prompt(text),
+            Phase::Idle => self.send_prompt(text, files),
             _ => {
-                self.events.push(Event::Queued { text: text.clone() });
-                self.queued.push_back(text);
+                self.events.push(Event::Queued { text: with_files(&text, &files) });
+                self.queued.push_back(Queued::With { text, files });
             },
+        }
+    }
+
+    /// Rename the conversation, if the agent can be told (v2's
+    /// `session.title`).
+    pub fn set_title(&mut self, title: &str) {
+        let title = title.trim();
+        if self.version < 2 || !self.can_title || title.is_empty() {
+            return;
+        }
+        let Some(session) = self.session.clone() else { return };
+        self.request(
+            "session/set_title",
+            json!({ "sessionId": session, "title": title }),
+            Asked::Title,
+        );
+    }
+
+    /// Sign in by the way it offers named `method`: by the agent (then the
+    /// conversation opened again), or, a terminal's, what to run it with
+    /// (its adapter's arguments, and environment), for the owner to.
+    pub fn sign_in(&mut self, method: &str) -> Option<TerminalSignIn> {
+        let found = self.auth_methods.iter().find(|m| auth_id(m) == Some(method))?.clone();
+        match found.get("type").and_then(Value::as_str) {
+            Some("terminal") => {
+                let args = found
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_default();
+                let env =
+                    terminal_env(&found).into_iter().filter(|(name, _)| safe_env(name)).collect();
+                Some((args, env))
+            },
+            Some("agent") | None => {
+                let method_name = if self.version >= 2 { "auth/login" } else { "authenticate" };
+                self.request(method_name, json!({ "methodId": method }), Asked::Login);
+                None
+            },
+            Some(_) => None,
         }
     }
 
@@ -716,6 +798,21 @@ impl Conversation {
                 return;
             }
             let text = error.get("message").and_then(Value::as_str).unwrap_or("failed");
+            // Not signed in to: the ways it offers, and the session opened
+            // again once it is.
+            let auth = error.get("code").and_then(Value::as_i64) == Some(-32000);
+            if auth
+                && matches!(asked, Asked::NewSession | Asked::LoadSession | Asked::Login)
+                && !self.auth_methods.is_empty()
+            {
+                if asked == Asked::Login {
+                    self.events
+                        .push(Event::Error { what: "Sign in".into(), text: text.to_owned() });
+                }
+                let methods = self.auth_methods.iter().filter_map(sign_in_method).collect();
+                self.events.push(Event::SignIn { message: text.to_owned(), methods });
+                return;
+            }
             self.events.push(Event::Error { what: format!("{asked:?}"), text: text.to_owned() });
             match asked {
                 Asked::Initialize | Asked::NewSession | Asked::LoadSession => {
@@ -723,52 +820,35 @@ impl Conversation {
                 },
                 // (v2: it never went in, and its turn never started.)
                 Asked::Prompt => self.interrupted("failed"),
-                Asked::Config | Asked::Other => {},
+                Asked::Config | Asked::Title | Asked::Login | Asked::Other => {},
             }
             return;
         }
         let result = &message["result"];
-        let cwd = self.setup.cwd.clone();
         match asked {
             Asked::Initialize => {
                 self.version = match result.get("protocolVersion").and_then(Value::as_u64) {
                     Some(2..) if self.version >= 2 => 2,
                     _ => 1,
                 };
-                if let Some(source) = self.setup.fork.take() {
-                    // A copy: the adapter's to make (it copies the
-                    // transcript); it starts as a new conversation.
-                    self.request(
-                        "session/fork",
-                        json!({ "sessionId": source, "cwd": cwd, "mcpServers": [] }),
-                        Asked::NewSession,
-                    );
-                    return;
-                }
-                match self.setup.resume.clone().or(self.session.clone()) {
-                    Some(session) => {
-                        self.phase = Phase::Loading;
-                        self.replayed = None;
-                        self.working_on_load = false;
-                        let (method, params) = if self.version >= 2 {
-                            let from = json!({ "type": "start" });
-                            let params = json!({
-                                "sessionId": session, "cwd": cwd, "replayFrom": from,
-                            });
-                            ("session/resume", params)
-                        } else {
-                            let params =
-                                json!({ "sessionId": session, "cwd": cwd, "mcpServers": [] });
-                            ("session/load", params)
-                        };
-                        self.request(method, params, Asked::LoadSession);
-                    },
-                    None => self.request(
-                        "session/new",
-                        json!({ "cwd": cwd, "mcpServers": [] }),
-                        Asked::NewSession,
-                    ),
-                }
+                let caps = result.get("capabilities");
+                let on =
+                    |path: &str| caps.and_then(|c| c.pointer(path)).is_some_and(|v| !v.is_null());
+                self.can_title = self.version >= 2 && on("/session/title");
+                self.can_image = if self.version >= 2 {
+                    on("/session/prompt/image")
+                } else {
+                    result
+                        .pointer("/agentCapabilities/promptCapabilities/image")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                };
+                self.auth_methods = result
+                    .get("authMethods")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                self.open_session();
             },
             Asked::NewSession | Asked::LoadSession => {
                 let session = result
@@ -812,6 +892,13 @@ impl Conversation {
                 }
             },
             Asked::Config => self.offered(result),
+            Asked::Title => {
+                if let Some(title) = result.get("title").and_then(Value::as_str) {
+                    self.title = Some(title.to_owned());
+                    self.events.push(Event::Title(title.to_owned()));
+                }
+            },
+            Asked::Login => self.open_session(),
             Asked::Other => {},
         }
     }
@@ -839,11 +926,51 @@ impl Conversation {
         }
     }
 
+    /// Its session: a copy, a resumed one, or a new one (after the adapter's
+    /// set up, or again once signed in).
+    fn open_session(&mut self) {
+        let cwd = self.setup.cwd.clone();
+        if let Some(source) = self.setup.fork.take() {
+            // A copy: the adapter's to make (it copies the
+            // transcript); it starts as a new conversation.
+            self.request(
+                "session/fork",
+                json!({ "sessionId": source, "cwd": cwd, "mcpServers": [] }),
+                Asked::NewSession,
+            );
+            return;
+        }
+        match self.setup.resume.clone().or(self.session.clone()) {
+            Some(session) => {
+                self.phase = Phase::Loading;
+                self.replayed = None;
+                self.working_on_load = false;
+                let (method, params) = if self.version >= 2 {
+                    let from = json!({ "type": "start" });
+                    let params = json!({
+                        "sessionId": session, "cwd": cwd, "replayFrom": from,
+                    });
+                    ("session/resume", params)
+                } else {
+                    let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": [] });
+                    ("session/load", params)
+                };
+                self.request(method, params, Asked::LoadSession);
+            },
+            None => self.request(
+                "session/new",
+                json!({ "cwd": cwd, "mcpServers": [] }),
+                Asked::NewSession,
+            ),
+        }
+    }
+
     /// Its reasoning, a part or all of it so far.
     fn thought(&mut self, kind: &str, update: &Value) {
         let id = update.get("messageId").and_then(Value::as_str).map(str::to_owned);
         let (text, whole) = if kind == "agent_thought" {
-            if id.is_none() {
+            // (A patch without its content leaves it as it was.)
+            if id.is_none() || update.get("content").is_none_or(Value::is_null) {
                 return;
             }
             (content_text(update.get("content")), true)
@@ -1145,6 +1272,11 @@ impl Conversation {
                 self.events.push(Event::TerminalChunk { id: id.to_owned(), text });
             },
             "plan" | "plan_update" => self.plan(update),
+            "plan_removed" => {
+                if let Some(id) = text("planId") {
+                    self.events.push(Event::PlanRemoved { id });
+                }
+            },
             "subagent_update" => self.subagent(update),
             "config_option_update" | "available_commands_update" => self.offered(update),
             "agent_thought" | "agent_thought_chunk" => self.thought(kind, update),
@@ -1539,12 +1671,17 @@ impl Conversation {
 
     // --- Turns ------------------------------------------------------------
 
-    fn send_prompt(&mut self, text: String) {
+    fn send_prompt(&mut self, text: String, files: Vec<String>) {
         let Some(session) = self.session.clone() else { return };
         self.reply = (None, String::new());
         self.phase = Phase::Working(true);
-        self.events.push(Event::PromptSent { text: text.clone() });
-        let prompt = json!([{ "type": "text", "text": text }]);
+        self.events.push(Event::PromptSent { text: with_files(&text, &files) });
+        let mut prompt = Vec::new();
+        if !text.is_empty() {
+            prompt.push(json!({ "type": "text", "text": text }));
+        }
+        prompt.extend(files.iter().map(|file| attachment(file, self.can_image)));
+        let prompt = Value::Array(prompt);
         self.request(
             "session/prompt",
             json!({ "sessionId": session, "prompt": prompt }),
@@ -1575,8 +1712,10 @@ impl Conversation {
     }
 
     fn next_queued(&mut self) {
-        if let Some(text) = self.queued.pop_front() {
-            self.send_prompt(text);
+        match self.queued.pop_front() {
+            Some(Queued::Text(text)) => self.send_prompt(text, Vec::new()),
+            Some(Queued::With { text, files }) => self.send_prompt(text, files),
+            None => {},
         }
     }
 }
@@ -1856,11 +1995,166 @@ fn choices(options: &[Value]) -> Vec<(String, String, String)> {
 fn content_text(content: Option<&Value>) -> String {
     match content {
         Some(Value::Array(blocks)) => {
-            blocks.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect()
+            let text: String =
+                blocks.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect();
+            // Its files, as a message with them is shown.
+            let files: Vec<String> = blocks
+                .iter()
+                .filter_map(|b| match b.get("type").and_then(Value::as_str) {
+                    Some("resource_link") => {
+                        b.get("name").and_then(Value::as_str).map(str::to_owned)
+                    },
+                    Some("image") => Some(
+                        b.pointer("/_meta/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image")
+                            .to_owned(),
+                    ),
+                    _ => None,
+                })
+                .collect();
+            with_files(&text, &files)
         },
         Some(block) => block.get("text").and_then(Value::as_str).unwrap_or_default().to_owned(),
         None => String::new(),
     }
+}
+
+/// A message's text with its files after it (by name), as it's shown.
+fn with_files(text: &str, files: &[String]) -> String {
+    let mut shown = text.to_owned();
+    for file in files {
+        let name = std::path::Path::new(file)
+            .file_name()
+            .map_or(file.clone(), |n| n.to_string_lossy().into_owned());
+        if !shown.is_empty() {
+            shown.push('\n');
+        }
+        shown.push_str(&format!("📎 {name}"));
+    }
+    shown
+}
+
+/// A file sent with a message: an image (if the agent takes them, and it's
+/// not too big) as one, else a link to it.
+fn attachment(path: &str, images: bool) -> Value {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map_or(path.to_owned(), |n| n.to_string_lossy().into_owned());
+    let extension = std::path::Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mime = match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    };
+    if let Some(mime) = mime.filter(|_| images) {
+        const IMAGE_MAX: u64 = 5 << 20;
+        let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= IMAGE_MAX);
+        if let Some(data) = small.then(|| std::fs::read(path).ok()).flatten() {
+            use base64::Engine as _;
+            let data = base64::engine::general_purpose::STANDARD.encode(data);
+            return json!({ "type": "image", "mimeType": mime, "data": data, "uri": format!("file://{path}"), "_meta": { "name": name } });
+        }
+    }
+    json!({ "type": "resource_link", "uri": format!("file://{path}"), "name": name })
+}
+
+/// A way to sign in's id (v2: `methodId`; v1: `id`).
+fn auth_id(method: &Value) -> Option<&str> {
+    method.get("methodId").or_else(|| method.get("id")).and_then(Value::as_str)
+}
+
+/// A way to sign in, as shown (those of a kind not known left out).
+fn sign_in_method(method: &Value) -> Option<artty_core::conversation::SignInMethod> {
+    let kind = method.get("type").and_then(Value::as_str);
+    if !matches!(kind, None | Some("agent" | "terminal")) {
+        return None;
+    }
+    let terminal = kind == Some("terminal");
+    let runs = terminal.then(|| {
+        let mut runs: Vec<String> = method
+            .get("args")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        for (name, value) in terminal_env(method) {
+            let kept = if safe_env(&name) {
+                ""
+            } else {
+                " (not set: it changes how programs are found or trusted)"
+            };
+            runs.push(format!("{name}={value}{kept}"));
+        }
+        runs.join(" ")
+    });
+    Some(artty_core::conversation::SignInMethod {
+        id: auth_id(method)?.to_owned(),
+        name: method.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        description: method.get("description").and_then(Value::as_str).map(str::to_owned),
+        terminal,
+        runs,
+    })
+}
+
+/// A terminal's way to sign in: its environment (v2: names and values; a
+/// map, as some say).
+fn terminal_env(method: &Value) -> Vec<(String, String)> {
+    match method.get("env") {
+        Some(Value::Array(list)) => list
+            .iter()
+            .filter_map(|e| {
+                Some((e.get("name")?.as_str()?.to_owned(), e.get("value")?.as_str()?.to_owned()))
+            })
+            .collect(),
+        Some(Value::Object(map)) => {
+            map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// An agent's variable that's set as it asks: not one that changes how
+/// programs are found, loaded or trusted (as ACP asks).
+pub fn safe_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let named = [
+        "PATH",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        "SHELL",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "PERL5LIB",
+        "PERL5OPT",
+        "RUBYOPT",
+        "RUBYLIB",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "NO_PROXY",
+    ];
+    !(named.contains(&upper.as_str())
+        || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.ends_with("_PROXY")
+        || name.is_empty()
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
 
 #[cfg(test)]
@@ -2989,5 +3283,68 @@ mod tests {
         );
         c.receive(&update(json!({ "sessionUpdate": "state_update", "state": "idle" })));
         assert_eq!(quiet(c.events()), [Event::Background(None)]);
+    }
+
+    #[test]
+    fn files_titles_and_signing_in() {
+        // A message queued by an older build (its text alone) still reads.
+        let queued: VecDeque<Queued> =
+            serde_json::from_value(json!(["old", { "text": "new", "files": ["/a.txt"] }])).unwrap();
+        assert!(matches!(&queued[0], Queued::Text(t) if t == "old"));
+        assert!(
+            matches!(&queued[1], Queued::With { files, .. } if files == &["/a.txt".to_owned()])
+        );
+        // An image to an agent that doesn't take them: a link to it.
+        assert_eq!(
+            attachment("/x/shot.png", false),
+            json!({ "type": "resource_link", "uri": "file:///x/shot.png", "name": "shot.png" })
+        );
+        // Not told a title it can't be told (no `session.title`).
+        let mut c = ready_v2();
+        c.set_title("A name");
+        assert!(sent(&mut c).is_empty());
+        // Ways to sign in: those of a kind not known, left out.
+        let methods: Vec<_> = [
+            json!({ "methodId": "a", "name": "A", "type": "agent" }),
+            json!({ "methodId": "b", "name": "B", "type": "_custom" }),
+            json!({ "id": "c", "name": "C" }),
+        ]
+        .iter()
+        .filter_map(sign_in_method)
+        .map(|m| m.id)
+        .collect();
+        assert_eq!(methods, ["a", "c"]);
+    }
+
+    #[test]
+    fn plans_withdrawn_thoughts_patched_and_variables_kept_safe() {
+        let mut c = ready_v2();
+        c.receive(&update(json!({ "sessionUpdate": "plan_removed", "planId": "p1" })));
+        assert_eq!(quiet(c.events()), [Event::PlanRemoved { id: "p1".into() }]);
+        // A thought's patch without its content: nothing told.
+        c.receive(&update(json!({ "sessionUpdate": "agent_thought", "messageId": "th" })));
+        assert!(quiet(c.events()).is_empty());
+        // Variables that change how programs are found or trusted: not set.
+        for name in [
+            "PATH",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "https_proxy",
+            "SSL_CERT_FILE",
+            "A B",
+        ] {
+            assert!(!safe_env(name), "{name}");
+        }
+        assert!(safe_env("ACP_INTERACTIVE_LOGIN"));
+        let method = json!({ "methodId": "t", "name": "T", "type": "terminal", "args": ["--login"],
+                             "env": [{ "name": "X", "value": "1" }, { "name": "NODE_OPTIONS", "value": "-r x" }] });
+        let shown = sign_in_method(&method).unwrap();
+        assert_eq!(
+            shown.runs.as_deref(),
+            Some(
+                "--login X=1 NODE_OPTIONS=-r x (not set: it changes how programs are found or trusted)"
+            )
+        );
     }
 }
