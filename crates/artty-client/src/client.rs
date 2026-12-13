@@ -63,6 +63,9 @@ pub enum Event {
     Queue(QueueUpdate),
     /// What sources posted that needs the user changed: all of it.
     Sources(artty_core::protocol::SourcesUpdate),
+    /// A conversation pane's conversation changed (asked for with
+    /// [`Client::watch_conversations`]).
+    Conversation(artty_core::conversation::Changed),
     Bell {
         pane: PaneId,
     },
@@ -265,6 +268,9 @@ impl Client {
                                     Some(ServerExtension::Queue(update)) => Event::Queue(update),
                                     Some(ServerExtension::Sources(update)) => {
                                         Event::Sources(update)
+                                    },
+                                    Some(ServerExtension::Conversation(changed)) => {
+                                        Event::Conversation(changed)
                                     },
                                     None => continue,
                                 }
@@ -625,6 +631,17 @@ impl Client {
 
     /// Also be sent `pane`'s screens, though no window here shows it (or,
     /// `None`, no longer); nothing with a server that doesn't read `peek`.
+    /// Be sent every conversation pane's conversation, whole, then its
+    /// changes ([`Event::Conversation`]). The server must say it sends them
+    /// (`extension::CONVERSATIONS`, a draft), and the client must have asked
+    /// for that kind ([`Client::start_with`]).
+    pub fn watch_conversations(&self) -> Result<(), String> {
+        if !self.supports(artty_core::protocol::extension::CONVERSATIONS) {
+            return Err("this server doesn't send conversations".into());
+        }
+        self.send(&artty_core::conversation::Watch { on: true }.message())
+    }
+
     pub fn peek(&self, pane: Option<PaneId>) -> Result<(), String> {
         if !self.supports(artty_core::protocol::extension::PEEK) {
             return Ok(());

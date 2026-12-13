@@ -77,6 +77,7 @@ pub fn incoming(server: ServerId, message: &mut ServerMessage) {
                     },
                     // (No pane's: nothing to tag.)
                     ServerExtension::Sources(_) => {},
+                    ServerExtension::Conversation(changed) => tag(&mut changed.pane),
                 }
                 *message = extension.message();
             }

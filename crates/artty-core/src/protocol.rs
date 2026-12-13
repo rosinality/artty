@@ -1175,6 +1175,12 @@ pub mod extension {
     pub const SOURCES: &str = "sources";
     /// App → server: [`super::Peek`].
     pub const PEEK: &str = "peek";
+    /// Both ways, a draft (not released: its payloads may change, and only
+    /// apps built with this server's build should ask for it): app →
+    /// server, [`crate::conversation::Watch`]; server → app,
+    /// [`crate::conversation::Changed`]. Not in
+    /// [`super::ServerExtension::KINDS`]: an app asks for it by name.
+    pub const CONVERSATIONS: &str = "conversations.draft";
     /// Server → app, the connection itself: what the server sends after
     /// an `Extensions` listing this is one deflate stream (flushed as it
     /// sends), until the connection ends. Apps ask for it over a network,
@@ -1342,6 +1348,7 @@ pub enum ServerExtension {
     Status(StatusUpdate),
     Queue(QueueUpdate),
     Sources(SourcesUpdate),
+    Conversation(crate::conversation::Changed),
 }
 
 impl ServerExtension {
@@ -1355,6 +1362,7 @@ impl ServerExtension {
             extension::STATUS => postcard::from_bytes(data).map(Self::Status),
             extension::QUEUE => postcard::from_bytes(data).map(Self::Queue),
             extension::SOURCES => postcard::from_bytes(data).map(Self::Sources),
+            extension::CONVERSATIONS => postcard::from_bytes(data).map(Self::Conversation),
             _ => {
                 log::debug!("skipped an extension of unknown kind {kind:?}");
                 return None;
@@ -1368,6 +1376,7 @@ impl ServerExtension {
             Self::Status(_) => extension::STATUS,
             Self::Queue(_) => extension::QUEUE,
             Self::Sources(_) => extension::SOURCES,
+            Self::Conversation(_) => extension::CONVERSATIONS,
         }
     }
 
@@ -1377,6 +1386,7 @@ impl ServerExtension {
             Self::Status(update) => postcard::to_stdvec(update),
             Self::Queue(update) => postcard::to_stdvec(update),
             Self::Sources(update) => postcard::to_stdvec(update),
+            Self::Conversation(changed) => postcard::to_stdvec(changed),
         };
         ServerMessage::Extension { kind: self.kind().to_owned(), data: data.unwrap_or_default() }
     }

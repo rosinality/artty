@@ -641,3 +641,101 @@ fn a_crash_leaves_nothing_it_started() {
     scratch.crash();
     wait_for("what it started to end", || !running(marker));
 }
+
+/// An app's view of the scratch server's conversations: connected, asking
+/// for them (`extension::CONVERSATIONS`).
+struct Watching {
+    _client: artty_client::Client,
+    events: std::sync::mpsc::Receiver<artty_client::Event>,
+    shown: std::collections::HashMap<u64, artty_core::conversation::Shown>,
+}
+
+impl Watching {
+    fn new(scratch: &Scratch) -> Watching {
+        let socket = if cfg!(target_os = "macos") {
+            scratch.dir.join("t/artty-server.sock")
+        } else {
+            // SAFETY: getuid can't fail.
+            scratch.dir.join(format!("t/artty-{}/server.sock", unsafe { common::libc_getuid() }))
+        };
+        let stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        let link = artty_client::Link::socket(stream).unwrap();
+        let kinds = [artty_core::protocol::extension::CONVERSATIONS];
+        let (client, events) = artty_client::Client::start_with(link, "test", &kinds).unwrap();
+        client.watch_conversations().unwrap();
+        Watching { _client: client, events, shown: Default::default() }
+    }
+
+    /// Wait till `pane`'s conversation is as `done` says.
+    fn until(&mut self, pane: &str, mut done: impl FnMut(&artty_core::conversation::Shown) -> bool) {
+        let pane: u64 = pane.parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if self.shown.get(&pane).is_some_and(&mut done) {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "waited too long: {:?}", self.shown.get(&pane));
+            if let Ok(artty_client::Event::Conversation(changed)) = self.events.recv_timeout(left) {
+                let shown = self.shown.entry(changed.pane).or_default();
+                if changed.whole {
+                    *shown = Default::default();
+                }
+                for change in &changed.changes {
+                    shown.apply(change);
+                }
+            }
+        }
+    }
+}
+
+fn says(shown: &artty_core::conversation::Shown, text: &str) -> bool {
+    use artty_core::conversation::Item;
+    shown.items.iter().any(|(_, item)| matches!(item, Item::Agent { text: t } if t == text))
+}
+
+#[test]
+fn its_conversation_sent_to_apps() {
+    use artty_core::conversation::{Item, State};
+    if !IN_SERVER {
+        // (`artty acp` tells the server only what hooks would.)
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "hello there"]);
+    assert_eq!(stdout(&out), "echo: hello there", "{}", stderr(&out));
+    app.until(&pane, |shown| {
+        says(shown, "echo: hello there")
+            && matches!(shown.state, Some(State::Idle { .. }))
+            && shown.agent == "claude"
+            && shown
+                .items
+                .iter()
+                .any(|(_, i)| matches!(i, Item::User { text, .. } if text == "hello there"))
+    });
+
+    // A permission request, and how it went.
+    let file = scratch.dir.join("notes.txt");
+    let id = no_wait(&scratch, &pane, &format!("edit {}", file.display()));
+    app.until(&pane, |shown| matches!(shown.state, Some(State::NeedsYou)));
+    let request = permission_waiting(&scratch);
+    scratch.artty(&["approval", "allow", &request]);
+    scratch.artty(&["ask", "--result", &id, "--timeout", "20"]);
+    app.until(&pane, |shown| {
+        let decided = shown.items.iter().any(|(_, i)| {
+            matches!(i, Item::Permission { decided: Some(d), .. } if d == "allow_once")
+        });
+        let tool = shown.items.iter().any(|(_, i)| matches!(i, Item::Tool { title, .. } if title == "Edit notes.txt"));
+        decided && tool && says(shown, "edited")
+    });
+
+    // Across a new build taking over: as it stood, to an app connecting
+    // after.
+    scratch.hand_over();
+    let mut after = Watching::new(&scratch);
+    after.until(&pane, |shown| says(shown, "echo: hello there") && says(shown, "edited"));
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "more"]);
+    assert_eq!(stdout(&out), "echo: more", "{}", stderr(&out));
+    after.until(&pane, |shown| says(shown, "echo: more"));
+}

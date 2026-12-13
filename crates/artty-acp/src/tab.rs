@@ -23,7 +23,13 @@ use serde_json::Value;
 
 use serde::{Deserialize, Serialize};
 
+use artty_core::conversation::{Change, Item, State as Shown, ToolStatus};
+
 use crate::{Adapter, Conversation, Phase, Setup};
+
+/// Where the conversation goes as data (see `artty_core::conversation`),
+/// as it changes: the server's, for apps.
+pub type Updates = Arc<dyn Fn(Vec<Change>) + Send + Sync>;
 
 /// Set for the adapter (and so the agent): its hooks don't report to artty,
 /// this does.
@@ -66,6 +72,9 @@ pub struct State {
     pub conversation: Value,
     pub input: String,
     pub unshown: String,
+    /// What the conversation's changes are numbered by (see [`Updates`]).
+    #[serde(default)]
+    pub shown: Told,
     pub adapter: crate::adapter::Handed,
 }
 
@@ -103,6 +112,8 @@ pub struct Options {
     /// The artty server's socket and this tab's id there; none: nothing
     /// told.
     pub artty: Option<(PathBuf, SessionId)>,
+    /// Where it goes as data; none: nowhere.
+    pub updates: Option<Updates>,
 }
 
 /// `artty acp`'s arguments: `[AGENT] [--resume ID | --fork ID] [--model M]
@@ -230,7 +241,8 @@ pub fn run(
     events: Sender<Input>,
     rx: &Receiver<Input>,
 ) -> Result<(), String> {
-    let Options { agent, adapter, setup, env, path, log, own_group, guard, group, artty } = options;
+    let Options { agent, adapter, setup, env, path, log, own_group, guard, group, artty, updates } =
+        options;
     let report = artty.as_ref().map(|(socket, tab)| Reporter::new(socket.clone(), *tab));
     let mut tab = Tab {
         agent,
@@ -251,6 +263,8 @@ pub fn run(
         paste: None,
         partial: Vec::new(),
         unshown: String::new(),
+        updates,
+        told: Told::default(),
         asked: None,
         quit: false,
         failed: false,
@@ -258,6 +272,8 @@ pub fn run(
     };
     // Pastes (and asks) come bracketed.
     tab.screen.write(b"\x1b[?2004h");
+    let started = Change::Started { agent: tab.agent.clone(), parent: None, title: None };
+    tab.tell(vec![started, Change::State(Shown::Starting)]);
     tab.start()?;
     finish(tab, rx);
     Ok(())
@@ -271,6 +287,7 @@ pub fn resume(
     screen: &mut dyn Screen,
     group: Option<Arc<AtomicI32>>,
     artty: Option<(PathBuf, SessionId)>,
+    updates: Option<Updates>,
     events: Sender<Input>,
     rx: &Receiver<Input>,
 ) -> Result<(), String> {
@@ -310,6 +327,8 @@ pub fn resume(
         paste: None,
         partial: Vec::new(),
         unshown: state.unshown,
+        updates,
+        told: state.shown,
         asked: None,
         quit: false,
         failed: false,
@@ -329,6 +348,7 @@ pub fn resume(
 fn finish(mut tab: Tab, rx: &Receiver<Input>) {
     tab.main(rx);
     tab.stop_adapter();
+    tab.tell(vec![Change::Ended]);
     if tab.failed {
         // Kept open, to be read.
         let text = std::fs::read_to_string(&tab.log).unwrap_or_default();
@@ -379,6 +399,8 @@ struct Tab<'a> {
     partial: Vec<u8>,
     /// What of the reply isn't shown yet (a line at a time).
     unshown: String,
+    updates: Option<Updates>,
+    told: Told,
     /// The connection a permission request waiting is put to artty on
     /// (closed when it's answered here).
     asked: Option<UnixStream>,
@@ -516,6 +538,7 @@ impl Tab<'_> {
             conversation,
             input: self.input.clone(),
             unshown: self.unshown.clone(),
+            shown: self.told.clone(),
             adapter,
         })
     }
@@ -563,6 +586,8 @@ impl Tab<'_> {
 
     fn happened(&mut self, event: crate::Event) {
         use crate::Event as E;
+        let changes = self.told.changes(&event);
+        self.tell(changes);
         match event {
             E::Error { what, text } => self.say(&format!("\x1b[31m{what}: {text}\x1b[0m")),
             E::Failed => {
@@ -610,6 +635,7 @@ impl Tab<'_> {
                 self.show_reply(false);
             },
             E::Doing(doing) => self.status(AgentState::Working, Some(doing), None),
+            E::Tool { .. } => {},
             E::ToolDone { name, input, title, failed } => {
                 self.show_reply(true);
                 let mark = if failed { "\x1b[31m✕\x1b[0m" } else { "\x1b[2m⏺\x1b[0m" };
@@ -674,6 +700,13 @@ impl Tab<'_> {
             E::Title(title) => self.screen.write(format!("\x1b]0;{title}\x07").as_bytes()),
         }
         self.prompt_line();
+    }
+
+    /// Its changes, to where it goes as data.
+    fn tell(&self, changes: Vec<Change>) {
+        if let (Some(updates), false) = (&self.updates, changes.is_empty()) {
+            updates(changes);
+        }
     }
 
     // --- What's shown -----------------------------------------------------
@@ -946,4 +979,125 @@ fn unfinished_escape(rest: &[u8]) -> bool {
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// What's been told of the conversation as data: its items' numbering, and
+/// which are under way (the reply being written, the permission request
+/// waiting). Carried across a hand-over with it ([`State`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Told {
+    next: u64,
+    /// The item last told of.
+    last: Option<String>,
+    /// The reply being written, its item's id.
+    reply: Option<String>,
+    /// The permission request waiting: its item's id, request id, title.
+    permission: Option<(String, u64, String)>,
+}
+
+impl Told {
+    fn id(&mut self, prefix: &str) -> String {
+        self.next += 1;
+        format!("{prefix}{}", self.next)
+    }
+
+    fn item(&mut self, id: String, item: Item) -> Change {
+        self.last = Some(id.clone());
+        Change::Item { id, item }
+    }
+
+    fn notice(&mut self, text: String) -> Change {
+        let id = self.id("n");
+        self.item(id, Item::Notice { text })
+    }
+
+    /// `event` as changes to the conversation.
+    fn changes(&mut self, event: &crate::Event) -> Vec<Change> {
+        use crate::Event as E;
+        match event {
+            E::Error { what, text } => vec![self.notice(format!("{what}: {text}"))],
+            E::Failed => vec![Change::State(Shown::Unknown)],
+            E::Ready { .. } => vec![Change::State(Shown::Idle { stop: None })],
+            E::PromptSent { text } => {
+                self.reply = None;
+                let id = self.id("u");
+                let item = self.item(id, Item::User { text: text.clone(), from: None });
+                vec![item, Change::State(Shown::Running)]
+            },
+            E::Queued { text } => vec![self.notice(format!("(after this turn) {text}"))],
+            E::OwnTurn => {
+                self.reply = None;
+                let notice = self.notice("The agent went on by itself.".into());
+                vec![notice, Change::State(Shown::Running)]
+            },
+            E::Chunk { text, new_message } => match &self.reply {
+                // The same message, nothing told since: added to.
+                Some(id) if !new_message && self.last.as_ref() == Some(id) => {
+                    vec![Change::Chunk { id: id.clone(), text: text.clone() }]
+                },
+                _ => {
+                    let id = self.id("a");
+                    self.reply = Some(id.clone());
+                    vec![self.item(id, Item::Agent { text: text.clone() })]
+                },
+            },
+            E::Doing(_) | E::ToolDone { .. } => Vec::new(),
+            E::Tool { id, title, kind, status } => {
+                let status = match status.as_deref() {
+                    Some("in_progress") => ToolStatus::Running,
+                    Some("completed") => ToolStatus::Done,
+                    Some("failed") => ToolStatus::Failed,
+                    _ => ToolStatus::Pending,
+                };
+                let tool = Item::Tool {
+                    title: title.clone(),
+                    kind: kind.clone(),
+                    status,
+                    content: Vec::new(),
+                    child: None,
+                };
+                vec![self.item(format!("t:{id}"), tool)]
+            },
+            E::Permission { id, title, .. } => {
+                let item_id = format!("p:{id}");
+                let request = id.as_u64().unwrap_or(0);
+                self.permission = Some((item_id.clone(), request, title.clone()));
+                let item = Item::Permission {
+                    request,
+                    title: title.clone(),
+                    options: Vec::new(),
+                    decided: None,
+                };
+                vec![self.item(item_id, item), Change::State(Shown::NeedsYou)]
+            },
+            E::PermissionAnswered { kind, working, .. } => {
+                let mut changes = self.permission_decided(kind.as_deref().unwrap_or("cancelled"));
+                if *working {
+                    changes.push(Change::State(Shown::Running));
+                }
+                changes
+            },
+            E::TurnEnded { .. } => {
+                vec![Change::State(Shown::Idle { stop: Some("end_turn".into()) })]
+            },
+            E::Interrupted { how } => {
+                let mut changes = self.permission_decided("cancelled");
+                changes.push(Change::State(Shown::Idle { stop: Some(how.clone()) }));
+                changes
+            },
+            E::Title(title) => vec![Change::Title(title.clone())],
+        }
+    }
+
+    fn permission_decided(&mut self, decided: &str) -> Vec<Change> {
+        let Some((id, request, title)) = self.permission.take() else { return Vec::new() };
+        let item = Item::Permission {
+            request,
+            title,
+            options: Vec::new(),
+            decided: Some(decided.to_owned()),
+        };
+        // (Not `item`: it changes one told before, not the last.)
+        vec![Change::Item { id, item }]
+    }
 }

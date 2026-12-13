@@ -257,10 +257,26 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
      across a takeover (the same adapter processes after it, the
      conversation remembered), and nothing left once the server stopped.
    - `artty acp` stays, for `acp-in-server = false`.
-4. `conversation.1` down to apps, read-only, and artty-code showing it as
-   messages and tool titles; status and permission requests told to the
-   server in-process. The kind stays unreleased (a build-local name)
-   until step 5 has mapped v2 onto it: once released it's frozen.
+4. ~~The conversation down to apps, read-only, and artty-code showing
+   it.~~ What's there:
+   - The tab tells its conversation as changes
+     (`artty_core::conversation::Change`: items put by id, chunks, state,
+     title, its end), to the server's inbox, in-process.
+   - The server keeps each conversation pane's as it stands
+     (`conversation::Shown`, chunks folded in: no log grows), carried
+     across a takeover with the pane.
+   - The extension is a draft, `conversations.draft`: an app asks for it
+     by name (it's not in `ServerExtension::KINDS`, so artty isn't sent
+     it), says `Watch`, and is sent each conversation whole, then its
+     changes (`Changed`). It becomes `conversation.1`, frozen, once step
+     5 has mapped v2 onto it.
+   - artty-code connects to this Mac's server (or `ARTTY_SOCKET`'s),
+     and shows the conversations by what they're doing and the chosen
+     one's messages, tool calls, permission requests and notices.
+   - Not yet: status and permission requests still go to the server by
+     its socket (as `artty acp`'s do); a conversation resumed shows from
+     where it was resumed (its replay isn't kept: v2's is, step 5);
+     permission requests' options aren't sent.
 5. ACP v2 in `Conversation`: resume with replay, `state_update`,
    subagents, idempotency keys.
 6. Input from apps; the conversation done properly (markdown, tool cards,

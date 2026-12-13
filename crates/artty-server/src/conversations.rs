@@ -83,6 +83,8 @@ pub struct Start<'a> {
     pub socket: &'a Path,
     /// Where `artty` is, for the agent (first on its PATH).
     pub cli_dir: Option<&'a Path>,
+    /// Where its conversation goes as data.
+    pub updates: tab::Updates,
 }
 
 /// What the server keeps of a conversation pane, to hand it over.
@@ -152,7 +154,13 @@ pub fn start(
         env.push((name.to_owned(), locale));
     }
     let begin = Begin::New { agent, adapter, setup, env };
-    let opened = Open { id: start.id, cwd, socket: start.socket, cli_dir: start.cli_dir };
+    let opened = Open {
+        id: start.id,
+        cwd,
+        socket: start.socket,
+        cli_dir: start.cli_dir,
+        updates: start.updates,
+    };
     open(opened, begin, options, size, theme, sink)
 }
 
@@ -165,8 +173,8 @@ pub fn adopt(
     theme: Arc<Theme>,
     sink: Arc<dyn Fn(PaneId, Event) + Send + Sync>,
 ) -> Result<(Session, Handle), String> {
-    let Adopt { id, state, cwd, socket } = handed;
-    let opened = Open { id, cwd, socket, cli_dir: None };
+    let Adopt { id, state, cwd, socket, updates } = handed;
+    let opened = Open { id, cwd, socket, cli_dir: None, updates };
     open(opened, Begin::Handed(Box::new(state)), options, size, theme, sink)
 }
 
@@ -176,6 +184,7 @@ pub struct Adopt<'a> {
     pub state: tab::State,
     pub cwd: PathBuf,
     pub socket: &'a Path,
+    pub updates: tab::Updates,
 }
 
 struct Open<'a> {
@@ -183,6 +192,7 @@ struct Open<'a> {
     cwd: PathBuf,
     socket: &'a Path,
     cli_dir: Option<&'a Path>,
+    updates: tab::Updates,
 }
 
 fn open(
@@ -193,7 +203,7 @@ fn open(
     theme: Arc<Theme>,
     sink: Arc<dyn Fn(PaneId, Event) + Send + Sync>,
 ) -> Result<(Session, Handle), String> {
-    let Open { id, cwd, socket, cli_dir } = opened;
+    let Open { id, cwd, socket, cli_dir, updates } = opened;
     let shown = Arc::new(Mutex::new((size.columns, size.lines)));
     // The agent's terminal UI, while it has the pane (^T): its PTY, and its
     // process (its session's leader).
@@ -262,12 +272,13 @@ fn open(
                         guard: std::env::current_exe().ok(),
                         group: Some(group),
                         artty,
+                        updates: Some(updates),
                     };
                     screen.write(cwd_report(&screen.cwd).as_bytes());
                     tab::run(options, &mut screen, events, &rx)
                 },
                 Begin::Handed(state) => {
-                    tab::resume(*state, &mut screen, Some(group), artty, events, &rx)
+                    tab::resume(*state, &mut screen, Some(group), artty, Some(updates), events, &rx)
                 },
             };
             if let Err(err) = ran {

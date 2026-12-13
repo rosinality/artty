@@ -67,6 +67,8 @@ pub(crate) enum Input {
     DirsChanged(Vec<PathBuf>),
     /// Something a status line shows was found out (see `status`).
     Status(status::Job, Result<String, String>),
+    /// A conversation pane's conversation changed (see `conversations`).
+    Conversation(artty_core::layout::PaneId, Vec<artty_core::conversation::Change>),
 }
 
 /// Run the server until its last session ends. Fails if another server is

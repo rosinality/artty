@@ -67,6 +67,15 @@ pub enum Event {
     },
     /// What it's doing now (a tool in use).
     Doing(String),
+    /// A tool call, new or changed: its id, title, kind (`read`, `edit`,
+    /// `execute`, …) and status (`pending`, `in_progress`, `completed`,
+    /// `failed`).
+    Tool {
+        id: String,
+        title: String,
+        kind: Option<String>,
+        status: Option<String>,
+    },
     /// A tool's use ended: its name and input (as Claude Code names them),
     /// its title.
     ToolDone {
@@ -508,6 +517,12 @@ impl Conversation {
                 }
                 let status = text("status");
                 let finished = matches!(status.as_deref(), Some("completed" | "failed"));
+                self.events.push(Event::Tool {
+                    id: call.clone(),
+                    title: entry.2.clone(),
+                    kind: text("kind"),
+                    status: status.clone(),
+                });
                 // What it's doing now (a tool's generic title, as
                 // "Terminal", comes first: its own, with its input, next).
                 let doing = entry.2.clone();
@@ -584,6 +599,11 @@ impl Conversation {
 mod tests {
     use super::*;
 
+    /// Its events but tool calls' (told apart by `tools_told`).
+    fn quiet(events: Vec<Event>) -> Vec<Event> {
+        events.into_iter().filter(|e| !matches!(e, Event::Tool { .. })).collect()
+    }
+
     fn setup() -> Setup {
         Setup { cwd: "/work".into(), ..Setup::default() }
     }
@@ -625,7 +645,10 @@ mod tests {
         assert_eq!(out[0].0, "session/new");
         assert_eq!(out[0].1["params"]["cwd"], "/work");
         c.receive(&answer(2, json!({ "sessionId": "s1" })));
-        assert_eq!(c.events(), [Event::Ready { session: Some("s1".into()), resumed: false }]);
+        assert_eq!(
+            quiet(c.events()),
+            [Event::Ready { session: Some("s1".into()), resumed: false }]
+        );
         assert_eq!(c.phase(), Phase::Idle);
         c
     }
@@ -643,7 +666,7 @@ mod tests {
         c.receive(&chunk("m2", "last"));
         c.receive(&answer(id, json!({ "stopReason": "end_turn" })));
         assert_eq!(
-            c.events(),
+            quiet(c.events()),
             [
                 Event::PromptSent { text: "hello".into() },
                 Event::Chunk { text: "one ".into(), new_message: true },
@@ -667,7 +690,7 @@ mod tests {
         let out = sent(&mut c);
         assert_eq!(out[0].1["params"]["prompt"][0]["text"], "second");
         assert_eq!(
-            c.events(),
+            quiet(c.events()),
             [
                 Event::PromptSent { text: "first".into() },
                 Event::Queued { text: "second".into() },
@@ -700,7 +723,7 @@ mod tests {
             },
         }));
         assert!(c.waits_for_permission());
-        c.events();
+        quiet(c.events());
         // Another request's answer changes nothing.
         c.decide(&json!("p0"), "allow_once");
         assert!(c.waits_for_permission());
@@ -712,7 +735,7 @@ mod tests {
             json!({ "outcome": "selected", "optionId": "yes" })
         );
         assert_eq!(
-            c.events(),
+            quiet(c.events()),
             [Event::PermissionAnswered {
                 title: "Edit notes.txt".into(),
                 kind: Some("allow_once".into()),
@@ -732,13 +755,13 @@ mod tests {
             "rawInput": { "file_path": "notes.txt" },
             "_meta": { "claudeCode": { "toolName": "Edit" } },
         })));
-        c.events();
+        quiet(c.events());
         c.receive(&json!({
             "jsonrpc": "2.0", "id": 7, "method": "session/request_permission",
             "params": { "toolCall": { "toolCallId": "t1" }, "options": [] },
         }));
         assert_eq!(
-            c.events(),
+            quiet(c.events()),
             [Event::Permission {
                 id: json!(7),
                 title: "Edit notes.txt".into(),
@@ -757,7 +780,7 @@ mod tests {
             "params": { "toolCall": { "toolCallId": "t1", "title": "Edit" }, "options": [] },
         }));
         sent(&mut c);
-        c.events();
+        quiet(c.events());
         c.cancel();
         let out = sent(&mut c);
         assert_eq!(out[0].1["result"]["outcome"], json!({ "outcome": "cancelled" }));
@@ -772,7 +795,7 @@ mod tests {
         assert_eq!(c.phase(), Phase::Working(false));
         c.receive(&update(json!({ "sessionUpdate": "usage_update", "cost": { "amount": 0.1 } })));
         assert_eq!(
-            c.events(),
+            quiet(c.events()),
             [
                 Event::OwnTurn,
                 Event::Chunk { text: "done in the background".into(), new_message: true },
@@ -781,9 +804,9 @@ mod tests {
         );
         // Interrupted, it has no answer to wait for.
         c.receive(&chunk("m2", "again"));
-        c.events();
+        quiet(c.events());
         c.cancel();
-        assert_eq!(c.events(), [Event::Interrupted { how: "interrupted".into() }]);
+        assert_eq!(quiet(c.events()), [Event::Interrupted { how: "interrupted".into() }]);
         assert_eq!(c.phase(), Phase::Idle);
     }
 
@@ -804,7 +827,7 @@ mod tests {
         c.receive(&call("in_progress", "cargo test"));
         c.receive(&call("in_progress", "cargo test"));
         c.receive(&call("completed", ""));
-        let events = c.events();
+        let events = quiet(c.events());
         assert_eq!(
             events[1..],
             [
@@ -822,6 +845,30 @@ mod tests {
     }
 
     #[test]
+    fn tools_told() {
+        let mut c = ready();
+        c.prompt("run".into());
+        c.receive(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "Read a.rs",
+            "kind": "read",
+            "status": "pending",
+        })));
+        let tools: Vec<Event> =
+            c.events().into_iter().filter(|e| matches!(e, Event::Tool { .. })).collect();
+        assert_eq!(
+            tools,
+            [Event::Tool {
+                id: "t1".into(),
+                title: "Read a.rs".into(),
+                kind: Some("read".into()),
+                status: Some("pending".into()),
+            }]
+        );
+    }
+
+    #[test]
     fn resumed_quietly() {
         let mut c = Conversation::new(Setup { resume: Some("old".into()), ..setup() });
         c.start();
@@ -834,7 +881,10 @@ mod tests {
         // The replay isn't news.
         c.receive(&chunk("m1", "said before"));
         c.receive(&answer(2, Value::Null));
-        assert_eq!(c.events(), [Event::Ready { session: Some("old".into()), resumed: true }]);
+        assert_eq!(
+            quiet(c.events()),
+            [Event::Ready { session: Some("old".into()), resumed: true }]
+        );
         assert_eq!(c.session(), Some("old"));
         // Started again (back from the terminal UI): loaded again.
         c.start();
@@ -861,7 +911,10 @@ mod tests {
         assert_eq!(out[0].0, "session/set_config_option");
         assert_eq!(out[0].1["params"]["value"], "opus");
         assert_eq!(out[1].0, "session/set_mode");
-        assert_eq!(c.events(), [Event::Ready { session: Some("copy".into()), resumed: false }]);
+        assert_eq!(
+            quiet(c.events()),
+            [Event::Ready { session: Some("copy".into()), resumed: false }]
+        );
     }
 
     #[test]
@@ -870,7 +923,7 @@ mod tests {
         c.start();
         c.receive(&json!({ "jsonrpc": "2.0", "id": 1, "error": { "message": "no login" } }));
         assert_eq!(
-            c.events(),
+            quiet(c.events()),
             [Event::Error { what: "Initialize".into(), text: "no login".into() }, Event::Failed]
         );
     }

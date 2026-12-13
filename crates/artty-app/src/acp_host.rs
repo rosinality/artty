@@ -54,6 +54,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         guard: None,
         group: None,
         artty,
+        updates: None,
     };
     let (events, rx) = mpsc::channel();
     let paused = Arc::new(AtomicBool::new(false));

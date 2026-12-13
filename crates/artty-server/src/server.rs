@@ -445,6 +445,13 @@ pub(crate) struct Server {
     adopted: Vec<PaneId>,
     /// Taking over from a previous build (see `adopt`).
     taking_over: bool,
+    /// The main loop's inbox, for threads of its own (conversation panes').
+    inbox: Arc<Inbox>,
+    /// Conversation panes' conversations as they stand (see
+    /// `artty_core::conversation`), for apps.
+    shown: HashMap<PaneId, artty_core::conversation::Shown>,
+    /// Apps sent conversations (`extension::CONVERSATIONS`).
+    watching: HashSet<ClientId>,
     /// Conversation panes' handles (see `conversations`), to hand them over.
     conversations: HashMap<PaneId, crate::conversations::Handle>,
     /// Conversation panes a previous build handed over, until placed.
@@ -684,6 +691,7 @@ fn handover_copy(executable: &Path) -> std::io::Result<PathBuf> {
 
 impl Server {
     pub(crate) fn new(socket: PathBuf, inbox: Arc<Inbox>, listener_fd: i32) -> Self {
+        let conversation_inbox = inbox.clone();
         let (config, error) = Config::load();
         if let Some(error) = error {
             log::error!("config: {error}");
@@ -766,6 +774,9 @@ impl Server {
             listener_fd,
             handover_to: None,
             taking_over: false,
+            inbox: conversation_inbox,
+            shown: HashMap::new(),
+            watching: HashSet::new(),
             conversations: HashMap::new(),
             handed_conversations: HashMap::new(),
             handed: HashMap::new(),
@@ -1350,6 +1361,7 @@ impl Server {
                     adapters: &self.config.acp,
                     socket: &self.socket,
                     cli_dir: self.cli_dir.as_deref(),
+                    updates: self.conversation_updates(id),
                 };
                 let (session, handle) = crate::conversations::start(
                     start,
@@ -1372,6 +1384,41 @@ impl Server {
         self.panes.insert(id, pane);
         self.had_panes = true;
         Ok(id)
+    }
+
+    /// A conversation pane's conversation changed: kept, and sent to the
+    /// apps that asked for conversations.
+    fn conversation_changed(
+        &mut self,
+        pane: PaneId,
+        changes: Vec<artty_core::conversation::Change>,
+    ) {
+        use artty_core::conversation::Change;
+        let ended = changes.iter().any(|c| matches!(c, Change::Ended));
+        let shown = self.shown.entry(pane).or_default();
+        for change in &changes {
+            shown.apply(change);
+        }
+        if ended {
+            self.shown.remove(&pane);
+        }
+        let message = ServerExtension::Conversation(artty_core::conversation::Changed {
+            pane,
+            whole: false,
+            changes,
+        })
+        .message();
+        for &client in &self.watching {
+            self.send(client, message.clone());
+        }
+    }
+
+    /// Where a conversation pane's thread tells its conversation's changes.
+    fn conversation_updates(&self, pane: PaneId) -> artty_acp::tab::Updates {
+        let inbox = self.inbox.clone();
+        Arc::new(move |changes| {
+            let _ = inbox.send(Input::Conversation(pane, changes));
+        })
     }
 
     /// The workspace and tab holding a pane.
@@ -2189,6 +2236,7 @@ impl Server {
                 let mut kinds: Vec<String> = ServerExtension::KINDS
                     .iter()
                     .chain(artty_core::protocol::CLIENT_KINDS)
+                    .chain(&[artty_core::protocol::extension::CONVERSATIONS])
                     .map(|&k| k.to_owned())
                     .collect();
                 // Compressed from here on, the best way it asked for (its
@@ -2231,8 +2279,10 @@ impl Server {
             Input::Status(job, result) => {
                 self.status.finished(job, result);
             },
+            Input::Conversation(pane, changes) => self.conversation_changed(pane, changes),
             Input::Disconnected(id) => {
                 self.clients.remove(&id);
+                self.watching.remove(&id);
                 self.watches.forget(id);
                 // What it was sending is cut short: no half files.
                 for (_, receiving) in self.uploads.extract_if(|(client, _), _| *client == id) {
@@ -2705,6 +2755,25 @@ impl Server {
             },
             ClientMessage::Ping { id } => self.send(client, ServerMessage::Pong { id }),
             ClientMessage::Extension { kind, data } => match kind.as_str() {
+                artty_core::protocol::extension::CONVERSATIONS => {
+                    let Some(watch) = artty_core::conversation::Watch::decode(&data) else {
+                        return;
+                    };
+                    if !watch.on {
+                        self.watching.remove(&client);
+                        return;
+                    }
+                    self.watching.insert(client);
+                    // Each as it stands, then its changes as they come.
+                    for (&pane, shown) in &self.shown {
+                        let changed = artty_core::conversation::Changed {
+                            pane,
+                            whole: true,
+                            changes: shown.replay(),
+                        };
+                        self.send(client, ServerExtension::Conversation(changed).message());
+                    }
+                },
                 artty_core::protocol::extension::PEEK => {
                     let peek = artty_core::protocol::Peek::decode(&data);
                     if let (Some(peek), Some(client)) = (peek, self.clients.get_mut(&client)) {
@@ -6473,6 +6542,7 @@ impl Server {
                 meta: pane.meta(),
                 size: pane.session.size(),
                 cwd: handle.cwd.clone(),
+                shown: self.shown.get(&id).cloned().unwrap_or_default(),
             });
         }
         let header = handover::Header {
@@ -6576,7 +6646,9 @@ impl Server {
             state: handed.state,
             cwd: handed.cwd,
             socket: &self.socket,
+            updates: self.conversation_updates(id),
         };
+        self.shown.insert(id, handed.shown);
         let (session, handle) = crate::conversations::adopt(
             adopt,
             options,

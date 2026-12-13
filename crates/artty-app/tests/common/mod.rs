@@ -140,7 +140,7 @@ impl Drop for Scratch {
 
 unsafe extern "C" {
     #[link_name = "getuid"]
-    fn libc_getuid() -> u32;
+    pub fn libc_getuid() -> u32;
 }
 
 fn spawn_server(dir: &std::path::Path) -> Child {

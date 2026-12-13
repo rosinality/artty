@@ -5,9 +5,10 @@
 //! order and sends them to apps that read them; an app sends [`Input`]
 //! back, which the server passes to the host. See `docs/artty-code.md`.
 //!
-//! Nothing uses these yet: they are the shape the design settles on, ahead
-//! of the protocol extension (`conversation.1`) that will carry them. Once
-//! that is released they are frozen like any extension's payload.
+//! They travel in a draft protocol extension
+//! ([`crate::protocol::extension::CONVERSATIONS`]): not released, so they
+//! may still change. Once released, they're frozen like any extension's
+//! payload.
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +44,8 @@ pub enum Change {
         id: String,
         text: String,
     },
+    /// The conversation's title, as the agent named it.
+    Title(String),
     /// The agent's settings for this conversation, as it offers them
     /// (model, mode, effort, …): shown as offered, never invented.
     Options(Vec<ConfigOption>),
@@ -189,4 +192,122 @@ pub enum Input {
     },
     /// To the agent's terminal UI in the same pane, or back.
     HandOff,
+}
+
+/// A conversation as it stands: what the server keeps of a pane's, and what
+/// an app that asks for it is sent whole ([`Shown::replay`]), then its
+/// changes as they come.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Shown {
+    pub agent: String,
+    pub title: Option<String>,
+    pub state: Option<State>,
+    /// Its items in order, by id.
+    pub items: Vec<(String, Item)>,
+}
+
+impl Shown {
+    pub fn apply(&mut self, change: &Change) {
+        match change {
+            Change::Started { agent, title, .. } => {
+                self.agent = agent.clone();
+                if title.is_some() {
+                    self.title = title.clone();
+                }
+            },
+            Change::State(state) => self.state = Some(state.clone()),
+            Change::Item { id, item } => match self.items.iter_mut().find(|(i, _)| i == id) {
+                Some((_, shown)) => *shown = item.clone(),
+                None => self.items.push((id.clone(), item.clone())),
+            },
+            Change::Chunk { id, text } => {
+                if let Some((_, Item::Agent { text: shown } | Item::Thought { text: shown })) =
+                    self.items.iter_mut().find(|(i, _)| i == id)
+                {
+                    shown.push_str(text);
+                }
+            },
+            Change::Title(title) => self.title = Some(title.clone()),
+            Change::Options(_) | Change::Replayed | Change::HandedOff(_) | Change::Ended => {},
+        }
+    }
+
+    /// The changes that make it, from nothing.
+    pub fn replay(&self) -> Vec<Change> {
+        let mut changes = vec![Change::Started {
+            agent: self.agent.clone(),
+            parent: None,
+            title: self.title.clone(),
+        }];
+        changes.extend(
+            self.items.iter().map(|(id, item)| Change::Item { id: id.clone(), item: item.clone() }),
+        );
+        changes.extend(self.state.clone().map(Change::State));
+        changes
+    }
+}
+
+/// [`crate::protocol::extension::CONVERSATIONS`], app to server: send me
+/// conversations (every conversation pane's, whole, then their changes).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Watch {
+    pub on: bool,
+}
+
+impl Watch {
+    pub fn message(&self) -> crate::protocol::ClientMessage {
+        let data = postcard::to_stdvec(self).unwrap_or_default();
+        crate::protocol::ClientMessage::Extension {
+            kind: crate::protocol::extension::CONVERSATIONS.to_owned(),
+            data,
+        }
+    }
+
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        postcard::from_bytes(data).ok()
+    }
+}
+
+/// [`crate::protocol::extension::CONVERSATIONS`], server to app: a pane's
+/// conversation changed (`whole`: these make it from nothing, in place of
+/// what the app had).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Changed {
+    pub pane: u64,
+    pub whole: bool,
+    pub changes: Vec<Change>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shown_and_replayed() {
+        let mut shown = Shown::default();
+        let changes = [
+            Change::Started { agent: "claude".into(), parent: None, title: None },
+            Change::Item { id: "u1".into(), item: Item::User { text: "hi".into(), from: None } },
+            Change::State(State::Running),
+            Change::Item { id: "a1".into(), item: Item::Agent { text: "he".into() } },
+            Change::Chunk { id: "a1".into(), text: "llo".into() },
+            Change::Title("Greeting".into()),
+            Change::State(State::Idle { stop: Some("end_turn".into()) }),
+        ];
+        for change in &changes {
+            shown.apply(change);
+        }
+        assert_eq!(shown.items[1].1, Item::Agent { text: "hello".into() });
+        let mut again = Shown::default();
+        for change in shown.replay() {
+            again.apply(&change);
+        }
+        assert_eq!(again, shown);
+        let roundtrip: Changed = postcard::from_bytes(
+            &postcard::to_stdvec(&Changed { pane: 3, whole: true, changes: shown.replay() })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(roundtrip.pane, 3);
+    }
 }

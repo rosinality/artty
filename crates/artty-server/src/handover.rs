@@ -58,6 +58,9 @@ pub(crate) struct HandedConversation {
     pub meta: PaneMeta,
     pub size: TerminalSize,
     pub cwd: PathBuf,
+    /// Its conversation as apps were shown it.
+    #[serde(default)]
+    pub shown: artty_core::conversation::Shown,
 }
 
 #[derive(Serialize, Deserialize)]

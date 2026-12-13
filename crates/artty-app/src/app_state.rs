@@ -755,7 +755,8 @@ fn handle(server: ServerId, message: ServerMessage, cx: &mut App) {
                 cx.global_mut::<Shared>().sources.insert(server, update.cards);
                 cx.refresh_windows();
             },
-            None => {},
+            // (artty doesn't ask for conversations: artty-code does.)
+            Some(ServerExtension::Conversation(_)) | None => {},
         },
         // What the server sends and reads: the app sends it only those.
         ServerMessage::Extensions { kinds } => {
