@@ -57,6 +57,10 @@ pub(super) struct Conversations {
     /// Files to go with the next message, by pane: their paths where the
     /// pane is.
     attachments: HashMap<PaneId, Vec<String>>,
+    /// An earlier message of the user's being edited in the box, by pane:
+    /// the fork point before it, and its item (sent, it replaces that
+    /// message and everything after it).
+    editing: HashMap<PaneId, (String, String)>,
     /// Tool calls opened or closed by a click (an edit starts open, the
     /// rest closed), by pane and item.
     toggled: HashSet<(PaneId, String)>,
@@ -325,7 +329,12 @@ impl WindowView {
                     let text = std::mem::take(&mut draft.text);
                     draft.cursor = 0;
                     let files = self.conversations.attachments.remove(&pane).unwrap_or_default();
-                    crate::app_state::conversation_input(pane, Input::Send { text, files }, cx);
+                    // (An earlier message edited: in its place.)
+                    let input = match self.conversations.editing.remove(&pane) {
+                        Some((cursor, _)) => Input::EditFrom { cursor, text, files },
+                        None => Input::Send { text, files },
+                    };
+                    crate::app_state::conversation_input(pane, input, cx);
                     // (Sent: to its end, to follow what comes.)
                     if let Some(list) = self.conversations.lists.get_mut(&pane) {
                         list.go_to_end();
@@ -340,6 +349,12 @@ impl WindowView {
             "right" => draft.right(),
             // A list open: closed first (a setting's; a command's, the
             // draft's `/` taken back). Else, the agent stopped.
+            // An edit left: the message as it was, the box empty.
+            "escape" if self.conversations.editing.contains_key(&pane) => {
+                self.conversations.editing.remove(&pane);
+                self.conversations.attachments.remove(&pane);
+                *draft = Default::default();
+            },
             "escape" => {
                 if self.conversations.menu.remove(&pane).is_none() {
                     let commands = cx
@@ -567,6 +582,29 @@ impl WindowView {
             return;
         }
         self.deliver_paths(pane, vec![path], cx);
+    }
+
+    /// Edit the user's message `item` (before which fork point `cursor` is):
+    /// in the box, to send in its place.
+    pub(super) fn edit_message(
+        &mut self,
+        pane: PaneId,
+        item: &str,
+        cursor: String,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.conversations.editing.insert(pane, (cursor, item.to_owned()));
+        let draft = self.conversations.drafts.entry(pane).or_default();
+        *draft = Default::default();
+        draft.insert(&without_files(text));
+        self.focus_pane(pane, cx);
+        cx.notify();
+    }
+
+    /// The message of the user's being edited in `pane`, if one is.
+    pub(super) fn editing(&self, pane: PaneId) -> Option<&str> {
+        self.conversations.editing.get(&pane).map(|(_, item)| item.as_str())
     }
 }
 

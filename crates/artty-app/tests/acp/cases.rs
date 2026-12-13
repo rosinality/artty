@@ -1547,3 +1547,46 @@ fn no_screens_for_a_pane_shown_as_its_conversation() {
     client.shown_as_conversations(Vec::new()).unwrap();
     assert!(screens_while("third") > 0);
 }
+
+#[test]
+fn an_earlier_message_edited_from_apps() {
+    use artty_core::conversation::{Input, Item};
+    if !IN_SERVER {
+        return;
+    }
+    let (scratch, pane) = started();
+    let mut app = Watching::new(&scratch);
+    let id: u64 = pane.parse().unwrap();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "which"]);
+    let first_session = stdout(&out).trim_start_matches("session: ").to_owned();
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "second"]);
+    assert_eq!(stdout(&out), "echo: second", "{}", stderr(&out));
+    // The point before the second message.
+    let before_second = |shown: &artty_core::conversation::Shown| {
+        shown.fork_points.iter().find(|p| p.before
+            && shown.items.iter().any(|(item, i)| *item == p.item
+                && matches!(i, Item::User { text, .. } if text == "second")))
+            .map(|p| p.cursor.clone())
+    };
+    app.until(&pane, |shown| before_second(shown).is_some());
+    let cursor = before_second(&app.shown[&id]).unwrap();
+    // Edited: the conversation from there again, in the same pane.
+    let input = Input::EditFrom { cursor: cursor.clone(), text: "edited".into(), files: Vec::new() };
+    app.client.conversation_input(id, input).unwrap();
+    app.until(&pane, |shown| says(shown, "echo: edited"));
+    let shown = &app.shown[&id];
+    assert!(
+        !shown.items.iter().any(|(_, i)| matches!(i, Item::User { text, .. } if text == "second")),
+        "{:?}",
+        shown.items
+    );
+    // On the copy; the conversation it left closed and deleted.
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "which"]);
+    let expected = format!("session: fork-of-{first_session}-at-{}", cursor.replace(':', "-"));
+    assert_eq!(stdout(&out), expected, "{}", stderr(&out));
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "gone?"]);
+    assert!(stdout(&out).contains(&format!("deleted: {first_session}")), "{}", stdout(&out));
+    // And artty knows it as the copy (to resume it, after a restart).
+    let agents = stdout(&scratch.artty(&["agents", "--json"]));
+    assert!(agents.contains(&format!("fork-of-{first_session}")), "{agents}");
+}

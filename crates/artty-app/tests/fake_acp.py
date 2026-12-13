@@ -125,6 +125,7 @@ last_prompt = [[]]
 last_key = [None]
 # Sessions closed (v2: `session/close`, as its pane closes).
 closed = []
+deleted = []
 
 # A terminal's way to sign in: run as `fake_acp.py --login`, in a pane.
 if "--login" in sys.argv:
@@ -310,6 +311,8 @@ def prompt(rid, session, text):
         say(session, "mode: " + config["mode"] + ", fast: " + str(config["fast"]).lower(), "m-mode")
     elif text.startswith("/review"):
         say(session, "reviewing:" + text[len("/review"):], "m-review")
+    elif text == "gone?":
+        say(session, f"closed: {','.join(closed)}; deleted: {','.join(deleted)}", "m-gone")
     elif text == "which":
         say(session, "session: " + session, "m-which")
     elif text == "pid":
@@ -598,7 +601,7 @@ for line in sys.stdin:
             v2[0] = True
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "protocolVersion": 2, "info": {"name": "fake", "version": "0"},
-                "capabilities": {"session": {"title": {}, "prompt": {"image": {}}},
+                "capabilities": {"session": {"title": {}, "delete": {}, "prompt": {"image": {}}},
                                  "auth": {"status": {}}, "quota": {}},
                 "authMethods": [
                     {"methodId": "fake-login", "name": "Fake login", "type": "agent"},
@@ -611,6 +614,9 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "method": "auth/status_update", "params": {"state": "authenticated"}})
     elif method == "session/new" and v2[0] and not signed_in[0] and signed_out(params.get("cwd", "")):
         send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Authentication required"}})
+    elif method == "session/delete" and v2[0]:
+        deleted.append(params.get("sessionId"))
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/close" and v2[0]:
         closed.append(params.get("sessionId"))
         send({"jsonrpc": "2.0", "id": rid, "result": {}})

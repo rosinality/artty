@@ -668,6 +668,29 @@ a reply's chunks aren't joined while nothing waits; no comparison with a
 terminal agent over the same link yet. The app's resuming and resending
 are tested through the client library, not through the app itself.
 
+### Editing an earlier message
+
+"✎ Edit" on one of your messages (shown with Copy as it's pointed at,
+where the agent names a fork point before it) puts it in the box, marked,
+with "Editing an earlier message: sending it replaces it and everything
+after it · Esc leaves it as it was". Sending it (`Input::EditFrom`) makes
+the conversation go on from before that message, in the same pane: the
+conversation is forked there (`session/fork` at the cursor), the copy is
+resumed in its place (what's shown is told again from its start), the
+edited message is sent on it, and the conversation it left is closed and
+deleted (if the agent deletes), its title kept. A turn at work is stopped
+first. If the copy can't be made, the conversation is opened again as it
+was and the edit isn't sent. artty then knows the pane's conversation by
+the copy's id (to resume it after a restart). Files aren't restored.
+
+This is the agents' rewind as ACP v2 allows today: their own
+(`_session/rewind`, which keeps the conversation's id) is offered only on
+ACP v1 and to JetBrains Air (see the `session/rewind` RFD). When an agent
+offers the RFD's `session/rewind` on v2 (a fork point with `rewind`),
+`Conversation::edit_from` is where it changes: rewind at the cursor, then
+send; the box, the link and `Input::EditFrom` stay as they are. Codex names
+no fork points on v2, so it offers no Edit yet.
+
 Not done (listed): `session/list` (artty lists past conversations from
 their transcripts), `session/delete`, `session/options`, `session/status`, `providers`,
 `session/archive`, prompt suggestions (Claude's sent none); a message sent

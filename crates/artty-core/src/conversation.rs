@@ -430,6 +430,16 @@ pub enum Input {
         #[serde(default)]
         files: Vec<String>,
     },
+    /// Send `text` (and `files`) in place of the user's message that fork
+    /// point `cursor` is before (an [`Change::ForkPoint`] with `before`),
+    /// and of everything after it: the conversation goes on from there, in
+    /// the same pane.
+    EditFrom {
+        cursor: String,
+        text: String,
+        #[serde(default)]
+        files: Vec<String>,
+    },
     // (New ones last: see `Change`.)
 }
 

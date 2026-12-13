@@ -131,6 +131,27 @@ impl WindowView {
                             cx.stop_propagation();
                         }))
                 });
+                // Edited in place (yours, with a point before it): the
+                // conversation goes on from there instead.
+                let edit = root
+                    .fork_points
+                    .iter()
+                    .find(|p| p.item == id && p.before)
+                    .filter(|_| from.is_none())
+                    .map(|point| {
+                        let (cursor, edited, item) =
+                            (point.cursor.clone(), text.clone(), id.to_owned());
+                        message_link(format!("edit-{pane}-{id}"), "✎ Edit")
+                            .tooltip(|_, cx| {
+                                let tip =
+                                    "Edit it: sending it then replaces it and everything after it";
+                                cx.new(|_| Tooltip(tip.into())).into()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.edit_message(pane, &item, cursor.clone(), &edited, cx);
+                                cx.stop_propagation();
+                            }))
+                    });
                 let copied = text.clone();
                 let copy = message_link(format!("copy-{pane}-{id}"), "⧉ Copy").on_click(
                     cx.listener(move |_, _, _, cx| {
@@ -139,6 +160,7 @@ impl WindowView {
                     }),
                 );
                 let hover = group.clone();
+                let being_edited = self.editing(pane) == Some(id);
                 div()
                     .group(group)
                     .flex()
@@ -147,6 +169,9 @@ impl WindowView {
                     .py(px(6.))
                     .rounded(px(6.))
                     .bg(ui(0xffffff10))
+                    // (The one being edited, marked.)
+                    .border_1()
+                    .border_color(ui(if being_edited { 0x8fb4ffaa } else { 0x00000000 }))
                     .child(div().text_color(ui(0xffffff60)).child(who))
                     .child(
                         div()
@@ -162,6 +187,7 @@ impl WindowView {
                             .flex()
                             .invisible()
                             .group_hover(hover, |d| d.visible())
+                            .children(edit)
                             .child(copy)
                             .children(fork),
                     )

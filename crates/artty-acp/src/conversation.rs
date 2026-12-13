@@ -118,6 +118,9 @@ pub enum Event {
     Queued {
         text: String,
     },
+    /// The conversation replaced, in place (an earlier message edited): what
+    /// was shown goes; the new one is told as it's resumed.
+    Replacing,
     /// The messages held for the turn's end, all of them (one came, went
     /// or was taken back).
     Queue(Vec<artty_core::conversation::Queued>),
@@ -452,6 +455,19 @@ pub struct Conversation {
     /// The agent can be told a new title (`session.title`).
     #[serde(default)]
     can_title: bool,
+    /// It deletes conversations (`session.delete`).
+    #[serde(default)]
+    can_delete: bool,
+    /// An earlier message to be replaced once the turn's stopped (see
+    /// [`Conversation::edit_from`]): the point before it, and the text and
+    /// files in its place.
+    #[serde(default)]
+    edit_waiting: Option<(String, String, Vec<String>)>,
+    /// The conversation an edit left, its title, and the edited message's
+    /// queue id: deleted once the copy's open; opened again (the message
+    /// unsent) if the copy can't be made.
+    #[serde(default)]
+    edit_left: Option<(String, Option<String>, u64)>,
     /// It takes images in messages.
     #[serde(default)]
     can_image: bool,
@@ -525,6 +541,9 @@ impl Conversation {
             compactions: HashMap::new(),
             background: None,
             can_title: false,
+            can_delete: false,
+            edit_waiting: None,
+            edit_left: None,
             can_image: false,
             can_auth_status: false,
             can_quota: false,
@@ -715,6 +734,57 @@ impl Conversation {
 
     fn queue_changed(&mut self) {
         self.events.push(Event::Queue(self.queued.iter().map(Queued::shown).collect()));
+    }
+
+    /// Send `text` (and `files`) in place of the user's message that fork
+    /// point `cursor` is before, and of everything after it. The
+    /// conversation is forked at that point and the copy takes its place
+    /// here (resumed, its history replayed), the message sent on it; the
+    /// conversation it replaces is deleted once the copy's open, its title
+    /// kept. (The agents' own rewind, keeping the conversation, isn't
+    /// offered on ACP v2 yet: `session/rewind` is a draft.) A turn at work
+    /// is stopped first. `Err`: it can't be edited here, and why.
+    pub fn edit_from(
+        &mut self,
+        cursor: &str,
+        text: String,
+        files: Vec<String>,
+    ) -> Result<(), String> {
+        if self.version < 2 {
+            return Err("this agent can't fork a conversation (ACP v1)".into());
+        }
+        if self.session.is_none() || self.edit_left.is_some() {
+            return Err("the conversation isn't open".into());
+        }
+        match self.cursors.get(cursor) {
+            Some((_, false, true, true)) => {},
+            _ => return Err("the agent names no point before that message".into()),
+        }
+        if matches!(self.phase, Phase::Working(_)) {
+            self.edit_waiting = Some((cursor.to_owned(), text, files));
+            self.cancel();
+        } else {
+            self.replace_from(cursor.to_owned(), text, files);
+        }
+        Ok(())
+    }
+
+    /// The conversation forked at `cursor`, the copy in its place, and
+    /// `text` (with `files`) sent on it once it's open.
+    fn replace_from(&mut self, cursor: String, text: String, files: Vec<String>) {
+        let Some(old) = self.session.take() else { return };
+        // (Closed: the copy is made from what it stored.)
+        self.request("session/close", json!({ "sessionId": old }), Asked::Other);
+        self.queued_ids += 1;
+        let id = self.queued_ids;
+        self.queued.push_front(Queued::With { text, files, id });
+        self.edit_left = Some((old.clone(), self.title.clone(), id));
+        self.cursors.clear();
+        self.phase = Phase::Loading;
+        self.events.push(Event::Replacing);
+        self.setup.fork = Some(old);
+        self.setup.fork_at = Some(cursor);
+        self.open_session();
     }
 
     /// Rename the conversation, if the agent can be told (v2's
@@ -1020,8 +1090,18 @@ impl Conversation {
                 | Asked::Quota
                 | Asked::Close
                 | Asked::Other => {},
-                // (No copy: no conversation.)
-                Asked::Fork => self.events.push(Event::Failed),
+                // (No copy: no conversation; or, for an edit, the one it
+                // left, opened again, the edit unsent.)
+                Asked::Fork => match self.edit_left.take() {
+                    Some((old, _, id)) => {
+                        self.queued.retain(|q| q.shown().id != id);
+                        self.queue_changed();
+                        self.session = Some(old);
+                        self.events.push(Event::Replacing);
+                        self.open_session();
+                    },
+                    None => self.events.push(Event::Failed),
+                },
             }
             return;
         }
@@ -1036,6 +1116,7 @@ impl Conversation {
                 let on =
                     |path: &str| caps.and_then(|c| c.pointer(path)).is_some_and(|v| !v.is_null());
                 self.can_title = self.version >= 2 && on("/session/title");
+                self.can_delete = self.version >= 2 && on("/session/delete");
                 self.can_image = if self.version >= 2 {
                     on("/session/prompt/image")
                 } else {
@@ -1081,6 +1162,16 @@ impl Conversation {
                     }
                 }
                 self.events.push(Event::Ready { session, resumed: asked == Asked::LoadSession });
+                // The copy an edit made is open: the conversation it left
+                // deleted, its title kept.
+                if let Some((old, title, _)) = self.edit_left.take() {
+                    if self.can_delete {
+                        self.request("session/delete", json!({ "sessionId": old }), Asked::Other);
+                    }
+                    if let Some(title) = title {
+                        self.set_title(&title);
+                    }
+                }
                 if std::mem::take(&mut self.working_on_load) {
                     // Resumed while it was at work: on with it.
                     self.own_turn();
@@ -2029,7 +2120,7 @@ impl Conversation {
         self.phase = Phase::Idle;
         let reply = std::mem::take(&mut self.reply.1);
         self.events.push(Event::TurnEnded { reply });
-        self.next_queued();
+        self.after_turn();
     }
 
     fn interrupted(&mut self, how: &str) {
@@ -2037,7 +2128,15 @@ impl Conversation {
         self.phase = Phase::Idle;
         self.permissions.clear();
         self.events.push(Event::Interrupted { how: how.to_owned() });
-        self.next_queued();
+        self.after_turn();
+    }
+
+    /// The turn over: an edit waiting for it, else the next message held.
+    fn after_turn(&mut self) {
+        match self.edit_waiting.take() {
+            Some((cursor, text, files)) => self.replace_from(cursor, text, files),
+            None => self.next_queued(),
+        }
     }
 
     fn next_queued(&mut self) {
@@ -2995,6 +3094,96 @@ mod tests {
         c.receive(&answer(2, json!({ "sessionId": "s1" })));
         c.events();
         c
+    }
+
+    /// On v2, deleting and titling conversations, at `s1`, with a point
+    /// before the user's message `u-2` to fork at.
+    fn editable() -> Conversation {
+        let mut c = Conversation::new(Setup { version: 2, ..setup() });
+        c.start();
+        sent(&mut c);
+        let caps = json!({ "session": { "delete": {}, "title": {} } });
+        c.receive(&answer(1, json!({ "protocolVersion": 2, "capabilities": caps })));
+        sent(&mut c);
+        c.receive(&answer(2, json!({ "sessionId": "s1" })));
+        c.receive(&update(json!({
+            "sessionUpdate": "cursor_update", "cursorId": "before:u-2",
+            "capabilities": { "fork": {} },
+            "anchor": { "type": "user_message", "messageId": "u-2", "position": "before" },
+        })));
+        c.events();
+        c
+    }
+
+    #[test]
+    fn an_earlier_message_edited_in_place() {
+        let mut c = editable();
+        assert!(c.edit_from("nowhere", "x".into(), Vec::new()).is_err());
+        c.edit_from("before:u-2", "edited".into(), Vec::new()).unwrap();
+        // The old one closed and forked at the point; what was shown goes.
+        let out = sent(&mut c);
+        assert_eq!(
+            (out[0].0.as_str(), &out[0].1["params"]["sessionId"]),
+            ("session/close", &json!("s1"))
+        );
+        assert_eq!(out[1].0, "session/fork");
+        assert_eq!(out[1].1["params"]["sessionId"], "s1");
+        assert_eq!(out[1].1["params"]["cursorId"], "before:u-2");
+        assert!(quiet(c.events()).contains(&Event::Replacing));
+        let fork = out[1].1["id"].as_u64().unwrap();
+        c.receive(&answer(out[0].1["id"].as_u64().unwrap(), json!({})));
+        // The copy, resumed in its place.
+        c.receive(&answer(fork, json!({ "sessionId": "s2" })));
+        let out = sent(&mut c);
+        assert_eq!(out[0].0, "session/resume");
+        assert_eq!(out[0].1["params"]["sessionId"], "s2");
+        c.receive(&answer(out[0].1["id"].as_u64().unwrap(), json!({})));
+        // Open: the old one deleted, the edited message sent on the copy.
+        let out = sent(&mut c);
+        let delete = out.iter().find(|(m, _)| m == "session/delete").unwrap();
+        assert_eq!(delete.1["params"]["sessionId"], "s1");
+        let prompt = out.iter().find(|(m, _)| m == "session/prompt").unwrap();
+        assert_eq!(prompt.1["params"]["sessionId"], "s2");
+        assert_eq!(prompt.1["params"]["prompt"][0]["text"], "edited");
+        assert_eq!(c.session(), Some("s2"));
+    }
+
+    #[test]
+    fn an_edit_during_a_turn_waits_for_it_to_stop() {
+        let mut c = editable();
+        c.prompt("long".into());
+        let prompt = sent(&mut c)[0].1["id"].as_u64().unwrap();
+        c.receive(&state("running", None));
+        c.receive(&answer(prompt, json!({ "messageId": "u-3" })));
+        c.edit_from("before:u-2", "edited".into(), Vec::new()).unwrap();
+        // Stopped first; nothing forked yet.
+        let out = sent(&mut c);
+        assert!(out.iter().any(|(m, _)| m == "session/cancel"), "{out:?}");
+        assert!(out.iter().all(|(m, _)| m != "session/fork"), "{out:?}");
+        // Stopped: then the copy.
+        c.receive(&state("idle", Some("cancelled")));
+        let out = sent(&mut c);
+        assert_eq!(
+            out.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
+            ["session/close", "session/fork"]
+        );
+    }
+
+    #[test]
+    fn an_edit_whose_copy_cant_be_made_leaves_it_as_it_was() {
+        let mut c = editable();
+        c.edit_from("before:u-2", "edited".into(), Vec::new()).unwrap();
+        let out = sent(&mut c);
+        let fork = out[1].1["id"].as_u64().unwrap();
+        c.receive(&json!({ "jsonrpc": "2.0", "id": fork, "error": { "message": "no" } }));
+        // The old one opened again; the edit not sent, nothing deleted.
+        let out = sent(&mut c);
+        assert_eq!(out[0].0, "session/resume");
+        assert_eq!(out[0].1["params"]["sessionId"], "s1");
+        c.receive(&answer(out[0].1["id"].as_u64().unwrap(), json!({})));
+        let out = sent(&mut c);
+        assert!(out.iter().all(|(m, _)| m != "session/prompt" && m != "session/delete"), "{out:?}");
+        assert_eq!(c.session(), Some("s1"));
     }
 
     #[test]

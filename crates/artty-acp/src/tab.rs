@@ -618,6 +618,17 @@ impl Tab<'_> {
 
     fn happened(&mut self, event: crate::Event) {
         use crate::Event as E;
+        // Replaced (an earlier message edited): told again from its start,
+        // as the copy is resumed.
+        if matches!(event, E::Replacing) {
+            self.told = Told::default();
+            let started = Change::Started { agent: self.agent.clone(), parent: None, title: None };
+            self.tell(vec![started, Change::State(Shown::Starting)]);
+            self.say(
+                "\x1b[2m(an earlier message edited: the conversation from there again)\x1b[0m",
+            );
+            return;
+        }
         let changes = self.told.changes(&event);
         self.tell(changes);
         match event {
@@ -664,6 +675,7 @@ impl Tab<'_> {
                 );
             },
             E::Queued { text } => self.say(&format!("\x1b[2m(after this turn) {text}\x1b[0m")),
+            E::Replacing => {},
             // (For apps: see `told`.)
             E::Queue(_) => {},
             E::OwnTurn => {
@@ -940,6 +952,13 @@ impl Tab<'_> {
                 let text = text.trim().to_owned();
                 if !text.is_empty() || !files.is_empty() {
                     self.conversation.prompt_with(text, files);
+                }
+            },
+            I::EditFrom { cursor, text, files } => {
+                let text = text.trim().to_owned();
+                if let Err(why) = self.conversation.edit_from(&cursor, text, files) {
+                    let notice = self.told.notice(format!("Couldn't edit that message: {why}"));
+                    self.tell(vec![notice]);
                 }
             },
             I::Unqueue { id } => {
@@ -1401,6 +1420,8 @@ impl Told {
         match event {
             E::Error { what, text } => vec![self.notice(format!("{what}: {text}"))],
             E::Failed => vec![Change::State(Shown::Unknown)],
+            // (Told in `happened`.)
+            E::Replacing => Vec::new(),
             E::Ready { .. } => {
                 let mut changes = Vec::new();
                 // Signed in, since it asked.

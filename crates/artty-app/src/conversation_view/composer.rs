@@ -520,6 +520,18 @@ impl WindowView {
             // Lists opened over it: commands matching, a setting's values.
             .children((!commands.is_empty()).then(|| self.command_list(pane, &commands, cx)))
             .children(settings_list)
+            .children(self.editing(pane).is_some().then(|| {
+                div()
+                    .mx(px(10.))
+                    .mt(px(6.))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(ui(0x8fb4ff1f))
+                    .text_size(px(12.5))
+                    .text_color(ui(0xffffffc0))
+                    .child("Editing an earlier message: sending it replaces it and everything after it · Esc leaves it as it was")
+            }))
             .children(self.queued_rows(pane, shown, cx))
             .child(row)
             .children(settings)
