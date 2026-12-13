@@ -542,11 +542,20 @@ seen while it's pointed at; ⇧Tab cycles the agent's mode (its `mode`
 setting), as in Claude Code; images pasted a day ago or more are cleared
 from the temporary folder as artty starts.
 
+A pane closing closes its session first (`session/close`, a baseline v2
+method; waited for up to 2 s): the agent stops its work, its background
+work and its subagents. A fork is resumed as it's made (v2), so its tab
+shows what it has. ⇧Tab never goes on to `bypassPermissions` (picked from
+the list only).
+
 Not done (listed): `session/list` (artty lists past conversations from
-their transcripts), `session/delete`, `session/close` (Claude's adapter
-doesn't advertise it), `session/options`, `session/status`, `providers`,
+their transcripts), `session/delete`, `session/options`, `session/status`, `providers`,
 `session/archive`, prompt suggestions (Claude's sent none); a message sent
-during a turn is still queued here, not sent for the agent to hold.
+during a turn is still queued here, not sent for the agent to hold, and a
+queued one can't be edited or taken back; a sign-in by the agent's own way
+(`auth/login`) mid-conversation reopens the session over what's shown
+(Claude's ways are terminal ones); the artty-code app has none of the
+last rounds' changes.
 
 The code: `conversation_view/` (`mod.rs`: state and input; `items.rs`;
 `question.rs`; `composer.rs`; `words.rs`).

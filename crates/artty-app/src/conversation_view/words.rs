@@ -119,8 +119,16 @@ pub(super) fn next_mode(
         OptionKind::Select { value, values }
             if option.category.as_deref() == Some("mode") && !values.is_empty() =>
         {
-            let at = values.iter().position(|v| v.value == *value).unwrap_or(0);
-            Some((option.id.clone(), values[(at + 1) % values.len()].value.clone()))
+            // (Not to one that skips asking: that's picked, never passed
+            // through.)
+            let cycle: Vec<&str> = values
+                .iter()
+                .map(|v| v.value.as_str())
+                .filter(|v| *v != "bypassPermissions" || *v == value.as_str())
+                .collect();
+            let at = cycle.iter().position(|v| *v == value.as_str()).unwrap_or(0);
+            let next = cycle[(at + 1) % cycle.len()];
+            (next != value.as_str()).then(|| (option.id.clone(), next.to_owned()))
         },
         _ => None,
     })
@@ -176,5 +184,11 @@ mod tests {
         assert_eq!(next_mode(&[mode("default")]), Some(("mode".into(), "plan".into())));
         assert_eq!(next_mode(&[mode("plan")]), Some(("mode".into(), "default".into())));
         assert_eq!(next_mode(&[]), None);
+        // Never on to the mode that skips asking.
+        let mut claude = mode("plan");
+        if let OptionKind::Select { values, .. } = &mut claude.kind {
+            values.push(value("bypassPermissions"));
+        }
+        assert_eq!(next_mode(&[claude]), Some(("mode".into(), "default".into())));
     }
 }

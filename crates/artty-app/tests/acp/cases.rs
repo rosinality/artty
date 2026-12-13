@@ -1238,13 +1238,17 @@ fn forked_from_a_message() {
     let id: u64 = pane.parse().unwrap();
     let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "first"]);
     assert_eq!(stdout(&out), "echo: first", "{}", stderr(&out));
-    // Before the message: a fork point, at its item.
-    app.until(&pane, |shown| {
-        shown.fork_points.iter().any(|p| p.before && p.cursor.starts_with("before:u-")
+    let out = scratch.ask(&["--tab", &pane, "--timeout", "20", "second"]);
+    assert_eq!(stdout(&out), "echo: second", "{}", stderr(&out));
+    // Before the second message: a fork point, at its item.
+    let at_second = |shown: &artty_core::conversation::Shown| {
+        shown.fork_points.iter().find(|p| p.before
             && shown.items.iter().any(|(item, i)| *item == p.item
-                && matches!(i, artty_core::conversation::Item::User { text, .. } if text == "first")))
-    });
-    let cursor = app.shown[&id].fork_points[0].cursor.clone();
+                && matches!(i, artty_core::conversation::Item::User { text, .. } if text == "second")))
+            .map(|p| p.cursor.clone())
+    };
+    app.until(&pane, |shown| at_second(shown).is_some());
+    let cursor = at_second(&app.shown[&id]).unwrap();
     let before = stdout(&scratch.artty(&["list"])).lines().count();
     app.client.conversation_input(id, Input::Fork { cursor: cursor.clone() }).unwrap();
     // A new tab: the conversation forked up to that point.
@@ -1260,6 +1264,12 @@ fn forked_from_a_message() {
         stdout(&scratch.artty(&["agents", "--json"])).matches("claude-acp").count() >= 2
             && !stdout(&scratch.artty(&["agents", "--json"])).contains("starting")
     });
+    // Shown with what it has (replayed as it's resumed).
+    let fork_id: u64 = fork.parse().unwrap();
+    app.until(&fork, |shown| {
+        shown.items.iter().any(|(_, i)| matches!(i, artty_core::conversation::Item::User { text, .. } if text == "an old message"))
+    });
+    let _ = fork_id;
     let out = scratch.ask(&["--tab", &fork, "--timeout", "20", "which"]);
     let expected = format!("session: fork-of-fake-acp-session-at-{}", cursor.replace(':', "-"));
     assert_eq!(stdout(&out), expected, "{}", stderr(&out));

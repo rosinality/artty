@@ -123,6 +123,8 @@ def signed_out(cwd):
 
 last_prompt = [[]]
 last_key = [None]
+# Sessions closed (v2: `session/close`, as its pane closes).
+closed = []
 
 # A terminal's way to sign in: run as `fake_acp.py --login`, in a pane.
 if "--login" in sys.argv:
@@ -548,6 +550,9 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "method": "auth/status_update", "params": {"state": "authenticated"}})
     elif method == "session/new" and v2[0] and not signed_in[0] and signed_out(params.get("cwd", "")):
         send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Authentication required"}})
+    elif method == "session/close" and v2[0]:
+        closed.append(params.get("sessionId"))
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "auth/status" and v2[0]:
         send({"jsonrpc": "2.0", "id": rid, "result": {"state": "authenticated",
                                                       "accounts": [{"label": "Fake Pro", "active": True}]}})

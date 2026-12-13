@@ -352,6 +352,10 @@ enum Asked {
     AuthStatus,
     /// Its quota.
     Quota,
+    /// Its session closed (the pane closing).
+    Close,
+    /// A copy made (`session/fork`): then resumed, to replay what it has.
+    Fork,
     Other,
 }
 
@@ -442,6 +446,9 @@ pub struct Conversation {
     /// Prompts sent, for their keys (`idempotencyKey`).
     #[serde(default)]
     prompts_sent: u64,
+    /// Its session closed (answered).
+    #[serde(default)]
+    closed: bool,
     /// Subagents' usage, by session.
     #[serde(default)]
     child_usage: HashMap<String, artty_core::conversation::Usage>,
@@ -502,6 +509,7 @@ impl Conversation {
             parents: HashMap::new(),
             prompts_sent: 0,
             child_usage: HashMap::new(),
+            closed: false,
             cursors: HashMap::new(),
             auth_methods: Vec::new(),
             title: None,
@@ -883,6 +891,21 @@ impl Conversation {
         self.events.push(Event::Quota(meters));
     }
 
+    /// Close its session (the pane closing): its work, its background work
+    /// and its subagents stopped (v2). Whether it's answered: `closed`.
+    pub fn close(&mut self) {
+        match self.session.clone() {
+            Some(session) if self.version >= 2 => {
+                self.request("session/close", json!({ "sessionId": session }), Asked::Close);
+            },
+            _ => self.closed = true,
+        }
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+
     /// Sign out of the agent's account, if it says how (`auth/logout`).
     pub fn sign_out(&mut self) {
         if self.version >= 2 && !self.auth_methods.is_empty() {
@@ -942,7 +965,11 @@ impl Conversation {
                 self.events.push(Event::SignIn { message: text.to_owned(), methods });
                 return;
             }
-            self.events.push(Event::Error { what: format!("{asked:?}"), text: text.to_owned() });
+            // (Its account's, its quota's: not the conversation's to say.)
+            if !matches!(asked, Asked::AuthStatus | Asked::Quota | Asked::Close) {
+                self.events
+                    .push(Event::Error { what: format!("{asked:?}"), text: text.to_owned() });
+            }
             match asked {
                 Asked::Initialize | Asked::NewSession | Asked::LoadSession => {
                     self.events.push(Event::Failed)
@@ -954,7 +981,10 @@ impl Conversation {
                 | Asked::Login
                 | Asked::AuthStatus
                 | Asked::Quota
+                | Asked::Close
                 | Asked::Other => {},
+                // (No copy: no conversation.)
+                Asked::Fork => self.events.push(Event::Failed),
             }
             return;
         }
@@ -1046,6 +1076,20 @@ impl Conversation {
             },
             Asked::Login => self.open_session(),
             Asked::AuthStatus => self.auth_status(result),
+            Asked::Close => self.closed = true,
+            // The copy: resumed (v2: replaying what it has, to be shown).
+            Asked::Fork => {
+                // v1: as a new session (no replay to ask for).
+                if self.version < 2 {
+                    return self.answered(Asked::NewSession, message);
+                }
+                let Some(copy) = result.get("sessionId").and_then(Value::as_str) else {
+                    self.events.push(Event::Failed);
+                    return;
+                };
+                self.session = Some(copy.to_owned());
+                self.open_session();
+            },
             Asked::Quota => self.quota(result),
             Asked::Other => {},
         }
@@ -1101,7 +1145,7 @@ impl Conversation {
             if let Some(at) = self.setup.fork_at.take() {
                 params["cursorId"] = json!(at);
             }
-            self.request("session/fork", params, Asked::NewSession);
+            self.request("session/fork", params, Asked::Fork);
             return;
         }
         match self.setup.resume.clone().or(self.session.clone()) {
@@ -1927,8 +1971,8 @@ impl Conversation {
         }
         prompt.extend(files.iter().map(|file| attachment(file, self.can_image)));
         let prompt = Value::Array(prompt);
-        // v2: a key of its own (the same were it sent again: no path here
-        // sends one again yet).
+        // v2: a key of its own (made as it's sent: were a path here to send
+        // one again, it'd keep this key to send with it).
         self.prompts_sent += 1;
         let mut params = json!({ "sessionId": session, "prompt": prompt });
         if self.version >= 2 {

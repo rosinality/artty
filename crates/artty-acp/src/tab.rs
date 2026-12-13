@@ -352,6 +352,24 @@ pub fn resume(
 /// Its life, from started (or resumed) to its end.
 fn finish(mut tab: Tab, rx: &Receiver<Input>) {
     tab.main(rx);
+    // Its session closed first (its work, background work and subagents
+    // stopped by the agent), waited for a moment.
+    if tab.adapter.is_some() && !tab.failed {
+        tab.conversation.close();
+        tab.flush();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while !tab.conversation.closed() {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Input::Rpc(started, message)) if started == tab.started => {
+                    tab.conversation.receive(&message);
+                    tab.flush();
+                },
+                Ok(Input::AdapterGone(_)) | Err(_) => break,
+                Ok(_) => {},
+            }
+        }
+    }
     tab.stop_adapter();
     tab.tell(vec![Change::Ended]);
     if tab.failed {
@@ -947,6 +965,13 @@ impl Tab<'_> {
             // One tool call (or its terminal) alone.
             // A subagent alone.
             I::Cancel { item: Some(item) } if item.starts_with("s:") => {
+                self.conversation.cancel_child(&item[2..]);
+            },
+            // A subagent's own subagent, in its conversation: `SESSION/s:…`.
+            I::Cancel { item: Some(item) }
+                if item.split_once('/').is_some_and(|(_, item)| item.starts_with("s:")) =>
+            {
+                let (_, item) = item.rsplit_once('/').unwrap_or_default();
                 self.conversation.cancel_child(&item[2..]);
             },
             // A tool call in a subagent's conversation: `SESSION/ITEM`.

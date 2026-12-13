@@ -895,7 +895,13 @@ impl WindowView {
                         .cursor_pointer()
                         .child(short_home(location))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_link(pane, format!("file://{file}"), cx);
+                            // (This Mac's: the path as it is; another's,
+                            // fetched first.)
+                            if crate::ids::server_of(pane) == crate::ids::LOCAL {
+                                let _ = std::process::Command::new("open").arg(&file).spawn();
+                            } else {
+                                this.open_link(pane, format!("file://{file}"), cx);
+                            }
                             cx.stop_propagation();
                         })),
                 );
