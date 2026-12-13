@@ -175,6 +175,7 @@ dependencies = [
 name = "artty"
 version = "0.1.0"
 dependencies = [
+ "artty-acp",
  "artty-client",
  "artty-core",
  "artty-server",
@@ -192,6 +193,13 @@ dependencies = [
  "security-framework",
  "serde_json",
  "syntect",
+]
+
+[[package]]
+name = "artty-acp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

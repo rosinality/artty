@@ -1,0 +1,10 @@
+[package]
+name = "artty-acp"
+version = "0.1.0"
+description = "An agent's conversation through its Agent Client Protocol adapter, for whoever runs it (artty acp, the server)"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde_json = "1"

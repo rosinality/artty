@@ -7,28 +7,29 @@ own. Agents run in their own harness (Claude Code, Codex, Gemini CLI),
 through their Agent Client Protocol adapters; artty-code runs no model and
 no harness of its own.
 
-Status: a design and a skeleton (`crates/artty-code`, and the shapes in
-`artty_core::conversation`). Nothing works yet.
+Status: a design, a skeleton (`crates/artty-code`, and the shapes in
+`artty_core::conversation`), and the ACP client in a crate of its own
+(`crates/artty-acp`), which `artty acp` runs on. The app shows nothing yet.
 
 ## What's there already
 
-Most of the hard part exists, as `artty acp` (`crates/artty-app/src/acp_host.rs`):
+`artty acp` runs an agent through its ACP adapter, in a tab of its own,
+and draws the conversation as text in that tab. It tells the server
+what the agent's hooks would, so Needs you, threads, asks and
+notifications work as for any agent; its permission requests are answered
+from Needs you; `--resume` and `--fork` carry on a conversation; and ^T
+hands it to the agent's terminal UI (`claude --resume`) in the same tab and
+back, one of the two at a time.
 
-- It runs an agent through its ACP adapter (configured under `[acp]`), in
-  a tab of its own, and draws the conversation as text in that tab.
-- It tells the server what the agent's hooks would (`Request::Status`),
-  so Needs you, threads, asks and notifications work as for any agent. Its
-  permission requests go to the server (`Request::Approve`) and are
-  answered from Needs you.
-- `--resume` and `--fork` carry on a conversation, and ^T hands it to the
-  agent's terminal UI (`claude --resume`) in the same tab and back: one of
-  the two at a time, never both.
-- `artty new --agent claude-acp` starts one, and a restored or woken tab
-  runs it again on the same conversation.
+Its protocol half is `artty-acp` now, apart from the tab:
 
-What's missing is everything an app needs to show it as more than text:
-the conversation as data, kept by the server and sent to apps; input from
-an app; and a window that shows it.
+- `Adapter`: the adapter's process, JSON-RPC lines in and out.
+- `Conversation`: what the messages mean. It does no I/O: its owner hands
+  it what the adapter sent and what the user did, and takes back what to
+  send the adapter and what happened (`Event`s: a prompt sent, a chunk of
+  the reply, a tool done, a permission request, the turn's end, …). The
+  tab (`crates/artty-app/src/acp_host.rs`) is one owner; the server is to
+  be the other.
 
 ## Principles
 
@@ -49,7 +50,7 @@ an app; and a window that shows it.
    another machine over ssh, and is found by search and Sessions like any
    tab. artty-code is a way of looking at it, not a place it lives.
 5. **One writer.** The adapter or the terminal UI, never both on one
-   conversation.
+   conversation; the server decides which.
 
 From the apps this follows, and leaves behind:
 
@@ -61,76 +62,98 @@ From the apps this follows, and leaves behind:
 ## Shape
 
 ```
- artty-code (GPUI)          artty (GPUI)        phone, artty attach
-        │  conversation.1         │  frames            │  frames
-        └──────────────┬──────────┴────────────────────┘
+ artty-code (GPUI)        artty (GPUI)          phone, artty attach
+      │ conversation.1        │ frames                 │ frames
+      └───────────────┬───────┴────────────────────────┘
                  artty-server
-     keeps each pane's Updates (seq), passes Input on
-                       │ control socket
-      artty acp, in the agent's pane (a PTY, as now)
-     ACP client: turns session/update into Updates,
-         Input into session/prompt, cancel, …
-                       │ JSON-RPC over stdio
-     an adapter: claude-agent-acp (others later)
-                       │
+   a conversation pane: an artty_acp::Conversation, its updates
+   kept by seq, and a terminal drawn from them (for frames)
+                      │ JSON-RPC over the adapter's stdio
+       an adapter: claude-agent-acp (others later)
+                      │
           the agent's own harness and transcripts
 ```
 
-The ACP client stays where it is: `artty acp`, a program in a pane. That
-pane keeps drawing the conversation as text, so artty's windows, the phone
-and `artty attach` show it as today with nothing new. Beside that it
-sends the server the conversation as data, which artty-code reads.
+The server owns the adapter as it owns a shell: a conversation pane is a
+pane whose program is an adapter, not a PTY. Updates go from the adapter
+into the pane's log in one step; permission requests reach Needs you
+without a round trip; the server alone decides whether the adapter or the
+agent's terminal UI has the conversation.
 
-Why not move the ACP client into the server? Because everything that makes
-a pane durable (restore, sleep and wake, a new build taking over the
-server, other machines over ssh) already works for a program in a pane,
-and would all need doing again for an adapter process the server owns. It
-remains possible later, behind the same `conversation.1` messages; nothing
-the apps see would change.
+### A conversation pane in the server
 
-### Up: the conversation as data
+- **Its loop.** The server's loop is one thread fed by readers. An
+  adapter's reader is one more (`Adapter::start` delivers each message from
+  a thread of its own). The pane's `Conversation` takes the message; the
+  server writes what it returns to the adapter and keeps its events. No
+  async runtime.
+- **Its log.** Per pane, the conversation's updates in order
+  (`artty_core::conversation::Update`, each given a `seq`), in memory,
+  capped like threads are. Not written to disk: on a start the adapter
+  replays the conversation (`session/resume` with `replayFrom` in v2,
+  ending in `Replayed`), which rebuilds it.
+- **A replay starts over.** When the adapter (re)starts, the server drops
+  the pane's updates and starts a new run of `seq`s (an epoch beside them);
+  an app holding a `seq` of an older epoch asks again from the start.
+- **Its terminal.** Apps that show frames (artty's windows, the phone,
+  `artty attach`) need something to show. The server draws the
+  conversation as text into an artty-vt terminal of the pane's, as `artty
+  acp` draws it into its tab now, and sends that terminal's frames as for
+  any pane. Typing in it works as `artty acp`'s keys do now (Enter sends,
+  Esc interrupts, y / n answers).
+- **Status, threads, asks.** What `artty acp` tells the server
+  (`Request::Status` with hook events, `Request::Approve`) the server tells
+  itself, from the same `Event`s.
+- **Its adapter's limits.** It's a Node process, now the server's child: a
+  line too long is to be dropped (`Adapter` has no cap yet), and an adapter that stops answering is
+  stopped and started again on the conversation, rather than holding up
+  the loop.
 
-- **Host to server.** A new control request, `Request::Conversation { tab,
-  updates }`, beside `Status`, sent the way `Status` is now (`reporter()`:
-  one request per send, off the host's main loop). One request per
-  adapter message would be too many while text streams, so the reporter
-  sends what gathered since its last send, chunks to one item joined. The
-  host numbers nothing; the server gives each update its `seq`.
-- **Server.** Per pane, the updates in order, in memory, capped like
-  threads are. Not written to disk: after a restart the host resumes the
-  conversation and the adapter replays it (`session/resume` with
-  `replayFrom`, ending in `Replayed`), which rebuilds it.
-- **A replay starts over.** When the host (re)starts a conversation, the
-  server drops that pane's updates and starts a new run of `seq`s (an
-  epoch beside them); an app holding a `seq` of an older epoch asks again
-  from the start. A sleeping pane keeps its updates and is shown as it
-  was, read-only, until woken.
-- **Server to apps.** A protocol extension kind, `conversation.1`
+### Durable, as panes are
+
+- **Restore after a reboot or crash.** The pane's saved state names its
+  agent and conversation; the server starts the adapter on it again
+  (resume). A crash ends adapters as it ends shells today, and both come
+  back the same way.
+- **Sleep and wake.** Asleep: the adapter is stopped, the log and terminal
+  kept and shown read-only. Woken: started again on the conversation.
+- **A new build taking over.** The server `exec`s the new build, and
+  descriptors survive it (`handover.rs`). The adapter's stdin and stdout
+  are kept across it as PTYs are, its reader stopped at a line's end. The
+  handover header gets a kind of pane beside `HandedPane`: the adapter's
+  pid and descriptors, and the `Conversation`'s state (session id, the
+  next request id and what each request waiting for an answer was, the
+  permission request waiting, the queue). The header version goes up.
+- **Other machines.** The server there runs the adapter there.
+
+### ^T, the terminal UI
+
+The server swaps what has the pane: it stops the adapter and runs the
+agent's terminal UI (`claude --resume <id>`) in a PTY in the same pane;
+when that ends, it starts the adapter again on the conversation. One at a
+time, decided in one place.
+
+### To apps, and back
+
+- **Down.** A protocol extension kind, `conversation.1`
   (`ServerExtension`, frozen once released): an app that lists it gets a
-  pane's updates after a `seq` it names, then the rest as they come.
-  Builds that don't list it see nothing new.
-
-The shapes are in `artty_core::conversation`: `Update { seq, session,
-change }`, with items (user, agent, thought, tool, plan, permission,
-notice) put by id and replaced by id, chunks added to them, and the
-conversation's state (`Running`, `NeedsYou`, `Idle { stop }`, `Unknown`).
-Subagents are conversations of their own (`Started { parent }`), and a
-tool call names the child it started.
-
-### Down: input from an app
-
-`ClientMessage::Extension` of `conversation.1` carries an `Input` for a
-pane: `Send`, `Cancel`, `Decide`, `SetOption`, `HandOff`. The server passes
-it to the pane's host (how is to be settled: a socket the host listens
-on, or an answer to a request the host keeps open). Until that's there, `Send` can be a paste and
-`Cancel` an Esc into the pane, which the host already takes.
-
-Permission requests keep the path they have: `Request::Approve` into
-Needs you, decided there, in artty or artty-code alike.
+  pane's updates after a `seq` (and epoch) it names, then the rest as they
+  come. Builds that don't list it see the pane's terminal, nothing else.
+- **Up.** `ClientMessage::Extension` of `conversation.1` carries an
+  `Input` for the pane: `Send`, `Cancel`, `Decide`, `Answer`,
+  `SetOption`, `HandOff`. The server hands it to the pane's
+  `Conversation`.
+- The shapes are in `artty_core::conversation`: `Update { seq, session,
+  change }`, with items (user, agent, thought, tool, plan, permission,
+  question, notice) put and replaced by id, chunks added to them, and the
+  conversation's state (`Running`, `NeedsYou`, `Idle { stop }`,
+  `Unknown`). Subagents are conversations of their own (`Started {
+  parent }`), and a tool call names the child it started. `Conversation`'s
+  `Event`s are the source; they grow to carry what these need.
 
 ### ACP v1 to v2
 
-`artty acp` speaks v1 (`protocolVersion: 1`, `session/load`). For v2:
+`Conversation` speaks v1 (`protocolVersion: 1`, `session/load`). For v2:
 
 - `initialize` asks for 2 and takes 1 if that's what comes back; Gemini
   may stay on v1 for a while.
@@ -140,19 +163,18 @@ Needs you, decided there, in artty or artty-code alike.
 - `subagent_update`, `session_message` for subagents' conversations.
 - `plan_update`, `git_patch` diffs, the `background` list, `tool_call/cancel`.
 - `idempotencyKey` on `session/prompt`, so a message resent after a
-  dropped connection isn't sent twice.
+  dropped connection or a handover isn't sent twice.
 - `configOptions` for model and mode (`set_mode` is gone).
 
-JSON-RPC stays hand-written over `serde_json`, as now: the host is threads
-and blocking reads, and the server has no async runtime. The
+JSON-RPC stays hand-written over `serde_json`: the server has no async
+runtime, and `Conversation` is easier to hand over as plain state. The
 `agent-client-protocol-schema` types can replace the hand-read JSON where
 that helps.
 
-The adapter is pinned already (`acp` in `artty-core`'s config defaults:
-`claude-agent-acp@0.109.0`, Claude only; the server runs `artty acp` for
-`claude` alone). Keep pinning, since v2 is a preview and the adapters
-follow the CLIs closely; adding Codex or Gemini is an entry there and a
-test.
+The adapter is pinned (`acp` in `artty-core`'s config defaults:
+`claude-agent-acp@0.109.0`, Claude only). Keep pinning, since v2 is a
+preview and the adapters follow the CLIs closely; adding Codex or Gemini
+is an entry there and a test.
 
 ### What the adapters don't tell
 
@@ -188,19 +210,23 @@ are artty's (`artty new --agent claude-acp`), so artty shows them too.
 
 ## Order
 
-1. Conversation updates from host to server to app, read-only: Claude
-   over v1 as `artty acp` speaks it now, shown as a list of messages and
-   tool titles in artty-code. Tests: the host's translation from recorded
-   adapter output; the server's keeping and replay by `seq`. The
-   extension kind stays unreleased (a build-local name) until step 3 has
-   mapped v2 onto it: once released, `conversation.1` is frozen.
-2. Input: `Send`, `Cancel`, `HandOff`, and permission requests answered in
-   the conversation.
-3. ACP v2 in `artty acp`: resume with replay, `state_update`, subagents.
-4. The conversation done properly: markdown, tool cards, diffs per turn,
-   plans, settings.
-5. Conversations from every server, Needs you, notifications.
-6. Codex and Gemini adapters, as they speak v2.
+1. ~~The ACP client apart from the tab (`artty-acp`), `artty acp` on it.~~
+2. A conversation pane in the server: the adapter started there, its
+   `Conversation` driven by the server's loop, its terminal drawn from
+   events, status and permission requests from it. `artty new --agent
+   claude-acp` makes one instead of running `artty acp` in a PTY. Tests:
+   `tests/acp.rs` as it is, against the server-owned pane.
+3. Its life as a pane: restore, sleep and wake, ^T in the server, then
+   the handover. `artty acp` is retired once nothing runs it.
+4. `conversation.1` down to apps, read-only, and artty-code showing it as
+   messages and tool titles. The kind stays unreleased (a build-local
+   name) until step 5 has mapped v2 onto it: once released it's frozen.
+5. ACP v2 in `Conversation`: resume with replay, `state_update`,
+   subagents, idempotency keys.
+6. Input from apps; the conversation done properly (markdown, tool cards,
+   diffs per turn, plans, settings); conversations from every server,
+   Needs you, notifications.
+7. Codex and Gemini adapters, as they speak v2.
 
 UI pieces artty-code would share with artty (markdown, colors, the
 terminal view, the server connection, `app_state`'s attach) are modules of
@@ -209,10 +235,8 @@ needs each, not before.
 
 ## Open
 
-- **Its own app, or a pane kind in artty?** As designed, artty-code is a
+- **Its own app, or a view in artty?** As designed, artty-code is a
   separate app. The same conversation view could instead be a way artty
-  shows an `artty acp` pane (a toggle, like the thread panel), with no
-  second app at all. That would reuse every window, tab and setting
-  artty has. Worth deciding before step 4.
-- **Where the ACP client lives**, above: in the pane (as designed), or in
-  the server.
+  shows a conversation pane (a toggle, like the thread panel), with no
+  second app at all, reusing every window, tab and setting artty has.
+  Worth deciding before step 6.
