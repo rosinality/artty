@@ -38,8 +38,10 @@ impl WindowView {
             };
             let row = div().px(px(14.)).pt(px(10.));
             match shown.items.get(at) {
-                Some((id, item)) => {
-                    row.child(this.conversation_item(pane, id, item, &shown, cx)).into_any_element()
+                // (In a closed run of tool calls: nothing, its row says it.)
+                Some(_) => match this.conversation_row(pane, &shown.items, at, "", &shown, cx) {
+                    Some(item) => row.child(item).into_any_element(),
+                    None => div().into_any_element(),
                 },
                 // Last, its state.
                 None => {
@@ -89,6 +91,80 @@ impl WindowView {
                 "Drop files or paste an image to send them with it; ⇧⌘V shows its terminal.".into(),
             ),
         )
+    }
+
+    /// Item `at` of `items` as its row (its id after `prefix`: a
+    /// subagent's, in the pane's conversation `root`): a run of tool calls
+    /// one after another as one row, its calls under it once it's opened;
+    /// nothing for one in a run that's closed.
+    pub(super) fn conversation_row(
+        &self,
+        pane: PaneId,
+        items: &[(String, Item)],
+        at: usize,
+        prefix: &str,
+        root: &Shown,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let (id, item) = &items[at];
+        let id = format!("{prefix}{id}");
+        let Some(run) = tool_run(items, at) else {
+            return Some(self.conversation_item(pane, &id, item, root, cx));
+        };
+        let key = (pane, format!("run:{prefix}{}", items[run.start].0));
+        let open = self.conversations.toggled.contains(&key);
+        if at != run.start && !open {
+            return None;
+        }
+        let own = open
+            .then(|| div().pl(px(20.)).child(self.conversation_item(pane, &id, item, root, cx)));
+        if at != run.start {
+            return own.map(IntoElement::into_any_element);
+        }
+        let (words, failed) = run_words(&items[run.clone()]);
+        // (The pane's own list: the run's rows measured again.)
+        let rows = prefix.is_empty().then_some(run.start + 1..run.end);
+        let head = div()
+            .id(SharedString::from(format!("run-{pane}-{prefix}{}", items[run.start].0)))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(12.5))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|r| r.bg(ui(0xffffff08)))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(ui(if failed > 0 { 0xe0af68ff } else { 0x9ece6aff }))
+                    .child("⏺"),
+            )
+            .child(div().flex_1().min_w(px(0.)).truncate().text_color(ui(0xffffffb0)).child(words))
+            .children((failed > 0).then(|| {
+                div()
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .text_color(ui(0xf7768eff))
+                    .child(format!("{failed} failed"))
+            }))
+            .child(div().flex_none().text_color(ui(0xffffff50)).child(if open {
+                "⌄"
+            } else {
+                "›"
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.conversations.toggled.remove(&key) {
+                    this.conversations.toggled.insert(key.clone());
+                }
+                if let (Some(rows), Some(list)) =
+                    (rows.clone(), this.conversations.lists.get_mut(&pane))
+                {
+                    list.measure_again(rows);
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }));
+        Some(div().flex().flex_col().gap(px(10.)).child(head).children(own).into_any_element())
     }
 
     /// An item; `root`: the pane's conversation (its subagents' own are in
@@ -637,9 +713,9 @@ impl WindowView {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .children(own.items.iter().map(|(item_id, item)| {
+                .children((0..own.items.len()).filter_map(|at| {
                     // (Its own subagents: in its conversation.)
-                    self.conversation_item(pane, &format!("{session}/{item_id}"), item, own, cx)
+                    self.conversation_row(pane, &own.items, at, &format!("{session}/"), own, cx)
                 }))
                 .children(own.state.as_ref().map(|state| {
                     let (mark, color) = state_mark(Some(state));
@@ -836,7 +912,7 @@ impl WindowView {
         }
         // A diff's path: shown when the row doesn't say which file it is.
         let patches = content.iter().filter(|c| matches!(c, ToolContent::Patch { .. })).count();
-        for piece in content {
+        for (n, piece) in content.iter().enumerate() {
             match piece {
                 ToolContent::Text(text) => {
                     view = view.child(
@@ -848,23 +924,19 @@ impl WindowView {
                     );
                 },
                 ToolContent::Patch { path, patch } => {
+                    // Its head; the rest shown when asked (to 400 lines).
+                    const HEAD: usize = 12;
                     const MOST: usize = 400;
-                    // (Git's headers left out: the path is above, once.)
-                    let lines: Vec<&str> = patch
-                        .lines()
-                        .filter(|l| {
-                            !(l.starts_with("diff --git")
-                                || l.starts_with("--- ")
-                                || l.starts_with("+++ ")
-                                || l.starts_with("index "))
-                        })
-                        .collect();
+                    let lines = patch_lines(patch);
+                    let whole_key = (pane, format!("{id}:whole:{n}"));
+                    let whole = self.conversations.toggled.contains(&whole_key);
+                    let most = if whole { MOST } else { HEAD };
                     let named = patches == 1
                         && (Some(path.as_str()) == input || title.contains(path.as_str()));
                     let mut shown = block().when(!named, |d| {
                         d.child(div().text_color(ui(0xffffff60)).child(short_home(path)))
                     });
-                    for line in lines.iter().take(MOST) {
+                    for line in lines.iter().take(most) {
                         let (ink, back) = if line.starts_with("+++")
                             || line.starts_with("---")
                             || line.starts_with("diff ")
@@ -889,11 +961,35 @@ impl WindowView {
                                 .child(text),
                         );
                     }
-                    if lines.len() > MOST {
+                    // (Past its head: the rest, by a click; past 400, said.)
+                    let more = lines.len().saturating_sub(most);
+                    if whole && more > 0 {
+                        shown = shown.child(
+                            div().text_color(ui(0xffffff50)).child(format!("… {more} more lines")),
+                        );
+                    }
+                    if lines.len() > HEAD {
+                        let label = if whole {
+                            "Show less".to_owned()
+                        } else {
+                            format!("… {more} more lines: show them")
+                        };
+                        let key = whole_key.clone();
                         shown = shown.child(
                             div()
-                                .text_color(ui(0xffffff50))
-                                .child(format!("… {} more lines", lines.len() - MOST)),
+                                .id(SharedString::from(format!("whole-{pane}-{id}-{n}")))
+                                .pt(px(2.))
+                                .text_color(ui(0x8fb4ffd0))
+                                .cursor_pointer()
+                                .hover(|d| d.underline())
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.conversations.toggled.remove(&key) {
+                                        this.conversations.toggled.insert(key.clone());
+                                    }
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                })),
                         );
                     }
                     view = view.child(shown);

@@ -1,7 +1,7 @@
 //! How things are put in words: a row's title, a path from home, a
 //! command's output as a terminal shows it, a patch's size, a state.
 
-use artty_core::conversation::State;
+use artty_core::conversation::{Item, State, ToolContent, ToolStatus};
 
 /// A URL's host, as it's shown before it's opened.
 pub(super) fn host(url: &str) -> &str {
@@ -134,6 +134,106 @@ pub(super) fn next_mode(
     })
 }
 
+/// Whether a tool call folds into a run of them: one that's ended and
+/// whose row says little alone (a read, a search, a command, …); not an
+/// edit (its diff is shown), a subagent, or one at work.
+fn folds(item: &Item) -> bool {
+    match item {
+        Item::Tool { kind, status, content, child, .. } => {
+            child.is_none()
+                && matches!(status, ToolStatus::Done | ToolStatus::Failed | ToolStatus::Cancelled)
+                && !matches!(
+                    kind.as_deref(),
+                    Some("edit" | "delete" | "move" | "subagent" | "switch_mode")
+                )
+                && !content.iter().any(|c| matches!(c, ToolContent::Patch { .. }))
+        },
+        _ => false,
+    }
+}
+
+/// The run of tool calls `at` is in, shown as one row ("Ran 3 shell
+/// commands, read 2 files"): two or more that fold, one after another
+/// (the agent's reasoning between them in it too, not at its ends).
+pub(super) fn tool_run<T>(items: &[(T, Item)], at: usize) -> Option<std::ops::Range<usize>> {
+    let joins = |i: usize| folds(&items[i].1) || matches!(items[i].1, Item::Thought { .. });
+    if at >= items.len() || !joins(at) {
+        return None;
+    }
+    let (mut start, mut end) = (at, at + 1);
+    while start > 0 && joins(start - 1) {
+        start -= 1;
+    }
+    while end < items.len() && joins(end) {
+        end += 1;
+    }
+    // (Reasoning at its ends: shown as it is.)
+    while start < end && !folds(&items[start].1) {
+        start += 1;
+    }
+    while end > start && !folds(&items[end - 1].1) {
+        end -= 1;
+    }
+    let tools = (start..end).filter(|&i| folds(&items[i].1)).count();
+    (tools >= 2 && (start..end).contains(&at)).then_some(start..end)
+}
+
+/// A run's row: what its calls did, in the order they first came ("Ran 3
+/// shell commands, read 2 files"), and how many failed.
+pub(super) fn run_words<T>(run: &[(T, Item)]) -> (String, usize) {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    let mut failed = 0;
+    for (_, item) in run {
+        let Item::Tool { kind, status, content, .. } = item else { continue };
+        // (A command that exited other than 0: failed, whatever its status.)
+        let exited_badly = content
+            .iter()
+            .any(|c| matches!(c, ToolContent::Output { exit: Some(exit), .. } if exit != "exit 0"));
+        if *status == ToolStatus::Failed || exited_badly {
+            failed += 1;
+        }
+        let kind = kind
+            .as_deref()
+            .filter(|k| matches!(*k, "execute" | "read" | "search" | "fetch"))
+            .unwrap_or("other");
+        match counts.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((kind, 1)),
+        }
+    }
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let parts: Vec<String> = counts
+        .iter()
+        .map(|&(kind, n)| match kind {
+            "execute" => format!("ran {}", plural(n, "shell command", "shell commands")),
+            "read" => format!("read {}", plural(n, "file", "files")),
+            "search" => format!("searched for {}", plural(n, "pattern", "patterns")),
+            "fetch" => format!("fetched {}", plural(n, "page", "pages")),
+            _ => format!("used {}", plural(n, "tool", "tools")),
+        })
+        .collect();
+    let mut words = parts.join(", ");
+    if let Some(first) = words.get(..1) {
+        words = first.to_uppercase() + &words[1..];
+    }
+    (words, failed)
+}
+
+/// A patch's lines as shown (git's headers left out: its path is said
+/// once, above it).
+pub(super) fn patch_lines(patch: &str) -> Vec<&str> {
+    patch
+        .lines()
+        .filter(|l| {
+            !(l.starts_with("diff --git")
+                || l.starts_with("--- ")
+                || l.starts_with("+++ ")
+                || l.starts_with("index "))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +255,69 @@ mod tests {
         assert_eq!(row_words("make all", Some("make all")), ("make all".into(), None));
         // Else beside it, its first line.
         assert_eq!(row_words("Search", Some("foo\nbar")), ("Search".into(), Some("foo".into())));
+    }
+
+    fn tool(kind: &str, status: ToolStatus) -> (String, Item) {
+        (
+            kind.into(),
+            Item::Tool {
+                title: kind.into(),
+                kind: Some(kind.into()),
+                status,
+                content: Vec::new(),
+                child: None,
+                input: None,
+                cancel: false,
+                locations: Vec::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn calls_one_after_another_shown_as_one_row() {
+        use ToolStatus::*;
+        let thought = || ("t".to_owned(), Item::Thought { text: "hm".into() });
+        let said = || ("a".to_owned(), Item::Agent { text: "so".into() });
+        let items = vec![
+            thought(),
+            tool("execute", Done),
+            thought(),
+            tool("read", Failed),
+            tool("execute", Done),
+            thought(),
+            said(),
+            tool("read", Done),
+            tool("edit", Done),
+            tool("read", Done),
+            tool("execute", Done),
+            tool("execute", Running),
+        ];
+        // Reasoning between them in it, not before or after.
+        assert_eq!(tool_run(&items, 0), None);
+        assert_eq!(tool_run(&items, 1), Some(1..5));
+        assert_eq!(tool_run(&items, 2), Some(1..5));
+        assert_eq!(tool_run(&items, 5), None);
+        // One alone; an edit and one at work not in one.
+        assert_eq!(tool_run(&items, 7), None);
+        assert_eq!(tool_run(&items, 8), None);
+        assert_eq!(tool_run(&items, 9), Some(9..11));
+        assert_eq!(tool_run(&items, 11), None);
+        assert_eq!(run_words(&items[1..5]), ("Ran 2 shell commands, read 1 file".into(), 1));
+        // A command that exited badly: failed.
+        let mut exited = tool("execute", Done);
+        if let Item::Tool { content, .. } = &mut exited.1 {
+            content.push(ToolContent::Output {
+                exit: Some("exit 1".into()),
+                terminal: "t".into(),
+                text: String::new(),
+            });
+        }
+        assert_eq!(run_words(&[exited, tool("execute", Done)]).1, 1);
+        let others = vec![tool("search", Done), tool("mcp", Done), tool("fetch", Done)];
+        assert_eq!(
+            run_words(&others),
+            ("Searched for 1 pattern, used 1 tool, fetched 1 page".into(), 0)
+        );
     }
 
     #[test]

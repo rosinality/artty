@@ -418,6 +418,49 @@ def prompt(rid, session, text):
             update(session, {"sessionUpdate": "agent_message", "messageId": f"m-{rid}-{i}",
                              "content": [{"type": "text", "text": md}]})
         say(session, "done with all of it", f"m-{rid}")
+    elif text == "tools" and v2[0]:
+        # Calls one after another, as an agent looks around before an edit:
+        # for how they're shown (one row), not tested.
+        def done(n, title, kind, raw, output=None):
+            call = {"toolCallId": f"call-{n}-{rid}", "title": title, "kind": kind, "status": "completed",
+                    "rawInput": raw}
+            if output is not None:
+                term = f"term-{n}-{rid}"
+                call["content"] = [{"type": "terminal", "terminalId": term}]
+                tool(session, dict(call, status="in_progress"))
+                update(session, {"sessionUpdate": "terminal_update", "terminalId": term,
+                                 "command": raw["command"]})
+                update(session, {"sessionUpdate": "terminal_output_chunk", "terminalId": term,
+                                 "data": base64.b64encode(output.encode()).decode()})
+                update(session, {"sessionUpdate": "terminal_update", "terminalId": term,
+                                 "exitStatus": {"exitCode": 0 if "error" not in output else 1}})
+                update(session, dict(call, sessionUpdate="tool_call_update"))
+            else:
+                tool(session, call)
+        update(session, {"sessionUpdate": "agent_thought_chunk", "messageId": f"th1-{rid}",
+                         "content": {"type": "text", "text": "Looking at how the parser is laid out."}})
+        done(1, "Read src/parser.rs", "read", {"file_path": "src/parser.rs"})
+        done(2, "Read src/lexer.rs", "read", {"file_path": "src/lexer.rs"})
+        done(3, "grep -n \"fn parse_\" src", "search", {"pattern": "fn parse_"})
+        done(4, "cargo test -p parser", "execute", {"command": "cargo test -p parser"},
+             "running 12 tests\r\ntest result: ok. 12 passed\r\n")
+        update(session, {"sessionUpdate": "agent_thought_chunk", "messageId": f"th2-{rid}",
+                         "content": {"type": "text", "text": "The tests pass; now the failing case."}})
+        done(5, "cargo run -- bad.txt", "execute", {"command": "cargo run -- bad.txt"},
+             "error: unexpected token at 3:14\r\n")
+        done(6, "Read src/ast.rs", "read", {"file_path": "src/ast.rs"})
+        say(session, "The parser stops at a nested bracket; fixing it.", f"m1-{rid}")
+        body = "".join(f"+    step_{i}(&mut tokens)?;\n" for i in range(36))
+        patch = ("diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n"
+                 "@@ -10,4 +10,40 @@ fn parse_block(tokens: &mut Tokens) -> Result<Block> {\n"
+                 "     let mut block = Block::new();\n-    todo!()\n" + body + "     Ok(block)\n }\n")
+        tool(session, {"toolCallId": f"call-edit-{rid}", "title": "Edit src/parser.rs", "kind": "edit",
+                       "status": "completed", "rawInput": {"file_path": "src/parser.rs"},
+                       "content": [{"type": "diff", "changes": [{"operation": "modify", "path": "src/parser.rs"}],
+                                    "patch": {"format": "git_patch", "text": patch}}]})
+        done(7, "cargo test -p parser", "execute", {"command": "cargo test -p parser"},
+             "test result: ok. 13 passed\r\n")
+        say(session, "Fixed: nested brackets parse, and a test covers it.", f"m2-{rid}")
     elif text.startswith("long") and v2[0]:
         # Everything at its longest: for how it's shown, not tested.
         para = ("The quick brown fox jumps over the lazy dog while the build keeps running in the "

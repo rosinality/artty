@@ -374,7 +374,14 @@ be stopped alone) that opens to its content: its edits as diffs (v2's
 it said, and its command's output as the agent's terminal showed it
 (escape sequences left out, a carriage return's progress bar at its last
 state, the last lines kept). An edit starts open, as Claude Code's own UI
-shows it; a command at work shows its last line. The data: a tool call's
+shows it, its diff's first 12 lines shown and the rest a click away; a
+command at work shows its last line. Calls one after another that ended
+and say little alone (reads, searches, commands, fetches; not edits,
+subagents, or one at work) are one row, as Claude Code shows them: "Read
+3 files, searched for 1 pattern, ran 2 shell commands", how many failed
+(or exited other than 0) beside it; it opens to the calls, the agent's
+reasoning between them included. Their rows are kept in the list (a
+closed run's drawn as nothing), so opening one measures them again. The data: a tool call's
 `content` (v1 and v2 shapes, and `tool_call_content_chunk`), the agent's
 terminals (`terminal_update`, `terminal_output_chunk`, base64, a character
 split between chunks put together), linked to the tool call that shows

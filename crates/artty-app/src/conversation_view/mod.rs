@@ -127,6 +127,19 @@ impl ItemsList {
         self.state.scroll_to(gpui::ListOffset { item_ix: item, offset_in_item: px(0.) });
     }
 
+    /// `rows` measured again (opened or closed), the view kept where it
+    /// is.
+    fn measure_again(&mut self, rows: std::ops::Range<usize>) {
+        let top = self.state.logical_scroll_top();
+        let n = rows.len();
+        self.state.splice(rows, n);
+        if self.pinned {
+            self.follow();
+        } else {
+            self.state.scroll_to(top);
+        }
+    }
+
     /// Up to date with `shown`: what changed measured again (what's in
     /// view is each frame anyway), what came added.
     fn sync(
