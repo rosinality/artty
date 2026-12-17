@@ -15,7 +15,23 @@ use super::*;
 /// `text` with a caret at byte `at`, drawn over it as a thin bar, where its
 /// line puts it (as a character it would push what follows aside).
 pub(super) fn caret_text(text: String, at: Option<usize>) -> gpui::Div {
-    let styled = gpui::StyledText::new(text);
+    selected_text(text, at, None)
+}
+
+/// `caret_text`, what's `selected` (bytes in `text`) marked.
+pub(super) fn selected_text(
+    text: String,
+    at: Option<usize>,
+    selected: Option<std::ops::Range<usize>>,
+) -> gpui::Div {
+    let selected = selected.filter(|r| r.end <= text.len() && !r.is_empty());
+    let styled = gpui::StyledText::new(text).with_highlights(selected.map(|range| {
+        let style = gpui::HighlightStyle {
+            background_color: Some(ui(0x5c8ae6aa).into()),
+            ..Default::default()
+        };
+        (range, style)
+    }));
     let layout = styled.layout().clone();
     div().relative().child(styled).children(at.map(|at| {
         canvas(
@@ -32,41 +48,64 @@ pub(super) fn caret_text(text: String, at: Option<usize>) -> gpui::Div {
 }
 
 /// A message being written, and where the cursor is in it (a byte index on
-/// a character boundary).
+/// a character boundary); what's selected, from `anchor` to the cursor; and
+/// what it was before its edits, to undo them (see `text_edit`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Draft {
     pub text: String,
     pub cursor: usize,
+    pub anchor: Option<usize>,
+    pub undo: Vec<(String, usize)>,
+    pub redo: Vec<(String, usize)>,
+    pub last_edit: Option<super::text_edit::Edit>,
 }
 
 impl Draft {
+    /// `text` typed or pasted: in place of what's selected, if anything.
     pub fn insert(&mut self, text: &str) {
+        let typing = text.chars().all(|c| !c.is_whitespace()) && text.chars().count() == 1;
+        self.checkpoint(if typing {
+            super::text_edit::Edit::Typing
+        } else {
+            super::text_edit::Edit::Other
+        });
+        self.delete_selection();
         self.text.insert_str(self.cursor, text);
         self.cursor += text.len();
     }
 
-    /// Delete the character before the cursor.
+    /// Delete what's selected, else the character before the cursor.
     pub fn backspace(&mut self) {
+        self.checkpoint(super::text_edit::Edit::Deleting);
+        if self.delete_selection() {
+            return;
+        }
         if let Some((at, _)) = self.text[..self.cursor].char_indices().next_back() {
             self.text.replace_range(at..self.cursor, "");
             self.cursor = at;
         }
     }
 
-    /// Delete back to the start of the cursor's line.
+    /// Delete what's selected, else back to the start of the cursor's line.
     pub fn delete_line_start(&mut self) {
+        self.checkpoint(super::text_edit::Edit::Other);
+        if self.delete_selection() {
+            return;
+        }
         let start = self.line_start();
         self.text.replace_range(start..self.cursor, "");
         self.cursor = start;
     }
 
     pub fn left(&mut self) {
+        self.anchor = None;
         if let Some((at, _)) = self.text[..self.cursor].char_indices().next_back() {
             self.cursor = at;
         }
     }
 
     pub fn right(&mut self) {
+        self.anchor = None;
         if let Some(c) = self.text[self.cursor..].chars().next() {
             self.cursor += c.len_utf8();
         }
@@ -92,6 +131,8 @@ impl Draft {
         let Some(partial) = self.mention().map(str::len) else { return };
         let start = self.cursor - partial - 1;
         let completed = format!("@{name} ");
+        self.checkpoint(super::text_edit::Edit::Other);
+        self.anchor = None;
         self.text.replace_range(start..self.cursor, &completed);
         self.cursor = start + completed.len();
     }
@@ -536,7 +577,7 @@ mod tests {
     use super::*;
 
     fn draft(text: &str, cursor: usize) -> Draft {
-        Draft { text: text.into(), cursor }
+        Draft { text: text.into(), cursor, ..Draft::default() }
     }
 
     #[test]

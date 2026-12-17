@@ -5,7 +5,7 @@
 
 use artty_core::conversation::{Input, Item, Shown, State};
 
-use super::super::compose::caret_text;
+use super::super::compose::{caret_text, selected_text};
 use super::super::*;
 use super::fs;
 
@@ -502,9 +502,14 @@ impl WindowView {
                                     .text_color(ui(0xffffff50))
                                     .truncate()
                             } else {
-                                caret_text(
+                                // (What's selected: none while an input method
+                                // composes.)
+                                let selected =
+                                    draft.selection().filter(|_| typing && marked.is_empty());
+                                selected_text(
                                     format!("{before}{marked}{after}"),
                                     typing.then_some(before.len() + marked.len()),
+                                    selected,
                                 )
                             }),
                     ),

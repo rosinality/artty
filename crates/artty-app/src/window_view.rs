@@ -58,6 +58,8 @@ mod pane_actions;
 mod queue_view;
 #[path = "search_view.rs"]
 mod search_view;
+#[path = "text_edit.rs"]
+mod text_edit;
 #[path = "thread_panel.rs"]
 mod thread_panel;
 
@@ -2121,7 +2123,10 @@ impl WindowView {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.platform
             && let Some(pane) = self.conversation_typing(cx)
-            && matches!(keystroke.key.as_str(), "backspace" | "left" | "right" | "up" | "down")
+            && matches!(
+                keystroke.key.as_str(),
+                "backspace" | "left" | "right" | "up" | "down" | "a" | "x" | "z"
+            )
             && self.conversation_key(pane, event, cx)
         {
             cx.stop_propagation();
@@ -2586,6 +2591,11 @@ impl WindowView {
             return;
         }
         let Some(pane) = self.focused_id() else { return };
+        // What's selected in its conversation's box (or a question's field).
+        if let Some(text) = self.conversation_box_selection(pane, cx) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            return;
+        }
         // Text selected in its conversation, shown.
         if let Some(text) =
             self.conversation_selection(pane, false).filter(|_| self.shows_conversation(pane, cx))

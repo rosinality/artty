@@ -1357,6 +1357,23 @@ fn new_sessions_from_apps() {
 }
 
 /// An app reading numbered changes (`extension::CONVERSATIONS_RESUME`).
+/// Once an app watching conversations has `pane`'s as it stands: what it
+/// hears from then on (a message being had, say) it hears as it comes. (A
+/// watch and another app's input race; what's sent whole never says a
+/// message was had.)
+fn watching(events: &std::sync::mpsc::Receiver<artty_client::Event>, pane: u64) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "never watching");
+        if let Ok(artty_client::Event::ConversationAt(numbered)) = events.recv_timeout(left)
+            && numbered.changed.pane == pane
+        {
+            return;
+        }
+    }
+}
+
 fn numbered(
     scratch: &Scratch,
 ) -> (artty_client::Client, std::sync::mpsc::Receiver<artty_client::Event>) {
@@ -1470,6 +1487,7 @@ fn a_message_sent_again_is_sent_once() {
     // (Another app, to see the server say it has it.)
     let (other, other_events) = numbered(&scratch);
     other.watch_conversations_since(Vec::new()).unwrap();
+    watching(&other_events, id);
     // Sent, and sent again (as after a lost connection, not knowing).
     let keyed = || Input::SendKeyed { key: "k1".into(), text: "once".into(), files: Vec::new() };
     app.client.conversation_input(id, keyed()).unwrap();
@@ -1838,6 +1856,7 @@ fn a_started_draft_is_never_taken_for_one_that_failed() {
     // (Another app, following every change as it comes.)
     let (other, events) = numbered(&scratch);
     other.watch_conversations_since(Vec::new()).unwrap();
+    watching(&events, id);
     let work = scratch.dir.join("project");
     std::fs::create_dir_all(&work).unwrap();
     app.client.conversation_input(id, begin("claude", &work, None, "s1", "hello")).unwrap();

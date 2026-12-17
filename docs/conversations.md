@@ -607,6 +607,27 @@ the pane clears the selection. The box's caret, like the question
 fields' and the Agents view's, is a bar drawn over the text where its
 layout puts it, not a character in it.
 
+### The box's keys
+
+The box edits as macOS text fields do (`text_edit.rs`, shared with the
+question fields).
+- **Selecting:** ⇧ with any move selects, ⌘A selects all. Typing or
+  pasting replaces what's selected, and ⌘X, ⌘C and ⌘V cut, copy and paste
+  it.
+- **Moving:** ⌥←/⌥→ by words, ⌘←/⌘→ (or Home/End, ^A/^E) to the line's
+  ends, ↑/↓ between lines (keeping the column), ⇧⌘↑/⇧⌘↓ selecting to the
+  start or end.
+- **Deleting:** ⌥⌫ and ⌥⌦ delete a word, ⌘⌫ to the line's start, ^K to its
+  end (at its end, the line break).
+- **Undo:** ⌘Z undoes and ⇧⌘Z redoes, a run of typing at a time.
+
+↑ on the first line goes back through the messages you sent in this
+conversation (the session's own, newest first). ↓ on the last line comes
+forward again, and past the newest it restores what you were writing. With
+nothing written and a message waiting for the turn's end, ↑ takes that
+message back first. ⌘↑ and ⌘↓ (without ⇧) still move through the
+conversation, between your messages.
+
 ### Messages waiting for the turn's end
 
 A message written during a turn waits for its end (artty holds it, as

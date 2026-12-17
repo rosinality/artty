@@ -91,6 +91,9 @@ pub(super) struct Conversations {
     parsed: std::cell::RefCell<Parsed>,
     /// The fonts its lists were measured in: size, family, monospaced.
     font: Option<(f32, SharedString, SharedString)>,
+    /// Going through your sent messages in the box, by pane: how far back
+    /// (1, the last), and what was being written before.
+    history: HashMap<PaneId, (usize, Draft)>,
     /// A conversation's scrollbar being dragged: its pane, and how far
     /// below the thumb's top it's held.
     scroll_drag: Option<(PaneId, f32)>,
@@ -323,6 +326,19 @@ impl WindowView {
         cx.notify();
     }
 
+    /// What's selected in `pane`'s box (or the question's field being
+    /// typed in), if it's being typed in.
+    pub(crate) fn conversation_box_selection(&mut self, pane: PaneId, cx: &App) -> Option<String> {
+        if self.conversation_typing(cx) != Some(pane) {
+            return None;
+        }
+        let draft = match self.field_draft(pane) {
+            Some(field) => field,
+            None => self.conversations.drafts.get_mut(&pane)?,
+        };
+        draft.selected().map(str::to_owned)
+    }
+
     /// The question's field being typed in, in `pane`, if one is.
     pub(super) fn field_draft(&mut self, pane: PaneId) -> Option<&mut Draft> {
         let (request, key) = self.conversations.typing_into.get(&pane)?.clone();
@@ -354,13 +370,19 @@ impl WindowView {
                         self.set_typed_folder(pane);
                     }
                 },
-                "backspace" if modifiers.platform => field.delete_line_start(),
-                "backspace" => field.backspace(),
-                "left" if modifiers.platform => field.cursor = field.line_start(),
-                "right" if modifiers.platform => field.cursor = field.line_end(),
-                "left" => field.left(),
-                "right" => field.right(),
-                _ => return false,
+                // ⌘X: what's selected, cut.
+                "x" if modifiers.platform => {
+                    if let Some(cut) = field.selected().map(str::to_owned) {
+                        field.checkpoint(super::text_edit::Edit::Other);
+                        field.delete_selection();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(cut));
+                    }
+                },
+                key => {
+                    if !field.edit_key(key, modifiers) {
+                        return false;
+                    }
+                },
             }
             cx.notify();
             return true;
@@ -368,8 +390,12 @@ impl WindowView {
         // Moving through it (the box keeps its own keys): ⌘↑ and ⌘↓ to your
         // message before or after, Page Up and Page Down a page.
         match event.keystroke.key.as_str() {
-            "up" if modifiers.platform => return self.jump_to_message(pane, false, cx),
-            "down" if modifiers.platform => return self.jump_to_message(pane, true, cx),
+            "up" if modifiers.platform && !modifiers.shift => {
+                return self.jump_to_message(pane, false, cx);
+            },
+            "down" if modifiers.platform && !modifiers.shift => {
+                return self.jump_to_message(pane, true, cx);
+            },
             "pageup" => return self.page(pane, false, cx),
             "pagedown" => return self.page(pane, true, cx),
             _ => {},
@@ -377,9 +403,16 @@ impl WindowView {
         let draft = self.conversations.drafts.entry(pane).or_default();
         match event.keystroke.key.as_str() {
             // Nothing written: the last message waiting for the turn's end,
-            // taken back to change; else your last message, to send again
-            // or change.
-            "up" if draft.text.is_empty() && !modifiers.modified() => {
+            // taken back to change.
+            "up" if draft.text.is_empty()
+                && !modifiers.modified()
+                && !self.conversations.history.contains_key(&pane)
+                && cx
+                    .global::<Shared>()
+                    .conversations
+                    .get(&pane)
+                    .is_some_and(|shown| !shown.queued.is_empty()) =>
+            {
                 let waiting = cx
                     .global::<Shared>()
                     .conversations
@@ -387,19 +420,23 @@ impl WindowView {
                     .and_then(|shown| shown.queued.last().cloned());
                 if let Some(waiting) = waiting {
                     self.take_back_queued(pane, &waiting, cx);
-                    return true;
                 }
-                let last = cx.global::<Shared>().conversations.get(&pane).and_then(|shown| {
-                    shown.items.iter().rev().find_map(|(_, item)| match item {
-                        artty_core::conversation::Item::User { text, from: None } => {
-                            Some(without_files(text))
-                        },
-                        _ => None,
-                    })
-                });
-                let Some(last) = last else { return false };
-                let draft = self.conversations.drafts.entry(pane).or_default();
-                draft.insert(&last);
+                return true;
+            },
+            // ↑ on its first line, ↓ on its last: your messages before (or
+            // after) in this conversation, what was being written last.
+            key @ ("up" | "down")
+                if !modifiers.modified() && draft.vertical(key == "up").is_none() =>
+            {
+                return self.history_step(pane, key == "up", cx);
+            },
+            // ⌘X: what's selected, cut.
+            "x" if modifiers.platform => {
+                if let Some(cut) = draft.selected().map(str::to_owned) {
+                    draft.checkpoint(super::text_edit::Edit::Other);
+                    draft.delete_selection();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(cut));
+                }
             },
             "enter" if modifiers.shift || modifiers.alt => draft.insert("\n"),
             "enter" if !modifiers.platform => {
@@ -412,6 +449,8 @@ impl WindowView {
                     .is_some_and(|s| s.state == Some(artty_core::conversation::State::Draft));
                 // (A draft starts with nothing written too: an agent in its
                 // terminal UI takes no message.)
+                self.conversations.history.remove(&pane);
+                let draft = self.conversations.drafts.entry(pane).or_default();
                 if draft.text.trim().is_empty() && !attached && !is_draft {
                     *draft = Default::default();
                 } else {
@@ -445,12 +484,6 @@ impl WindowView {
                     }
                 }
             },
-            "backspace" if modifiers.platform => draft.delete_line_start(),
-            "backspace" => draft.backspace(),
-            "left" if modifiers.platform => draft.cursor = draft.line_start(),
-            "right" if modifiers.platform => draft.cursor = draft.line_end(),
-            "left" => draft.left(),
-            "right" => draft.right(),
             // A list open: closed first (a setting's; a command's, the
             // draft's `/` taken back). Else, the agent stopped.
             // An edit left: the message as it was, the box empty.
@@ -497,10 +530,47 @@ impl WindowView {
                 let Some(first) = command_matches(&draft.text, &commands).into_iter().next() else {
                     return false;
                 };
+                draft.checkpoint(super::text_edit::Edit::Other);
+                draft.anchor = None;
                 draft.text = format!("/{} ", first.name);
                 draft.cursor = draft.text.len();
             },
-            _ => return false,
+            key => {
+                if !draft.edit_key(key, modifiers) {
+                    return false;
+                }
+            },
+        }
+        cx.notify();
+        true
+    }
+
+    /// Your messages in `pane`'s conversation, oldest first (one sent twice
+    /// running, once).
+    fn sent_messages(&self, pane: PaneId, cx: &App) -> Vec<String> {
+        let Some(shown) = cx.global::<Shared>().conversations.get(&pane) else {
+            return Vec::new();
+        };
+        let mut sent: Vec<String> = Vec::new();
+        for (_, item) in &shown.items {
+            if let artty_core::conversation::Item::User { text, from: None } = item {
+                let text = without_files(text);
+                if !text.trim().is_empty() && sent.last() != Some(&text) {
+                    sent.push(text);
+                }
+            }
+        }
+        sent
+    }
+
+    /// The box to the message sent before (`back`) or after the one it
+    /// shows; after the last, what was being written before.
+    fn history_step(&mut self, pane: PaneId, back: bool, cx: &mut Context<Self>) -> bool {
+        let sent = self.sent_messages(pane, cx);
+        let draft = self.conversations.drafts.entry(pane).or_default();
+        let going = self.conversations.history.remove(&pane);
+        if let Some(going) = history_to(&sent, going, draft, back) {
+            self.conversations.history.insert(pane, going);
         }
         cx.notify();
         true
@@ -744,6 +814,34 @@ impl WindowView {
 }
 
 /// A message as it was written: the files' names shown after it left off.
+/// `draft` to the message in `sent` (oldest first) before (`back`) or after
+/// the one `going` says it shows (how far back, what was being written
+/// before); after the last, what was being written. What going through
+/// `sent` is now, if it still is.
+fn history_to(
+    sent: &[String],
+    going: Option<(usize, Draft)>,
+    draft: &mut Draft,
+    back: bool,
+) -> Option<(usize, Draft)> {
+    let (at, kept) = going.unwrap_or_else(|| (0, draft.clone()));
+    let to = if back { at + 1 } else { at.saturating_sub(1) };
+    // (Nothing further that way: as it is.)
+    if to > sent.len() || (!back && at == 0) {
+        return (at > 0).then_some((at, kept));
+    }
+    if to == 0 {
+        *draft = kept;
+        return None;
+    }
+    let text = &sent[sent.len() - to];
+    draft.checkpoint(super::text_edit::Edit::Other);
+    draft.anchor = None;
+    draft.text = text.clone();
+    draft.cursor = text.len();
+    Some((to, kept))
+}
+
 fn without_files(text: &str) -> String {
     text.lines().filter(|line| !line.starts_with("📎 ")).collect::<Vec<_>>().join("\n")
 }
@@ -752,6 +850,28 @@ fn without_files(text: &str) -> String {
 mod tests {
     use super::*;
     use artty_core::conversation::{Item, Shown};
+
+    #[test]
+    fn going_through_what_was_sent() {
+        let sent = vec!["one".to_owned(), "two".to_owned()];
+        let mut draft = Draft::default();
+        draft.insert("half written");
+        // Back: the last sent, then the one before; no further.
+        let going = history_to(&sent, None, &mut draft, true);
+        assert_eq!(draft.text, "two");
+        let going = history_to(&sent, going, &mut draft, true);
+        assert_eq!(draft.text, "one");
+        let going = history_to(&sent, going, &mut draft, true);
+        assert_eq!((draft.text.as_str(), going.as_ref().map(|g| g.0)), ("one", Some(2)));
+        // Forward: past the last, what was being written.
+        let going = history_to(&sent, going, &mut draft, false);
+        assert_eq!(draft.text, "two");
+        let going = history_to(&sent, going, &mut draft, false);
+        assert_eq!((draft.text.as_str(), going), ("half written", None));
+        // Forward with nothing gone back to: as it is.
+        assert_eq!(history_to(&sent, None, &mut draft, false), None);
+        assert_eq!(draft.text, "half written");
+    }
 
     #[test]
     fn scrolled_up_stays_where_it_is_as_rows_change() {
