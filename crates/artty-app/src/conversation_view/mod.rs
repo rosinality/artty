@@ -238,6 +238,24 @@ impl WindowView {
         .then_some(pane)
     }
 
+    /// Space left and right of a conversation's messages (`conversation-padding`).
+    pub(super) fn conversation_padding(&self) -> Pixels {
+        px(self.config.conversation_padding.min(240) as f32)
+    }
+
+    /// Whether a conversation this window shows is at work (its turn's
+    /// time counting up).
+    pub(crate) fn conversation_at_work(&self, cx: &App) -> bool {
+        use artty_core::conversation::State;
+        let shared = cx.global::<Shared>();
+        self.tabs.iter().flat_map(|t| t.root.panes()).any(|pane| {
+            !self.conversations.terminal.contains(&pane)
+                && shared.conversations.get(&pane).is_some_and(|shown| {
+                    matches!(shown.state, Some(State::Running | State::NeedsYou))
+                })
+        })
+    }
+
     /// ⇧⌘V: the focused pane's terminal, or its conversation again.
     pub(super) fn toggle_conversation(&mut self, cx: &mut Context<Self>) {
         if let Some(pane) = self.focused_id() {
@@ -537,7 +555,9 @@ impl WindowView {
                 }
                 let shared = cx.global::<Shared>();
                 let (touched, now) = (shared.touched.get(&id), shared.conversation_changes);
-                let width = px(r.width);
+                // (What its rows are laid out in: its padding changed, they're
+                // measured again as for a new width.)
+                let width = px(r.width) - self.conversation_padding() * 2.;
                 let list = match self.conversations.lists.get_mut(&id) {
                     Some(list) => {
                         list.sync(&shown, touched, now, width);
@@ -577,7 +597,12 @@ impl WindowView {
                         )
                         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .child(self.conversation_items(id, &shown, list, cx))
-                        .child(self.conversation_box(id, &shown, typing == Some(id), cx))
+                        // (Its own parts inset 10 already.)
+                        .child(
+                            div()
+                                .px((self.conversation_padding() - px(10.)).max(px(0.)))
+                                .child(self.conversation_box(id, &shown, typing == Some(id), cx)),
+                        )
                         .into_any_element(),
                 )
             })

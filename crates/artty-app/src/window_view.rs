@@ -2045,6 +2045,10 @@ impl WindowView {
         }) {
             cx.notify();
         }
+        // A conversation at work: its turn's time counts up.
+        if self.conversation_at_work(cx) {
+            cx.notify();
+        }
         let modified = config_modified();
         if modified != self.config_modified {
             self.config_modified = modified;

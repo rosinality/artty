@@ -94,6 +94,8 @@ pub enum Change {
     Queue(Vec<Queued>),
     /// The server has message `key` an app sent ([`Input::SendKeyed`]).
     Received(String),
+    /// The turn's times, as the server saw its state change.
+    Turn(Turn),
     // (New ones last: they're numbered in order on the wire, so a server
     // and an app of different builds would read each other's wrong.)
 }
@@ -478,6 +480,17 @@ pub const OUTPUT_KEPT: usize = 64 << 10;
 /// again ([`Input::SendKeyed`]) isn't sent twice.
 pub const RECEIVED_KEPT: usize = 64;
 
+impl Change {
+    /// A turn's times, or a subagent's.
+    pub fn is_turn(&self) -> bool {
+        match self {
+            Change::Turn(_) => true,
+            Change::Child { change, .. } => change.is_turn(),
+            _ => false,
+        }
+    }
+}
+
 /// How much of a terminal's output goes to an app at once (its last bytes):
 /// more than it shows (its last 200 lines).
 pub const OUTPUT_SENT: usize = 24 << 10;
@@ -495,6 +508,7 @@ fn standing(change: &Change) -> Option<u8> {
         Change::Account(_) => 6,
         Change::Quota(_) => 7,
         Change::Queue(_) => 8,
+        Change::Turn(_) => 9,
         _ => return None,
     })
 }
@@ -650,6 +664,40 @@ pub struct Shown {
     /// The points it can be forked at.
     #[serde(default)]
     pub fork_points: Vec<ForkPoint>,
+    /// The last turn's times.
+    #[serde(default)]
+    pub turn: Option<Turn>,
+}
+
+/// A turn's times, in Unix milliseconds by the server's clock: when it
+/// started (the conversation went to work), and when it ended (between
+/// turns again), once it has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    pub started: u64,
+    pub ended: Option<u64>,
+}
+
+impl Turn {
+    /// The turn's times, `state` coming after `before`: a new turn when it
+    /// goes to work, ended when it's between turns again.
+    pub fn after(
+        turn: Option<Turn>,
+        before: Option<&State>,
+        state: &State,
+        now: u64,
+    ) -> Option<Turn> {
+        let working = |s: Option<&State>| matches!(s, Some(State::Running | State::NeedsYou));
+        match state {
+            _ if working(Some(state)) && !working(before) => {
+                Some(Turn { started: now, ended: None })
+            },
+            State::Idle { .. } if working(before) => {
+                turn.filter(|t| t.ended.is_none()).map(|t| Turn { ended: Some(now), ..t })
+            },
+            _ => None,
+        }
+    }
 }
 
 /// A point a conversation can be forked at: before (or after) item `item`
@@ -747,6 +795,7 @@ impl Shown {
             Change::Background(background) => self.background = background.clone(),
             Change::Account(account) => self.account = account.clone(),
             Change::Quota(quota) => self.quota = quota.clone(),
+            Change::Turn(turn) => self.turn = Some(*turn),
             Change::ForkPoint { item, cursor, before, fork } => {
                 self.fork_points.retain(|p| p.cursor != *cursor);
                 if *fork {
@@ -791,6 +840,7 @@ impl Shown {
         if !self.quota.is_empty() {
             changes.push(Change::Quota(self.quota.clone()));
         }
+        changes.extend(self.turn.map(Change::Turn));
         changes.extend(self.fork_points.iter().map(|p| Change::ForkPoint {
             item: p.item.clone(),
             cursor: p.cursor.clone(),
@@ -872,6 +922,22 @@ pub struct ChangedAt {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_turns_times_by_its_states() {
+        let idle = State::Idle { stop: Some("end_turn".into()) };
+        // To work: a turn starts; still at work (asking you): no new one.
+        let turn = Turn::after(None, Some(&idle), &State::Running, 10).unwrap();
+        assert_eq!(turn, Turn { started: 10, ended: None });
+        assert_eq!(Turn::after(Some(turn), Some(&State::Running), &State::NeedsYou, 20), None);
+        // Between turns again: it ends, once.
+        let ended = Turn::after(Some(turn), Some(&State::NeedsYou), &idle, 30).unwrap();
+        assert_eq!(ended, Turn { started: 10, ended: Some(30) });
+        assert_eq!(Turn::after(Some(ended), Some(&idle), &idle, 40), None);
+        // Started (a resume's replay), then idle: no turn.
+        assert_eq!(Turn::after(None, Some(&State::Starting), &idle, 50), None);
+    }
+
     use super::*;
 
     /// What `changes` make, applied one by one, and merged first.

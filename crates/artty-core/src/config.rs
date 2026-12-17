@@ -101,6 +101,9 @@ pub struct Config {
     /// preview: conversations resumed with their history, turns as the
     /// agent says they go), or 1. An adapter may agree to less.
     pub acp_version: u8,
+    /// Space left and right of a conversation's messages and its box, in
+    /// points.
+    pub conversation_padding: u32,
     /// How many agents deep agents may start agents (`artty new --task`
     /// from an agent's pane); 0: no limit.
     pub max_agent_depth: usize,
@@ -421,6 +424,7 @@ impl Default for Config {
             list_panes: true,
             sidebar_style: SidebarStyle::List,
             sidebar_width: 256,
+            conversation_padding: 14,
             sidebar_icons: true,
             sidebar_by_agent: false,
             sidebar_agents_first: false,

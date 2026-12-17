@@ -360,6 +360,7 @@ pub fn open_counting(
             .chain(&[
                 crate::protocol::extension::CONVERSATIONS,
                 crate::protocol::extension::CONVERSATIONS_RESUME,
+                crate::protocol::extension::CONVERSATION_TURNS,
             ])
             .chain(crate::protocol::Compression::ASK)
             .map(|&k| k.into())

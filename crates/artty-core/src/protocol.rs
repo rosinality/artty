@@ -1206,6 +1206,10 @@ pub mod extension {
     /// and folder chosen in them before they start
     /// ([`super::ClientMessage::NewDraftTab`], `Input::Begin`).
     pub const CONVERSATION_DRAFTS: &str = "conversation-drafts.draft";
+    /// With [`CONVERSATIONS`], a draft too: turns' times
+    /// (`conversation::Change::Turn`), sent only to an app that asks for
+    /// them (an app without it couldn't read a change it doesn't know).
+    pub const CONVERSATION_TURNS: &str = "conversation-turns.draft";
     /// Server → app, the connection itself: what the server sends after
     /// an `Extensions` listing this is one deflate stream (flushed as it
     /// sends), until the connection ends. Apps ask for it over a network,

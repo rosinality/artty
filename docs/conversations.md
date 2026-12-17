@@ -577,6 +577,18 @@ right as it's pointed at, rather than keeping a row under every reply,
 and are hidden (not only clear) otherwise, so nothing unseen takes a
 click.
 
+The state at the list's end has the last turn's times beside it. While
+the agent works, it counts up once a second ("working… · 1m 05s"). Once
+the turn ends, it shows how long the turn took and when it ended ("done ·
+2m 13s · 14:32"), with the day too if that wasn't today. The server
+stamps them by its own clock (`Change::Turn`, `Shown::turn`): a turn
+starts when the conversation goes to work, and ends when it's between
+turns again; a resume's replay starts none. They go only to apps that ask
+for `conversation-turns.draft`, so an older app never gets a change it
+can't read. `conversation-padding` (Settings › Agents, 14 points by
+default) sets the space left and right of the messages and the box. A
+change re-measures the rows, as a new width would.
+
 A thin scrollbar sits over the list's right edge. It is drawn from the
 list's measured rows, so it's an estimate in a long conversation until
 the rows beyond the 1500 px overdraw are measured. It can be dragged, or

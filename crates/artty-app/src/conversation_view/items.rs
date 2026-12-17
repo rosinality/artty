@@ -36,7 +36,7 @@ impl WindowView {
             let Some(shown) = cx.global::<Shared>().conversations.get(&pane).cloned() else {
                 return div().into_any_element();
             };
-            let row = div().px(px(14.)).pt(px(10.));
+            let row = div().px(this.conversation_padding()).pt(px(10.));
             match shown.items.get(at) {
                 // (In a closed run of tool calls: nothing, its row says it.)
                 Some(_) => match this.conversation_row(pane, &shown.items, at, "", &shown, cx) {
@@ -44,10 +44,29 @@ impl WindowView {
                     None => div().into_any_element(),
                 },
                 // Last, its state.
+                // (And the last turn's times: how long it's been at work,
+                // or how long it took and when it ended.)
                 None => {
                     let (mark, color) = state_mark(shown.state.as_ref());
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64);
+                    let times = turn_words(shown.turn, shown.state.as_ref(), now, |ms| {
+                        agents_view::when(ms, now)
+                    });
                     row.pb(px(10.))
-                        .child(div().text_size(px(12.)).text_color(ui(color)).child(mark))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .child(div().text_color(ui(color)).child(mark.clone()))
+                                .children(times.map(|times| {
+                                    let times =
+                                        if mark.is_empty() { times } else { format!("· {times}") };
+                                    div().text_color(ui(0xffffff50)).child(times)
+                                })),
+                        )
                         .into_any_element()
                 },
             }

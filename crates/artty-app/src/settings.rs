@@ -1050,6 +1050,23 @@ impl Render for Settings {
             Some("Agents started with a task run without their terminal UI (^T in the tab takes one over)"),
             self.toggle("headless", c.headless_tasks, "headless-tasks", cx),
         ));
+        agent_rows.push(Self::row(
+            "Conversation padding",
+            Some("Space left and right of a conversation's messages and its box"),
+            self.stepper(
+                Number {
+                    key: "conversation-padding",
+                    value: c.conversation_padding.into(),
+                    step: 8.,
+                    min: 0.,
+                    max: 240.,
+                    format: |v| format!("{v:.0} pt"),
+                    integer: true,
+                    scale: 1.,
+                },
+                cx,
+            ),
+        ));
         agent_rows.extend(self.agent_rows(cx));
         agent_rows.push(Self::row(
             "Configuration file",

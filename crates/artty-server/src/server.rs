@@ -1487,6 +1487,7 @@ impl Server {
     ) {
         use artty_core::conversation::Change;
         let ended = changes.iter().any(|c| matches!(c, Change::Ended));
+        let changes = self.turn_times(pane, changes);
         let shown = self.shown.entry(pane).or_default();
         for change in &changes {
             shown.apply(change);
@@ -1514,6 +1515,41 @@ impl Server {
                 artty_core::conversation::merge_into(waiting, change.clone());
             }
         }
+    }
+
+    /// `changes` with the turn's times after each change of state that
+    /// starts or ends one (`Change::Turn`), as this server saw them.
+    fn turn_times(
+        &self,
+        pane: PaneId,
+        changes: Vec<artty_core::conversation::Change>,
+    ) -> Vec<artty_core::conversation::Change> {
+        use artty_core::conversation::{Change, Turn};
+        let shown = self.shown.get(&pane);
+        let mut state = shown.and_then(|s| s.state.clone());
+        let mut turn = shown.and_then(|s| s.turn);
+        let mut out = Vec::with_capacity(changes.len() + 1);
+        for change in changes {
+            match &change {
+                Change::Started { .. } => (state, turn) = (None, None),
+                Change::State(new) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64);
+                    let changed = Turn::after(turn, state.as_ref(), new, now);
+                    state = Some(new.clone());
+                    if let Some(changed) = changed {
+                        turn = Some(changed);
+                        out.push(change);
+                        out.push(Change::Turn(changed));
+                        continue;
+                    }
+                },
+                _ => {},
+            }
+            out.push(change);
+        }
+        out
     }
 
     /// A new session's tab in `window` (`workspace`, else its active one):
@@ -1752,13 +1788,16 @@ impl Server {
     fn conversation_message(
         &self,
         client: ClientId,
-        changed: artty_core::conversation::Changed,
+        mut changed: artty_core::conversation::Changed,
         seq: u64,
     ) -> ServerMessage {
-        let numbered = self
-            .clients
-            .get(&client)
-            .is_some_and(|c| c.takes(artty_core::protocol::extension::CONVERSATIONS_RESUME));
+        use artty_core::protocol::extension;
+        let takes = |kind| self.clients.get(&client).is_some_and(|c| c.takes(kind));
+        // (Turns' times only to an app that reads them.)
+        if !takes(extension::CONVERSATION_TURNS) {
+            changed.changes.retain(|c| !c.is_turn());
+        }
+        let numbered = takes(extension::CONVERSATIONS_RESUME);
         match numbered {
             true => ServerExtension::ConversationAt(artty_core::conversation::ChangedAt {
                 changed,
@@ -2616,6 +2655,7 @@ impl Server {
                         artty_core::protocol::extension::CONVERSATIONS,
                         artty_core::protocol::extension::CONVERSATIONS_RESUME,
                         artty_core::protocol::extension::CONVERSATION_DRAFTS,
+                        artty_core::protocol::extension::CONVERSATION_TURNS,
                     ])
                     .map(|&k| k.to_owned())
                     .collect();

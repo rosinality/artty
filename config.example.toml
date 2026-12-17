@@ -54,6 +54,10 @@ sidebar-width = 232
 # leaves them out for a narrower line (a tab that needs you is still bold).
 sidebar-icons = true
 
+# Space left and right of a conversation's messages and its box, in points
+# (0 to 240).
+conversation-padding = 14
+
 # The sidebar lists agents (each with those it started under it), then the
 # tabs with none, instead of tabs by workspace. ◆ on the sidebar's heading
 # switches it.

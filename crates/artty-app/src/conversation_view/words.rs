@@ -1,7 +1,7 @@
 //! How things are put in words: a row's title, a path from home, a
 //! command's output as a terminal shows it, a patch's size, a state.
 
-use artty_core::conversation::{Item, State, ToolContent, ToolStatus};
+use artty_core::conversation::{Item, State, ToolContent, ToolStatus, Turn};
 
 /// A URL's host, as it's shown before it's opened.
 pub(super) fn host(url: &str) -> &str {
@@ -26,6 +26,35 @@ pub(super) fn state_mark(state: Option<&State>) -> (String, u32) {
         Some(State::Idle { stop: None }) => (String::new(), 0xffffff70),
         Some(State::Starting) => ("starting…".into(), 0xffffff70),
         Some(State::Unknown | State::Draft) | None => (String::new(), 0xffffff70),
+    }
+}
+
+/// A length of time, shortly: "12s", "2m 13s", "1h 5m".
+pub(super) fn took(ms: u64) -> String {
+    let secs = ms / 1000;
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// The last turn, beside the conversation's state: how long it's been at
+/// work, or how long it took and when it ended (`clock` for the time;
+/// `now` in Unix milliseconds).
+pub(super) fn turn_words(
+    turn: Option<Turn>,
+    state: Option<&State>,
+    now: u64,
+    clock: impl Fn(u64) -> String,
+) -> Option<String> {
+    let turn = turn?;
+    match (state?, turn.ended) {
+        (State::Running | State::NeedsYou, None) => Some(took(now.saturating_sub(turn.started))),
+        (State::Idle { .. }, Some(ended)) => {
+            Some(format!("{} · {}", took(ended.saturating_sub(turn.started)), clock(ended)))
+        },
+        _ => None,
     }
 }
 
@@ -318,6 +347,23 @@ mod tests {
             run_words(&others),
             ("Searched for 1 pattern, used 1 tool, fetched 1 page".into(), 0)
         );
+    }
+
+    #[test]
+    fn a_turns_times() {
+        let clock = |ms: u64| format!("at {}", ms / 1000);
+        let running = Turn { started: 1_000, ended: None };
+        let words = |turn, state: &State, now| turn_words(Some(turn), Some(state), now, clock);
+        // At work: for how long.
+        assert_eq!(words(running, &State::Running, 13_500), Some("12s".into()));
+        // Ended: how long it took, and when.
+        let ended = Turn { started: 1_000, ended: Some(134_000) };
+        let idle = State::Idle { stop: Some("end_turn".into()) };
+        assert_eq!(words(ended, &idle, 999_999), Some("2m 13s · at 134".into()));
+        assert_eq!(took(3_900_000), "1h 5m");
+        // Nothing to say: no turn, or starting.
+        assert_eq!(turn_words(None, Some(&idle), 0, clock), None);
+        assert_eq!(words(running, &State::Starting, 0), None);
     }
 
     #[test]

@@ -582,6 +582,7 @@ fn connect_once(cx: &mut App, may_restart: bool, retries: u32) -> std::io::Resul
             .chain(&[
                 artty_core::protocol::extension::CONVERSATIONS,
                 artty_core::protocol::extension::CONVERSATIONS_RESUME,
+                artty_core::protocol::extension::CONVERSATION_TURNS,
             ])
             .map(|&k| k.to_owned())
             .collect(),

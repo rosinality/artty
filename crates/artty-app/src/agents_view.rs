@@ -160,6 +160,25 @@ fn clock(ms: u64) -> String {
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
+/// A Unix time in milliseconds as local "HH:MM", its day too ("Dec 16
+/// 14:32") if it isn't `now`'s.
+pub(super) fn when(ms: u64, now: u64) -> String {
+    let local = |ms: u64| {
+        let secs = (ms / 1000) as libc::time_t;
+        // SAFETY: `tm` is written by localtime_r before it's read.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        (!unsafe { libc::localtime_r(&secs, &mut tm) }.is_null()).then_some(tm)
+    };
+    let (Some(at), Some(today)) = (local(ms), local(now)) else { return String::new() };
+    let time = format!("{:02}:{:02}", at.tm_hour, at.tm_min);
+    if (at.tm_year, at.tm_yday) == (today.tm_year, today.tm_yday) {
+        return time;
+    }
+    const MONTHS: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{} {} {time}", MONTHS[at.tm_mon.clamp(0, 11) as usize], at.tm_mday)
+}
+
 fn clip(text: &str) -> String {
     let mut short: String = text.chars().take(LONG).collect();
     if short.len() < text.len() {
