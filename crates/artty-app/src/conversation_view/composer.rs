@@ -517,15 +517,20 @@ impl WindowView {
             .children(working.then(|| {
                 div()
                     .id(("conversation-stop", pane as usize))
-                    .px(px(12.))
-                    .py(px(7.))
-                    .rounded(px(7.))
+                    // A stop sign: a square in a circle, as tall as the box's
+                    // line.
+                    .flex_none()
+                    .size(px(34.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
                     .border_1()
                     .border_color(ui(0xf7768e99))
-                    .text_color(ui(0xf7768eff))
                     .cursor_pointer()
-                    .hover(|b| b.bg(ui(0xffffff14)))
-                    .child("Stop")
+                    .hover(|b| b.bg(ui(0xf7768e22)))
+                    .tooltip(|_, cx| cx.new(|_| Tooltip("Stop the agent (esc)".into())).into())
+                    .child(div().size(px(10.)).rounded(px(2.)).bg(ui(0xf7768eff)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.stop_conversation(pane, cx);
                         cx.stop_propagation();
