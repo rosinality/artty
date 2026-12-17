@@ -12,6 +12,25 @@ use artty_core::control::{AskInfo, AskState};
 
 use super::*;
 
+/// `text` with a caret at byte `at`, drawn over it as a thin bar, where its
+/// line puts it (as a character it would push what follows aside).
+pub(super) fn caret_text(text: String, at: Option<usize>) -> gpui::Div {
+    let styled = gpui::StyledText::new(text);
+    let layout = styled.layout().clone();
+    div().relative().child(styled).children(at.map(|at| {
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let Some(origin) = layout.position_for_index(at) else { return };
+                let bar = Bounds::new(origin, size(px(1.5), layout.line_height()));
+                window.paint_quad(gpui::fill(bar, ui(0xc0d4ffff)));
+            },
+        )
+        .absolute()
+        .size_full()
+    }))
+}
+
 /// A message being written, and where the cursor is in it (a byte index on
 /// a character boundary).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -414,7 +433,6 @@ impl WindowView {
                 targets(&draft.text, &list, agents.selected)
                     .is_ok_and(|(panes, _)| panes.iter().any(|&p| Some(p) != agents.selected))
             });
-        let cursor = if active { "▏" } else { "" };
         div()
             .flex()
             .flex_col()
@@ -491,12 +509,17 @@ impl WindowView {
                         )
                     })
                     .child(if empty {
-                        div().text_color(ui(0xffffff50)).child(format!(
-                            "{cursor}Message {title}… (/new to start an agent)"
-                        ))
+                        caret_text(
+                            format!("Message {title}… (/new to start an agent)"),
+                            active.then_some(0),
+                        )
+                        .text_color(ui(0xffffff50))
                     } else {
                         // The cursor as a bar; what an input method composes, before it.
-                        div().child(format!("{before}{marked}{cursor}{after}"))
+                        caret_text(
+                            format!("{before}{marked}{after}"),
+                            active.then_some(before.len() + marked.len()),
+                        )
                     }),
             )
             .child(div().text_size(px(11.)).text_color(ui(0xffffff50)).child(match which {

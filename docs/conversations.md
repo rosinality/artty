@@ -577,6 +577,18 @@ right as it's pointed at, rather than keeping a row under every reply,
 and are hidden (not only clear) otherwise, so nothing unseen takes a
 click.
 
+A thin scrollbar sits over the list's right edge. It is drawn from the
+list's measured rows, so it's an estimate in a long conversation until
+the rows beyond the 1500 px overdraw are measured. It can be dragged, or
+pressed in its track to put the thumb there. A drag leaves the list
+following its end only if it ends there. Text in your messages and the
+agent's (plans written as markdown included) can be selected: drag
+within a message, double-click for a word, triple-click for all of it.
+⌘C copies a reply as it was written (its markdown). A press elsewhere in
+the pane clears the selection. The box's caret, like the question
+fields' and the Agents view's, is a bar drawn over the text where its
+layout puts it, not a character in it.
+
 ### Messages waiting for the turn's end
 
 A message written during a turn waits for its end (artty holds it, as

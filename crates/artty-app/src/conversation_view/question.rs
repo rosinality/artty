@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use artty_core::conversation::Input;
 
+use super::super::compose::caret_text;
 use super::super::*;
 use super::Draft;
 use super::words::*;
@@ -346,7 +347,10 @@ impl WindowView {
                             "type here…"
                         })
                     } else if active {
-                        div().child(format!("{before}{marked}▏{after}"))
+                        caret_text(
+                            format!("{before}{marked}{after}"),
+                            Some(before.len() + marked.len()),
+                        )
                     } else {
                         div().child(draft.text.clone())
                     };

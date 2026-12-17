@@ -43,7 +43,7 @@ pub(super) struct TextSel {
 }
 
 impl TextSel {
-    fn range(&self) -> std::ops::Range<usize> {
+    pub(super) fn range(&self) -> std::ops::Range<usize> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
     }
 }
@@ -2812,7 +2812,7 @@ fn short_home(path: &std::path::Path) -> String {
 
 /// The word around `at` in `text` (letters, digits, `_`), as offsets; at a
 /// space or mark, the one character.
-fn word_at(text: &str, at: usize) -> (usize, usize) {
+pub(super) fn word_at(text: &str, at: usize) -> (usize, usize) {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let mut at = at.min(text.len());
     while at > 0 && !text.is_char_boundary(at) {

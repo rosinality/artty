@@ -279,6 +279,20 @@ pub fn parse(text: &str) -> Vec<Block> {
     parse_doc(text).blocks
 }
 
+/// `text` as it is (no markdown read in it): one paragraph, its lines kept.
+pub fn plain_doc(text: &str) -> Doc {
+    let blocks = if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![Block::Paragraph(vec![Span {
+            text: text.to_owned(),
+            src: 0..text.len(),
+            ..Span::default()
+        }])]
+    };
+    Doc { blocks, groups: Vec::new() }
+}
+
 /// `text`'s blocks, and its markup's groups.
 pub fn parse_doc(text: &str) -> Doc {
     let options =

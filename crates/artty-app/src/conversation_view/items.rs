@@ -52,9 +52,17 @@ impl WindowView {
                 },
             }
         });
-        gpui::list(list, move |at, window, cx| rows(at, window, cx))
+        let scrollbar = self.conversation_scrollbar(pane, list.clone(), cx);
+        div()
+            .relative()
             .flex_1()
             .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(
+                gpui::list(list, move |at, window, cx| rows(at, window, cx)).flex_1().min_h(px(0.)),
+            )
+            .child(scrollbar)
             .into_any_element()
     }
 
@@ -254,11 +262,15 @@ impl WindowView {
                     .border_color(ui(if being_edited { 0x8fb4ffaa } else { 0x00000000 }))
                     .child(div().text_color(ui(0xffffff60)).child(who))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(text.clone()),
+                        div().flex_1().min_w(px(0.)).font_weight(FontWeight::MEDIUM).child(
+                            self.selectable(
+                                pane,
+                                id,
+                                &crate::markdown::plain_doc(text),
+                                text,
+                                cx,
+                            ),
+                        ),
                     )
                     // (Hidden, not only clear: nothing there to click.)
                     .child(
@@ -316,7 +328,7 @@ impl WindowView {
                     .group(group)
                     .relative()
                     .min_w(px(0.))
-                    .child(self.conversation_markdown(pane, id, text))
+                    .child(self.conversation_markdown(pane, id, text, cx))
                     .child(links)
                     .into_any_element()
             },
@@ -413,7 +425,7 @@ impl WindowView {
                     .children(buttons)
                     .into_any_element()
             },
-            Item::Plan { entries } => self.plan_view(pane, id, entries).into_any_element(),
+            Item::Plan { entries } => self.plan_view(pane, id, entries, cx).into_any_element(),
             Item::Question { request, message, fields, url, answered, from } => {
                 let question = self.question_view(
                     pane,
@@ -480,6 +492,7 @@ impl WindowView {
         pane: PaneId,
         id: &str,
         entries: &[artty_core::conversation::PlanEntry],
+        cx: &mut Context<Self>,
     ) -> gpui::Div {
         let done = entries.iter().filter(|e| e.status == "completed").count();
         let card = div()
@@ -498,7 +511,7 @@ impl WindowView {
         {
             return card
                 .child(div().text_size(px(11.5)).text_color(ui(0xffffff60)).child("Plan"))
-                .child(self.conversation_markdown(pane, id, &entry.text));
+                .child(self.conversation_markdown(pane, id, &entry.text, cx));
         }
         card.child(
             div()
@@ -1063,8 +1076,15 @@ impl WindowView {
         view
     }
 
-    /// An agent's message, as markdown (parsed once per length it's had).
-    pub(super) fn conversation_markdown(&self, pane: PaneId, id: &str, text: &str) -> gpui::Div {
+    /// An agent's message, as markdown (parsed once per length it's had),
+    /// its text selectable.
+    pub(super) fn conversation_markdown(
+        &self,
+        pane: PaneId,
+        id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let key = (pane, id.to_owned());
         let doc = {
             let mut parsed = self.conversations.parsed.borrow_mut();
@@ -1081,19 +1101,7 @@ impl WindowView {
                 },
             }
         };
-        let look = crate::markdown::Look {
-            text: ui(0xffffffe0).into(),
-            dim: ui(0xffffff90).into(),
-            link: ui(0x8fb4ffff).into(),
-            code_bg: ui(0x00000040).into(),
-            rule: ui(0xffffff22).into(),
-            font: ".SystemUIFont".into(),
-            mono: self.metrics.font.family.clone(),
-            selection: ui(0x5c8ae6aa).into(),
-            colors: agents_view::code_color,
-        };
-        let pieces = crate::markdown::Pieces::default();
-        crate::markdown::view(&doc, text, &look, &format!("conv-{pane}-{id}"), &pieces, None)
+        self.selectable(pane, id, &doc, text, cx)
     }
 
     /// The agent asks to be signed in to: its ways, then to start again.

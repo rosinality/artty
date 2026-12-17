@@ -2582,6 +2582,13 @@ impl WindowView {
             return;
         }
         let Some(pane) = self.focused_id() else { return };
+        // Text selected in its conversation, shown.
+        if let Some(text) =
+            self.conversation_selection(pane, false).filter(|_| self.shows_conversation(pane, cx))
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            return;
+        }
         let answer = app_state::query(Query::SelectionText { pane }, cx);
         cx.spawn(async move |_, cx| {
             if let Ok(Reply::Text(Some(text))) = answer.await {

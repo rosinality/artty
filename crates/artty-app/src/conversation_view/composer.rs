@@ -5,6 +5,7 @@
 
 use artty_core::conversation::{Input, Item, Shown, State};
 
+use super::super::compose::caret_text;
 use super::super::*;
 
 impl WindowView {
@@ -448,7 +449,6 @@ impl WindowView {
         let draft = self.conversations.drafts.get(&pane).cloned().unwrap_or_default();
         let marked =
             if typing { self.marked_text.clone().unwrap_or_default() } else { String::new() };
-        let cursor = if typing { "▏" } else { "" };
         let (before, after) = draft.text.split_at(draft.cursor);
         let empty = draft.text.is_empty() && marked.is_empty();
         // (Asked to be signed in to: no turn to stop.)
@@ -489,16 +489,22 @@ impl WindowView {
                                 let draft = shown.state
                                     == Some(artty_core::conversation::State::Draft);
                                 let hint = if draft {
-                                    format!("{cursor}The first message…  ⏎ starts the session · ⇧⏎ new line")
+                                    "The first message…  ⏎ starts the session · ⇧⏎ new line"
+                                        .to_owned()
                                 } else {
                                     format!(
-                                        "{cursor}Message {}…  ⏎ sends · ⇧⏎ new line · ⇧⌘V terminal",
+                                        "Message {}…  ⏎ sends · ⇧⏎ new line · ⇧⌘V terminal",
                                         if shown.agent.is_empty() { "the agent" } else { &shown.agent }
                                     )
                                 };
-                                div().text_color(ui(0xffffff50)).truncate().child(hint)
+                                caret_text(hint, typing.then_some(0))
+                                    .text_color(ui(0xffffff50))
+                                    .truncate()
                             } else {
-                                div().child(format!("{before}{marked}{cursor}{after}"))
+                                caret_text(
+                                    format!("{before}{marked}{after}"),
+                                    typing.then_some(before.len() + marked.len()),
+                                )
                             }),
                     ),
             )

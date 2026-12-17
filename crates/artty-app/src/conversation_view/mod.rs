@@ -32,6 +32,8 @@ mod composer;
 mod draft;
 mod items;
 mod question;
+mod scrollbar;
+mod select;
 mod words;
 
 use composer::command_matches;
@@ -75,6 +77,14 @@ pub(super) struct Conversations {
     /// Agents' messages parsed as markdown: by pane and item, with the
     /// length they were parsed at.
     parsed: std::cell::RefCell<Parsed>,
+    /// A conversation's scrollbar being dragged: its pane, and how far
+    /// below the thumb's top it's held.
+    scroll_drag: Option<(PaneId, f32)>,
+    /// Text selected in a message (one at a time), by pane.
+    text_sel: Option<(PaneId, super::agents_view::TextSel)>,
+    /// Messages as last drawn (for what's under the pointer), by pane and
+    /// item.
+    pieces: std::cell::RefCell<HashMap<(PaneId, String), crate::markdown::Pieces>>,
 }
 
 /// A conversation's list: its rows (the items, then its state's mark)
@@ -560,6 +570,8 @@ impl WindowView {
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 this.focus_pane(id, cx);
+                                // (Outside a message: what was selected isn't.)
+                                this.unselect(cx);
                                 cx.stop_propagation();
                             }),
                         )
