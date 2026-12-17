@@ -344,7 +344,7 @@ impl TextLayout {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
 
-        let mut runs = if let Some(runs) = runs {
+        let runs = if let Some(runs) = runs {
             runs
         } else {
             vec![text_style.to_run(text.len())]
@@ -410,6 +410,9 @@ impl TextLayout {
                         text_style.line_clamp,
                     )
                 });
+                // (artty) The truncated runs are this measure's own: `runs` stays the
+                // untruncated text's, as this closure measures again at other widths.
+                let mut runs = runs.clone();
                 let text = if let Some(truncate_width) = truncate_width {
                     let (truncated, truncated_runs) = truncated_line(
                         &text,
@@ -1030,6 +1033,9 @@ fn truncated_line(
     window: &mut Window,
     cx: &mut App,
 ) -> (SharedString, Vec<TextRun>) {
+    // (artty) Runs short of the text, or past it, end mid-character in it: the
+    // text system's slicing by them panics.
+    debug_assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
     let mut line_wrapper = cx.text_system().line_wrapper(font, font_size);
     let mut aim = width;
     let mut result = (text.clone(), runs.to_vec());

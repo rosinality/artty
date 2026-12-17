@@ -22,7 +22,12 @@ and tests, with three changes for artty:
   which truncation goes by, can be short of it): if not, truncated again,
   narrower. Measured at several widths in one layout (Taffy sizes a row's
   items more than once), each truncation is kept, and the one painted is
-  the one for the text's bounds, not the last measured.
+  the one for the text's bounds, not the last measured. Each measure
+  truncates its own copy of the runs: the closure's runs stay the
+  untruncated text's. (Truncating them in place, as GPUI did when it
+  measured once, left a later measure with the full text and runs cut to a
+  truncation's length: ending mid-character in it, Core Text's layout
+  panicked slicing the text.)
 
 - `src/platform/mac/platform.rs`, `did_finish_launching`: with
   `ARTTY_OPEN_INACTIVE=1` (artty opened by a script, for screenshots) the
