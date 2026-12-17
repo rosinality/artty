@@ -437,7 +437,7 @@ impl WindowView {
                             .py(px(5.))
                             .rounded(px(5.))
                             .bg(ui(0x00000033))
-                            .font_family(self.metrics.font.family.clone())
+                            .font_family(self.conversation_mono())
                             .text_size(fs(11.5))
                             .text_color(ui(0xffffffb0))
                             .child(format!("$ {command}"))
@@ -818,7 +818,7 @@ impl WindowView {
                 })
             })
             .flatten();
-        let mono = self.metrics.font.family.clone();
+        let mono = self.conversation_mono();
         let row = div()
             .id(SharedString::from(format!("tool-{pane}-{id}")))
             .flex()

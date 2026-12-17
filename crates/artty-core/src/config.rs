@@ -110,6 +110,9 @@ pub struct Config {
     /// A conversation's text size in points (what else it shows follows,
     /// in proportion).
     pub conversation_font_size: f32,
+    /// The monospaced font of a conversation's code, commands and output;
+    /// empty, the terminal's (`font-family`).
+    pub conversation_mono_font_family: String,
     /// How many agents deep agents may start agents (`artty new --task`
     /// from an agent's pane); 0: no limit.
     pub max_agent_depth: usize,
@@ -433,6 +436,7 @@ impl Default for Config {
             conversation_padding: 14,
             conversation_font_family: String::new(),
             conversation_font_size: 13.5,
+            conversation_mono_font_family: String::new(),
             sidebar_icons: true,
             sidebar_by_agent: false,
             sidebar_agents_first: false,

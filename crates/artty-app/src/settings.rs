@@ -604,7 +604,7 @@ impl Settings {
             self.config.font_family.first().cloned().unwrap_or_else(|| "SF Mono".to_owned());
         let fonts: Vec<(String, String)> =
             self.fonts.iter().map(|f| (f.clone(), f.clone())).collect();
-        self.font_menu_button("font-family", current, fonts, cx, |file, name| {
+        self.font_menu_button("font-family", current, fonts, String::new(), cx, |file, name| {
             let mut families = vec![name.to_owned()];
             if name != "Menlo" {
                 families.push("Menlo".to_owned());
@@ -620,19 +620,41 @@ impl Settings {
         let fonts = std::iter::once(("System".to_owned(), String::new()))
             .chain(self.all_fonts.iter().map(|f| (f.clone(), f.clone())))
             .collect();
-        self.font_menu_button("conversation-font-family", current, fonts, cx, |file, name| {
-            file.set_string("conversation-font-family", name)
+        let system = ".SystemUIFont".to_owned();
+        self.font_menu_button(
+            "conversation-font-family",
+            current,
+            fonts,
+            system,
+            cx,
+            |file, name| file.set_string("conversation-font-family", name),
+        )
+    }
+
+    /// A conversation's monospaced font: the terminal's, or another
+    /// monospaced one.
+    fn conversation_mono_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let set = self.config.conversation_mono_font_family.trim();
+        let current = if set.is_empty() { "The terminal's".to_owned() } else { set.to_owned() };
+        let terminal = self.config.font_family.first().cloned().unwrap_or_default();
+        let fonts = std::iter::once(("The terminal's".to_owned(), String::new()))
+            .chain(self.fonts.iter().map(|f| (f.clone(), f.clone())))
+            .collect();
+        let menu = "conversation-mono-font-family";
+        self.font_menu_button(menu, current, fonts, terminal, cx, |file, name| {
+            file.set_string("conversation-mono-font-family", name)
         })
     }
 
     /// A button showing `current` that opens a list of `fonts` (each its
-    /// label and the family it sets, each shown in itself); one chosen is
-    /// written with `pick`.
+    /// label and the family it sets, each shown in itself; one setting none
+    /// shown in `unset`); one chosen is written with `pick`.
     fn font_menu_button(
         &self,
         menu: &'static str,
         current: String,
         fonts: Vec<(String, String)>,
+        unset: String,
         cx: &mut Context<Self>,
         pick: fn(&mut ConfigFile, &str),
     ) -> AnyElement {
@@ -654,8 +676,7 @@ impl Settings {
                 .occlude()
                 .children(fonts.into_iter().enumerate().map(|(i, (label, family))| {
                     let selected = label == current;
-                    let shown_in =
-                        if family.is_empty() { ".SystemUIFont".to_owned() } else { family.clone() };
+                    let shown_in = if family.is_empty() { unset.clone() } else { family.clone() };
                     div()
                         .id((menu, i))
                         .px_2()
@@ -1093,10 +1114,11 @@ impl Render for Settings {
             Some("Agents started with a task run without their terminal UI (^T in the tab takes one over)"),
             self.toggle("headless", c.headless_tasks, "headless-tasks", cx),
         ));
+        agent_rows.push(Self::row("Conversation font", None, self.conversation_font_picker(cx)));
         agent_rows.push(Self::row(
-            "Conversation font",
-            Some("Its text's; code in it stays in the terminal's font"),
-            self.conversation_font_picker(cx),
+            "Conversation monospaced font",
+            Some("Its code, commands and output"),
+            self.conversation_mono_picker(cx),
         ));
         agent_rows.push(Self::row(
             "Conversation text size",

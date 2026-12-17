@@ -89,8 +89,8 @@ pub(super) struct Conversations {
     /// Agents' messages parsed as markdown: by pane and item, with the
     /// length they were parsed at.
     parsed: std::cell::RefCell<Parsed>,
-    /// The font its lists were measured in: size, family.
-    font: Option<(f32, SharedString)>,
+    /// The fonts its lists were measured in: size, family, monospaced.
+    font: Option<(f32, SharedString, SharedString)>,
     /// A conversation's scrollbar being dragged: its pane, and how far
     /// below the thumb's top it's held.
     scroll_drag: Option<(PaneId, f32)>,
@@ -257,6 +257,15 @@ impl WindowView {
     pub(super) fn conversation_font(&self) -> SharedString {
         match self.config.conversation_font_family.trim() {
             "" => ".SystemUIFont".into(),
+            family => SharedString::from(family.to_owned()),
+        }
+    }
+
+    /// The conversation's monospaced font, for code, commands and output
+    /// (`conversation-mono-font-family`), else the terminal's.
+    pub(super) fn conversation_mono(&self) -> SharedString {
+        match self.config.conversation_mono_font_family.trim() {
+            "" => self.metrics.font.family.clone(),
             family => SharedString::from(family.to_owned()),
         }
     }
@@ -554,7 +563,7 @@ impl WindowView {
         // Its font as set; changed, every row's measured again.
         let size = self.config.conversation_font_size.clamp(9., 24.);
         SCALE.with(|scale| scale.set(size / 13.5));
-        let font = (size, self.conversation_font());
+        let font = (size, self.conversation_font(), self.conversation_mono());
         if self.conversations.font.as_ref() != Some(&font) {
             self.conversations.font = Some(font);
             self.conversations.lists.clear();

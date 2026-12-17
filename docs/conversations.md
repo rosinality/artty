@@ -589,8 +589,9 @@ can't read. `conversation-padding` (Settings › Agents, 14 points by
 default) sets the space left and right of the messages and the box.
 `conversation-font-family` (empty for the system's) and
 `conversation-font-size` (13.5 by default, 9 to 24) set the panel's text.
-Its other sizes (rows, labels, output) scale in proportion. Code and
-output stay in the terminal's `font-family`. A change measures every row
+Its other sizes (rows, labels, output) scale in proportion. Code,
+commands and output are in `conversation-mono-font-family` (empty for the
+terminal's `font-family`). A change measures every row
 again. A
 change re-measures the rows, as a new width would.
 

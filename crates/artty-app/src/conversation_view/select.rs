@@ -25,7 +25,7 @@ impl WindowView {
             code_bg: ui(0x00000040).into(),
             rule: ui(0xffffff22).into(),
             font: self.conversation_font(),
-            mono: self.metrics.font.family.clone(),
+            mono: self.conversation_mono(),
             selection: ui(0x5c8ae6aa).into(),
             colors: agents_view::code_color,
         };
