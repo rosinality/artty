@@ -10,6 +10,7 @@ use artty_core::conversation::Input;
 use artty_core::launch::Offer;
 
 use super::super::*;
+use super::fs;
 use super::question::Form;
 use super::words::short_home;
 
@@ -237,7 +238,7 @@ impl WindowView {
                 .border_color(ui(0xffffff1a))
                 .flex()
                 .flex_col()
-                .text_size(px(12.5))
+                .text_size(fs(12.5))
                 .max_w(px(520.))
         };
         let entry = |id: String, current: bool, name: String, detail: String| {
@@ -315,7 +316,7 @@ impl WindowView {
             folder.as_deref().map_or_else(|| ("…".to_owned(), String::new()), folder_words);
         let mut project = div().flex().flex_col().child(
             chip(format!("draft-folder-{pane}"), "Project", folder_name, folder_open)
-                .child(div().text_size(px(11.5)).text_color(ui(0xffffff50)).child(where_it_is))
+                .child(div().text_size(fs(11.5)).text_color(ui(0xffffff50)).child(where_it_is))
                 .on_click(toggle("\u{0}draft-folder")),
         );
         if folder_open {
@@ -496,14 +497,14 @@ impl WindowView {
             .justify_center()
             .px(px(28.))
             .gap(px(12.))
-            .child(div().text_size(px(18.)).text_color(ui(0xffffffe0)).child("New session"))
+            .child(div().text_size(fs(18.)).text_color(ui(0xffffffe0)).child("New session"))
             .child(div().flex().flex_wrap().items_start().gap(px(8.)).child(agents).child(project))
             .child(wheres)
             .children(typed_folder)
-            .child(div().text_size(px(12.5)).text_color(ui(0xffffff80)).child(note))
+            .child(div().text_size(fs(12.5)).text_color(ui(0xffffff80)).child(note))
             .children(install)
             .children(failures.last().map(|text| {
-                div().text_size(px(12.5)).text_color(ui(0xf7768eff)).child(text.clone())
+                div().text_size(fs(12.5)).text_color(ui(0xf7768eff)).child(text.clone())
             }))
             .into_any_element()
     }

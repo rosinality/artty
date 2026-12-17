@@ -7,6 +7,7 @@ use artty_core::conversation::{Input, Item, Shown, State};
 
 use super::super::compose::caret_text;
 use super::super::*;
+use super::fs;
 
 impl WindowView {
     /// The files attached to the next message: each, by name, to take off.
@@ -32,7 +33,7 @@ impl WindowView {
                     .bg(ui(0xffffff0c))
                     .border_1()
                     .border_color(ui(0xffffff1a))
-                    .text_size(px(12.))
+                    .text_size(fs(12.))
                     .child(div().text_color(ui(0xffffff70)).child("📎"))
                     .child(div().text_color(ui(0xffffffd0)).child(name))
                     .child(
@@ -74,7 +75,7 @@ impl WindowView {
             .border_color(ui(0xffffff1a))
             .flex()
             .flex_col()
-            .text_size(px(12.5))
+            .text_size(fs(12.5))
             .children(commands.iter().enumerate().map(|(n, command)| {
                 let name = command.name.clone();
                 div()
@@ -150,7 +151,7 @@ impl WindowView {
                 .when(on, |d| d.bg(ui(0x8fb4ff1f)))
                 .hover(|d| d.bg(ui(0xffffff12)))
                 .cursor_pointer()
-                .text_size(px(11.5))
+                .text_size(fs(11.5))
         };
         // Under the box: its settings at the left, what it uses at the right.
         let mut row =
@@ -201,7 +202,7 @@ impl WindowView {
                             .border_color(ui(0xffffff1a))
                             .flex()
                             .flex_col()
-                            .text_size(px(12.5));
+                            .text_size(fs(12.5));
                         let mut group: Option<&str> = None;
                         for entry in values {
                             if entry.group.as_deref() != group {
@@ -211,7 +212,7 @@ impl WindowView {
                                         div()
                                             .px(px(8.))
                                             .pt(px(4.))
-                                            .text_size(px(11.))
+                                            .text_size(fs(11.))
                                             .text_color(ui(0xffffff50))
                                             .child(name.to_owned()),
                                     );
@@ -332,7 +333,7 @@ impl WindowView {
                         .border_color(ui(0xffffff1a))
                         .flex()
                         .flex_col()
-                        .text_size(px(12.5))
+                        .text_size(fs(12.5))
                         .children(background.iter().map(|work| {
                             let (mark, name) = background_name(shown, work);
                             div()
@@ -367,7 +368,7 @@ impl WindowView {
             .justify_end()
             .items_center()
             .gap(px(10.))
-            .text_size(px(11.5))
+            .text_size(fs(11.5))
             .text_color(ui(0xffffff58))
             .children(quota.into_iter().map(|(text, near)| {
                 div().text_color(ui(if near { 0xe0af68ff } else { 0xffffff58 })).child(text)
@@ -404,7 +405,7 @@ impl WindowView {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .text_size(px(12.5))
+                        .text_size(fs(12.5))
                         .child(div().text_color(ui(0xffffffd0)).child(format!("Signed in as {account}")))
                         .child(div().text_color(ui(0xffffff60)).child(format!(
                             "Signing out signs out every {} on its machine, not only this conversation.",
@@ -540,7 +541,7 @@ impl WindowView {
                     .py(px(4.))
                     .rounded(px(6.))
                     .bg(ui(0x8fb4ff1f))
-                    .text_size(px(12.5))
+                    .text_size(fs(12.5))
                     .text_color(ui(0xffffffc0))
                     .child("Editing an earlier message: sending it replaces it and everything after it · Esc leaves it as it was")
             }))
@@ -584,7 +585,7 @@ impl WindowView {
                 .py(px(3.))
                 .rounded(px(6.))
                 .bg(ui(0xffffff08))
-                .text_size(px(12.5))
+                .text_size(fs(12.5))
                 .child(div().flex_none().text_color(ui(0x8fb4ffc0)).child(label))
                 .child(
                     div().flex_1().min_w(px(0.)).truncate().text_color(ui(0xffffff90)).child(first),
@@ -620,7 +621,7 @@ impl WindowView {
                     .py(px(3.))
                     .rounded(px(6.))
                     .bg(ui(0xffffff08))
-                    .text_size(px(12.5))
+                    .text_size(fs(12.5))
                     .child(div().flex_none().text_color(ui(0xffffff60)).child("After this turn"))
                     .child(
                         div()

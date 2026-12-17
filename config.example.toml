@@ -58,6 +58,12 @@ sidebar-icons = true
 # (0 to 240).
 conversation-padding = 14
 
+# A conversation's font (empty: the system's; code in it stays in
+# font-family's) and its text size in points, 9 to 24 (the rest of what it
+# shows follows in proportion).
+conversation-font-family = ""
+conversation-font-size = 13.5
+
 # The sidebar lists agents (each with those it started under it), then the
 # tabs with none, instead of tabs by workspace. ◆ on the sidebar's heading
 # switches it.

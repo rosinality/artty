@@ -104,6 +104,12 @@ pub struct Config {
     /// Space left and right of a conversation's messages and its box, in
     /// points.
     pub conversation_padding: u32,
+    /// The font of a conversation's text (its code stays in `font-family`'s);
+    /// empty, the system's.
+    pub conversation_font_family: String,
+    /// A conversation's text size in points (what else it shows follows,
+    /// in proportion).
+    pub conversation_font_size: f32,
     /// How many agents deep agents may start agents (`artty new --task`
     /// from an agent's pane); 0: no limit.
     pub max_agent_depth: usize,
@@ -425,6 +431,8 @@ impl Default for Config {
             sidebar_style: SidebarStyle::List,
             sidebar_width: 256,
             conversation_padding: 14,
+            conversation_font_family: String::new(),
+            conversation_font_size: 13.5,
             sidebar_icons: true,
             sidebar_by_agent: false,
             sidebar_agents_first: false,

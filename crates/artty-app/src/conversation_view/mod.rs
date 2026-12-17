@@ -40,6 +40,18 @@ use composer::command_matches;
 use question::Form;
 use words::next_mode;
 
+thread_local! {
+    /// The conversation's text size over its default (13.5 points), as
+    /// last drawn.
+    static SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
+}
+
+/// A text size in a conversation: `points` at its default size, scaled to
+/// `conversation-font-size`.
+pub(super) fn fs(points: f32) -> Pixels {
+    px(points * SCALE.with(std::cell::Cell::get))
+}
+
 /// Agents' messages parsed as markdown, by pane and item: the length they
 /// were parsed at, and what they made.
 type Parsed = HashMap<(PaneId, String), (usize, Rc<crate::markdown::Doc>)>;
@@ -77,6 +89,8 @@ pub(super) struct Conversations {
     /// Agents' messages parsed as markdown: by pane and item, with the
     /// length they were parsed at.
     parsed: std::cell::RefCell<Parsed>,
+    /// The font its lists were measured in: size, family.
+    font: Option<(f32, SharedString)>,
     /// A conversation's scrollbar being dragged: its pane, and how far
     /// below the thumb's top it's held.
     scroll_drag: Option<(PaneId, f32)>,
@@ -236,6 +250,15 @@ impl WindowView {
             && self.renaming.is_none()
             && self.search.is_none())
         .then_some(pane)
+    }
+
+    /// The conversation's font (`conversation-font-family`), else the
+    /// system's.
+    pub(super) fn conversation_font(&self) -> SharedString {
+        match self.config.conversation_font_family.trim() {
+            "" => ".SystemUIFont".into(),
+            family => SharedString::from(family.to_owned()),
+        }
     }
 
     /// Space left and right of a conversation's messages (`conversation-padding`).
@@ -528,6 +551,14 @@ impl WindowView {
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let typing = self.conversation_typing(cx);
+        // Its font as set; changed, every row's measured again.
+        let size = self.config.conversation_font_size.clamp(9., 24.);
+        SCALE.with(|scale| scale.set(size / 13.5));
+        let font = (size, self.conversation_font());
+        if self.conversations.font.as_ref() != Some(&font) {
+            self.conversations.font = Some(font);
+            self.conversations.lists.clear();
+        }
         let shared = cx.global::<Shared>();
         self.conversations.lists.retain(|pane, _| shared.conversations.contains_key(pane));
         let rects: Vec<(PaneId, Rect)> = self
@@ -582,7 +613,8 @@ impl WindowView {
                         .h(px(r.height))
                         .flex()
                         .flex_col()
-                        .text_size(px(13.5))
+                        .text_size(fs(13.5))
+                        .font_family(self.conversation_font())
                         .text_color(ui(0xffffffe0))
                         // Its own: not the terminal's selection, nor its
                         // scrolling.

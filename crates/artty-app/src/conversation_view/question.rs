@@ -8,6 +8,7 @@ use artty_core::conversation::Input;
 use super::super::compose::caret_text;
 use super::super::*;
 use super::Draft;
+use super::fs;
 use super::words::*;
 
 /// A question's answer, as it's being given: what's typed in its text (and
@@ -132,7 +133,7 @@ impl WindowView {
             .rounded(px(6.))
             .border_1()
             .border_color(ui(if waiting { 0xe0af6899 } else { 0xffffff1a }))
-            .text_size(px(12.5))
+            .text_size(fs(12.5))
             .child(
                 div()
                     .flex()
@@ -284,7 +285,7 @@ impl WindowView {
                                 }
                             ))
                             .children(description.clone().map(|d| {
-                                div().text_size(px(11.5)).text_color(ui(0xffffff70)).child(d)
+                                div().text_size(fs(11.5)).text_color(ui(0xffffff70)).child(d)
                             }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let form = this

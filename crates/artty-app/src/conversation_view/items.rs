@@ -8,6 +8,7 @@ use std::rc::Rc;
 use artty_core::conversation::{Input, Item, Shown, ToolStatus};
 
 use super::super::*;
+use super::fs;
 use super::words::*;
 
 impl WindowView {
@@ -59,7 +60,7 @@ impl WindowView {
                             div()
                                 .flex()
                                 .gap(px(6.))
-                                .text_size(px(12.))
+                                .text_size(fs(12.))
                                 .child(div().text_color(ui(color)).child(mark.clone()))
                                 .children(times.map(|times| {
                                     let times =
@@ -91,7 +92,7 @@ impl WindowView {
             if shown.agent.is_empty() { "the agent".to_owned() } else { shown.agent.clone() };
         let starting =
             matches!(shown.state, None | Some(artty_core::conversation::State::Starting));
-        let line = |text: String| div().text_size(px(12.5)).text_color(ui(0xffffff60)).child(text);
+        let line = |text: String| div().text_size(fs(12.5)).text_color(ui(0xffffff60)).child(text);
         let view = div()
             .flex_1()
             .flex()
@@ -100,7 +101,7 @@ impl WindowView {
             .justify_center()
             .gap(px(4.))
             .py(px(40.))
-            .child(div().text_size(px(15.)).text_color(ui(0xffffffc0)).child(if starting {
+            .child(div().text_size(fs(15.)).text_color(ui(0xffffffc0)).child(if starting {
                 format!("Starting {agent}…")
             } else {
                 format!("{agent} is ready")
@@ -156,7 +157,7 @@ impl WindowView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .text_size(px(12.5))
+            .text_size(fs(12.5))
             .rounded(px(4.))
             .cursor_pointer()
             .hover(|r| r.bg(ui(0xffffff08)))
@@ -170,7 +171,7 @@ impl WindowView {
             .children((failed > 0).then(|| {
                 div()
                     .flex_none()
-                    .text_size(px(11.5))
+                    .text_size(fs(11.5))
                     .text_color(ui(0xf7768eff))
                     .child(format!("{failed} failed"))
             }))
@@ -418,7 +419,7 @@ impl WindowView {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(ui(if decided.is_none() { 0xe0af6899 } else { 0xffffff1a }))
-                    .text_size(px(12.5))
+                    .text_size(fs(12.5))
                     .child(
                         div()
                             .flex()
@@ -437,7 +438,7 @@ impl WindowView {
                             .rounded(px(5.))
                             .bg(ui(0x00000033))
                             .font_family(self.metrics.font.family.clone())
-                            .text_size(px(11.5))
+                            .text_size(fs(11.5))
                             .text_color(ui(0xffffffb0))
                             .child(format!("$ {command}"))
                     }))
@@ -462,7 +463,7 @@ impl WindowView {
                     .gap(px(4.))
                     .children(from.clone().map(|from| {
                         div()
-                            .text_size(px(11.5))
+                            .text_size(fs(11.5))
                             .text_color(ui(0xffffff70))
                             .child(format!("↳ {from} asks"))
                     }))
@@ -482,7 +483,7 @@ impl WindowView {
                 div()
                     .flex()
                     .gap(px(6.))
-                    .text_size(px(12.))
+                    .text_size(fs(12.))
                     .children(
                         (!mark.is_empty())
                             .then(|| div().flex_none().text_color(ui(color)).child(mark)),
@@ -523,18 +524,18 @@ impl WindowView {
             .rounded(px(6.))
             .border_1()
             .border_color(ui(0xffffff14))
-            .text_size(px(12.5));
+            .text_size(fs(12.5));
         // A markdown plan: one entry, its text the whole plan.
         if let [entry] = entries
             && entry.text.contains('\n')
         {
             return card
-                .child(div().text_size(px(11.5)).text_color(ui(0xffffff60)).child("Plan"))
+                .child(div().text_size(fs(11.5)).text_color(ui(0xffffff60)).child("Plan"))
                 .child(self.conversation_markdown(pane, id, &entry.text, cx));
         }
         card.child(
             div()
-                .text_size(px(11.5))
+                .text_size(fs(11.5))
                 .text_color(ui(0xffffff60))
                 .child(format!("Plan · {done} of {} done", entries.len())),
         )
@@ -581,7 +582,7 @@ impl WindowView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .text_size(px(12.5))
+            .text_size(fs(12.5))
             .rounded(px(4.))
             .when(opens, |row| row.cursor_pointer().hover(|r| r.bg(ui(0xffffff08))))
             .child(div().flex_none().text_color(ui(color)).child(mark))
@@ -612,7 +613,7 @@ impl WindowView {
                 .pl(px(12.))
                 .border_l_1()
                 .border_color(ui(0xffffff1a))
-                .text_size(px(12.5))
+                .text_size(fs(12.5))
                 .text_color(ui(0xffffff80))
                 .child(text.to_owned())
         }))
@@ -660,7 +661,7 @@ impl WindowView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .text_size(px(12.5))
+            .text_size(fs(12.5))
             .rounded(px(4.))
             .when(opens, |row| row.cursor_pointer().hover(|r| r.bg(ui(0xffffff08))))
             .child(div().flex_none().text_color(ui(color)).child("↳"))
@@ -690,7 +691,7 @@ impl WindowView {
                             .child(line)
                     })),
             )
-            .child(div().flex_none().text_size(px(11.5)).text_color(ui(color)).child(word))
+            .child(div().flex_none().text_size(fs(11.5)).text_color(ui(color)).child(word))
             .children(cancel.then(|| {
                 let item = id.to_owned();
                 div()
@@ -700,7 +701,7 @@ impl WindowView {
                     .rounded(px(4.))
                     .border_1()
                     .border_color(ui(0xf7768e99))
-                    .text_size(px(11.5))
+                    .text_size(fs(11.5))
                     .text_color(ui(0xf7768eff))
                     .cursor_pointer()
                     .child("Stop")
@@ -729,7 +730,7 @@ impl WindowView {
                 div()
                     .pl(px(20.))
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(fs(12.))
                     .text_color(ui(0xffffff60))
                     .child(last),
             );
@@ -751,7 +752,7 @@ impl WindowView {
                 }))
                 .children(own.state.as_ref().map(|state| {
                     let (mark, color) = state_mark(Some(state));
-                    div().text_size(px(11.5)).text_color(ui(color)).child(mark)
+                    div().text_size(fs(11.5)).text_color(ui(color)).child(mark)
                 })),
         )
     }
@@ -823,7 +824,7 @@ impl WindowView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .text_size(px(12.5))
+            .text_size(fs(12.5))
             .when(opens, |row| row.cursor_pointer().hover(|r| r.bg(ui(0xffffff08))))
             .rounded(px(4.))
             .child(div().flex_none().text_color(ui(color)).child(mark))
@@ -851,7 +852,7 @@ impl WindowView {
                             .min_w(px(0.))
                             .truncate()
                             .font_family(mono.clone())
-                            .text_size(px(11.5))
+                            .text_size(fs(11.5))
                             .text_color(ui(0xffffff60))
                             .child(beside)
                     })),
@@ -861,7 +862,7 @@ impl WindowView {
                     .flex()
                     .flex_none()
                     .gap(px(4.))
-                    .text_size(px(11.5))
+                    .text_size(fs(11.5))
                     .child(div().text_color(ui(0x9ece6aff)).child(format!("+{added}")))
                     .child(div().text_color(ui(0xf7768eff)).child(format!("−{removed}")))
             }))
@@ -869,7 +870,7 @@ impl WindowView {
                 let ok = exit == "exit 0";
                 div()
                     .flex_none()
-                    .text_size(px(11.5))
+                    .text_size(fs(11.5))
                     .text_color(ui(if ok { 0xffffff60 } else { 0xf7768eff }))
                     .child(exit)
             }))
@@ -882,7 +883,7 @@ impl WindowView {
                     .rounded(px(4.))
                     .border_1()
                     .border_color(ui(0xf7768e99))
-                    .text_size(px(11.5))
+                    .text_size(fs(11.5))
                     .text_color(ui(0xf7768eff))
                     .cursor_pointer()
                     .child("Stop")
@@ -912,7 +913,7 @@ impl WindowView {
                     .pl(px(20.))
                     .truncate()
                     .font_family(mono.clone())
-                    .text_size(px(11.5))
+                    .text_size(fs(11.5))
                     .text_color(ui(0xffffff60))
                     .child(last),
             );
@@ -928,7 +929,7 @@ impl WindowView {
                 .rounded(px(5.))
                 .bg(ui(0x00000033))
                 .font_family(mono.clone())
-                .text_size(px(11.5))
+                .text_size(fs(11.5))
                 .flex()
                 .flex_col()
         };
@@ -950,7 +951,7 @@ impl WindowView {
                     view = view.child(
                         div()
                             .ml(px(20.))
-                            .text_size(px(12.5))
+                            .text_size(fs(12.5))
                             .text_color(ui(0xffffffb0))
                             .child(text.clone()),
                     );
@@ -1062,8 +1063,8 @@ impl WindowView {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .text_size(px(12.))
-                .child(div().text_size(px(11.)).text_color(ui(0xffffff58)).child("Files"));
+                .text_size(fs(12.))
+                .child(div().text_size(fs(11.)).text_color(ui(0xffffff58)).child("Files"));
             for (n, location) in locations.iter().enumerate() {
                 let path =
                     location.rsplit_once(':').filter(|(_, line)| line.parse::<u32>().is_ok());
@@ -1139,7 +1140,7 @@ impl WindowView {
                 .rounded(px(5.))
                 .border_1()
                 .border_color(ui(if accent { 0x8fb4ff99 } else { 0xffffff26 }))
-                .text_size(px(12.5))
+                .text_size(fs(12.5))
                 .text_color(ui(if accent { 0x8fb4ffff } else { 0xffffffc0 }))
                 .hover(|d| d.bg(ui(0xffffff10)))
                 .cursor_pointer()
@@ -1154,8 +1155,8 @@ impl WindowView {
             .border_1()
             .border_color(ui(0xe0af6866))
             .bg(ui(0xe0af680d))
-            .child(div().text_size(px(13.)).text_color(ui(0xe0af68ff)).child("Sign in to go on"))
-            .child(div().text_size(px(12.5)).text_color(ui(0xffffffa0)).child(message.to_owned()))
+            .child(div().text_size(fs(13.)).text_color(ui(0xe0af68ff)).child("Sign in to go on"))
+            .child(div().text_size(fs(12.5)).text_color(ui(0xffffffa0)).child(message.to_owned()))
             .child(
                 div()
                     .flex()
@@ -1194,7 +1195,7 @@ impl WindowView {
             )
             .children(methods.iter().filter_map(|method| {
                 let runs = method.runs.as_ref()?;
-                Some(div().text_size(px(11.5)).text_color(ui(0xffffff58)).child(format!(
+                Some(div().text_size(fs(11.5)).text_color(ui(0xffffff58)).child(format!(
                     "{} ↗ opens a terminal below, the agent's adapter run with: {runs}",
                     method.name
                 )))
@@ -1210,7 +1211,7 @@ fn message_link(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .flex_none()
         .px(px(6.))
         .rounded(px(4.))
-        .text_size(px(11.5))
+        .text_size(fs(11.5))
         .text_color(ui(0xffffff60))
         .hover(|d| d.text_color(ui(0xffffffc0)).bg(ui(0xffffff10)))
         .cursor_pointer()

@@ -586,7 +586,12 @@ starts when the conversation goes to work, and ends when it's between
 turns again; a resume's replay starts none. They go only to apps that ask
 for `conversation-turns.draft`, so an older app never gets a change it
 can't read. `conversation-padding` (Settings › Agents, 14 points by
-default) sets the space left and right of the messages and the box. A
+default) sets the space left and right of the messages and the box.
+`conversation-font-family` (empty for the system's) and
+`conversation-font-size` (13.5 by default, 9 to 24) set the panel's text.
+Its other sizes (rows, labels, output) scale in proportion. Code and
+output stay in the terminal's `font-family`. A change measures every row
+again. A
 change re-measures the rows, as a new width would.
 
 A thin scrollbar sits over the list's right edge. It is drawn from the

@@ -115,7 +115,11 @@ pub struct Settings {
     config: Config,
     error: Option<String>,
     fonts: Vec<String>,
-    font_menu: bool,
+    /// The font menu open: the terminal's (`font-family`) or a
+    /// conversation's (`conversation-font-family`).
+    font_menu: Option<&'static str>,
+    /// Every font, for a conversation's (not only monospaced ones).
+    all_fonts: Vec<String>,
     status: Option<String>,
     editing: Option<Editing>,
     /// The form adding another machine's server, when open.
@@ -171,13 +175,18 @@ pub fn open(
 impl Settings {
     fn new(window: &Window, cx: &mut Context<Self>) -> Self {
         let (config, error) = Config::load();
-        let mut fonts: Vec<String> = window
+        let mut all_fonts: Vec<String> = window
             .text_system()
             .all_font_names()
             .into_iter()
-            .filter(|name| {
-                !name.starts_with('.') && MONO_HINTS.iter().any(|hint| name.contains(hint))
-            })
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        all_fonts.sort_by_key(|name| name.to_lowercase());
+        all_fonts.dedup();
+        let mut fonts: Vec<String> = all_fonts
+            .iter()
+            .filter(|name| MONO_HINTS.iter().any(|hint| name.contains(hint)))
+            .cloned()
             .collect();
         fonts.push("SF Mono".to_owned());
         fonts.extend(config.font_family.iter().cloned());
@@ -187,7 +196,8 @@ impl Settings {
             config,
             error,
             fonts,
-            font_menu: false,
+            font_menu: None,
+            all_fonts,
             status: None,
             editing: None,
             adding: None,
@@ -588,12 +598,47 @@ impl Settings {
             .collect()
     }
 
+    /// The terminal's font, chosen from the monospaced ones.
     fn font_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let current =
             self.config.font_family.first().cloned().unwrap_or_else(|| "SF Mono".to_owned());
-        let list = self.font_menu.then(|| {
+        let fonts: Vec<(String, String)> =
+            self.fonts.iter().map(|f| (f.clone(), f.clone())).collect();
+        self.font_menu_button("font-family", current, fonts, cx, |file, name| {
+            let mut families = vec![name.to_owned()];
+            if name != "Menlo" {
+                families.push("Menlo".to_owned());
+            }
+            file.set_strings("font-family", &families);
+        })
+    }
+
+    /// A conversation's font: the system's, or any.
+    fn conversation_font_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let set = self.config.conversation_font_family.trim();
+        let current = if set.is_empty() { "System".to_owned() } else { set.to_owned() };
+        let fonts = std::iter::once(("System".to_owned(), String::new()))
+            .chain(self.all_fonts.iter().map(|f| (f.clone(), f.clone())))
+            .collect();
+        self.font_menu_button("conversation-font-family", current, fonts, cx, |file, name| {
+            file.set_string("conversation-font-family", name)
+        })
+    }
+
+    /// A button showing `current` that opens a list of `fonts` (each its
+    /// label and the family it sets, each shown in itself); one chosen is
+    /// written with `pick`.
+    fn font_menu_button(
+        &self,
+        menu: &'static str,
+        current: String,
+        fonts: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+        pick: fn(&mut ConfigFile, &str),
+    ) -> AnyElement {
+        let list = (self.font_menu == Some(menu)).then(|| {
             div()
-                .id("font-list")
+                .id(SharedString::from(format!("{menu}-list")))
                 .absolute()
                 .top(px(30.))
                 .right_0()
@@ -607,25 +652,22 @@ impl Settings {
                 .border_color(ui(0xffffff26))
                 .shadow_lg()
                 .occlude()
-                .children(self.fonts.iter().enumerate().map(|(i, font)| {
-                    let name = font.clone();
-                    let selected = *font == current;
+                .children(fonts.into_iter().enumerate().map(|(i, (label, family))| {
+                    let selected = label == current;
+                    let shown_in =
+                        if family.is_empty() { ".SystemUIFont".to_owned() } else { family.clone() };
                     div()
-                        .id(("font", i))
+                        .id((menu, i))
                         .px_2()
                         .py(px(3.))
                         .rounded(px(5.))
-                        .font_family(SharedString::from(font.clone()))
+                        .font_family(SharedString::from(shown_in))
                         .text_color(if selected { ui(0x8fb4ffff) } else { ui(0xffffffdd) })
                         .hover(|d| d.bg(ui(0x3478f6ff)).text_color(ui(0xffffffff)))
-                        .child(font.clone())
+                        .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.font_menu = false;
-                            let mut families = vec![name.clone()];
-                            if name != "Menlo" {
-                                families.push("Menlo".to_owned());
-                            }
-                            this.edit(cx, |file| file.set_strings("font-family", &families));
+                            this.font_menu = None;
+                            this.edit(cx, |file| pick(file, &family));
                         }))
                 }))
         });
@@ -633,7 +675,7 @@ impl Settings {
             .relative()
             .child(
                 div()
-                    .id("font-button")
+                    .id(SharedString::from(format!("{menu}-button")))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -645,8 +687,9 @@ impl Settings {
                     .text_color(ui(0xffffffee))
                     .child(current)
                     .child(div().text_color(ui(0xffffff80)).child("▾"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.font_menu = !this.font_menu;
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.font_menu =
+                            if this.font_menu == Some(menu) { None } else { Some(menu) };
                         cx.notify();
                     })),
             )
@@ -1049,6 +1092,28 @@ impl Render for Settings {
             "Run delegated agents headless",
             Some("Agents started with a task run without their terminal UI (^T in the tab takes one over)"),
             self.toggle("headless", c.headless_tasks, "headless-tasks", cx),
+        ));
+        agent_rows.push(Self::row(
+            "Conversation font",
+            Some("Its text's; code in it stays in the terminal's font"),
+            self.conversation_font_picker(cx),
+        ));
+        agent_rows.push(Self::row(
+            "Conversation text size",
+            Some("The rest of what it shows follows in proportion"),
+            self.stepper(
+                Number {
+                    key: "conversation-font-size",
+                    value: c.conversation_font_size.into(),
+                    step: 0.5,
+                    min: 9.,
+                    max: 24.,
+                    format: |v| format!("{v:.1} pt"),
+                    integer: false,
+                    scale: 1.,
+                },
+                cx,
+            ),
         ));
         agent_rows.push(Self::row(
             "Conversation padding",
